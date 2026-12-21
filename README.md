@@ -26,7 +26,7 @@ Copy [compose.yaml](compose.yaml) into an empty directory. The example assumes t
 ```yaml
 services:
   twojlimitarr:
-    image: ghcr.io/cojoj/twojlimitarr:0.3.1
+    image: ghcr.io/cojoj/twojlimitarr:0.4.0
     user: "1000:1000"
     read_only: true
     tmpfs:
@@ -119,7 +119,7 @@ docker run -d \
   -v "$PWD/downloads:/downloads" \
   -p 127.0.0.1:8486:8486 \
   --restart unless-stopped \
-  ghcr.io/cojoj/twojlimitarr:0.3.1
+  ghcr.io/cojoj/twojlimitarr:0.4.0
 ```
 
 ## Parameters
@@ -170,6 +170,7 @@ Two rules keep this working:
 
 | Setting | Function |
 | --- | --- |
+| `SERVER_DOWNLOADS_ENABLED` | Allow TwojLimit to store a temporary copy for files flagged for [server download](#server-downloads). Off by default. |
 | `DAILY_TRANSFER_LIMIT_GIB` | Limit the total transfer requested by this adapter per Warsaw calendar day. |
 | `MIN_TRANSFER_REMAINING_GIB` | Keep a reserve in the standard TwojLimit balance. |
 | `SONARR_URL`, `SONARR_API_KEY` | Let TwojLimitarr read your Sonarr library. Use Sonarr's address, such as `http://sonarr:8989`, and its API key. |
@@ -180,6 +181,24 @@ Two rules keep this working:
 | `LISTEN_ADDR` | Listen address inside the container; defaults to `0.0.0.0:8486`. Keep the port mapping and `PUBLIC_URL` consistent with it. |
 | `STATE_PATH` | Database file inside the container; defaults to `/state/adapter-go.db`. Keep its directory mounted persistently. |
 | `DOWNLOAD_DIR` | Download directory inside the container; defaults to `/downloads`. Keep its mount and the Arr apps' paths consistent. |
+
+### Server downloads
+
+Some hosts require TwojLimit to fetch the file to your account first. To allow this, add the following settings under the service in Compose and recreate the container. This works with Prowlarr, Sonarr and Radarr.
+
+```yaml
+    environment:
+      DOWNLOADS_ENABLED: "true"
+      SERVER_DOWNLOADS_ENABLED: "true"
+```
+
+When TwojLimit marks a file for server download (`sdownload=1`), the adapter checks your account for an existing copy with the same source URL, filename and byte size. It reuses a unique match. If an entry could be the same file but lacks a usable source URL, the job stops before spending transfer. Check the file list in your account before retrying.
+
+If there is no match, the adapter applies the configured transfer limits before submitting a single server request. Other files use direct downloads. The adapter never automatically switches modes after a failed request.
+
+- While TwojLimit fetches the file, the queue shows **Downloading**. Local progress starts when the server copy is ready. This occupies the single download slot. The adapter checks every ten seconds and waits up to two hours. It checks the library again before transferring a matched item.
+- Pausing or removing a job stops local work. TwojLimit can still finish the request and charge your account. The adapter leaves the server copy in your account until you remove it or it expires.
+- Resuming, retrying or restarting a submitted server job only checks the existing request and resumes the local download. If the file expired or the server job failed, inspect your account before removing the job and grabbing it again. A new grab can cost transfer.
 
 ### Transfer limits
 
@@ -199,7 +218,7 @@ Choose one daily limit. `DAILY_TRANSFER_LIMIT_GIB` uses quoted charges and Warsa
 - If a file exceeds the entire daily limit, would use the reserve, or cannot be priced reliably, it stays paused. Check the queue message or logs, fix the cause and [retry manually](#troubleshooting).
 - With either GiB setting enabled, the adapter records each quote in the state database before requesting a download. The daily total survives restarts and job deletion. Spending outside this adapter or while both GiB settings were off is excluded.
 - An interrupted or unsuccessful request may already have consumed transfer. Its quote still counts. Check your TwojLimit account before retrying. A new download request gets a fresh quote. Retrying the same direct link uses the original reservation.
-- With either GiB setting enabled, restart recovery checks only the current attempt. A job interrupted before its reservation returns to the queue. A job interrupted after reserving transfer stays paused for review.
+- With either GiB setting enabled, restart recovery checks only the current attempt. A job interrupted before its reservation returns to the queue. A direct download interrupted after reserving transfer stays paused for review. A server job can resume polling without requesting another charge.
 - With a daily limit, the adapter waits out the final 30 seconds before the reset so the download request has time to connect. Waiting jobs retry automatically after midnight with a fresh quote.
 
 ### Transfer and privacy settings
@@ -269,6 +288,7 @@ Start with `docker compose logs twojlimitarr` (or `docker logs twojlimitarr` for
 | Arr app cannot connect | `PUBLIC_URL` must be reachable from the app, and the API key must match. The log records requests with a wrong key. |
 | Search fails | Check the error category and temporarily enable detailed logging if needed. After a rejected login, TwojLimitarr waits 15 minutes before trying again. |
 | Grab is rejected | Check that `DOWNLOADS_ENABLED` is `true` and search again. For library matches, verify that Sonarr or Radarr is reachable, the item is monitored and it has no file. |
+| TwojLimit requires a server download (error 1001) | Review [server downloads](#server-downloads), enable `SERVER_DOWNLOADS_ENABLED` and recreate the container. Check the original attempt in your account before retrying. |
 | Download shows as paused | Check the log for the job ID and reason. A [quoted cost budget wait](#transfer-limits) retries at midnight in Warsaw. For other pauses, fix the cause and retry with the command below. |
 | Import fails | Same downloads folder in both containers, same user, or a Remote Path Mapping. |
 
@@ -288,7 +308,7 @@ SQLite may need temporary files during a migration. If you use an older Compose 
 
 If startup fails with `disk I/O error (6410)`, check that `/tmp` is writable. The example allows up to 64 MiB. Increase it if your database needs more space.
 
-Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.3.1`, then run:
+Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.4.0`, then run:
 
 ```sh
 docker compose pull
@@ -301,7 +321,7 @@ Versions 0.3.0 through 0.4.0 use schema 4, even with transfer limits disabled. E
 
 When upgrading from 0.1.1, rotate the admin key to invalidate old result URLs that contained it, update your clients and repeat pending searches. Old tickets no longer work. New result links and tickets expire after one hour. Already queued jobs do not depend on these tickets.
 
-To roll back, stop the container, restore the pre-upgrade copy of `state` and start the previous version. Restoring a backup rewinds recorded spending and removes jobs queued after the backup.
+To roll back, stop the container, restore the pre-upgrade copy of `state` and start the previous version. Older versions do not recognize server requests and could request a download again. Restoring a backup rewinds recorded spending and removes jobs queued after the backup.
 
 ## Capabilities and limits
 

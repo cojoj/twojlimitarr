@@ -21,6 +21,7 @@ type Config struct {
 	MaxFileBytes, DailyBytes, MaxQueue                 int64
 	Retention                                          time.Duration
 	DownloadsEnabled, RSSEnabled                       bool
+	ServerDownloadsEnabled                             bool
 	RSSSince                                           time.Time
 	Limits                                             TransferLimits
 }
@@ -110,6 +111,10 @@ func LoadConfig() (Config, error) {
 	}
 	c.Retention = time.Duration(days) * 24 * time.Hour
 	c.DownloadsEnabled, err = flag("DOWNLOADS_ENABLED")
+	if err != nil {
+		return c, err
+	}
+	c.ServerDownloadsEnabled, err = flag("SERVER_DOWNLOADS_ENABLED")
 	if err != nil {
 		return c, err
 	}

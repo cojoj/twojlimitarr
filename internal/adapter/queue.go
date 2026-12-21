@@ -29,26 +29,27 @@ var errTransport = errors.New("download transport failed")
 var rangePattern = regexp.MustCompile(`^bytes ([0-9]+)-([0-9]+)/([0-9]+)$`)
 
 type Queue struct {
-	store        *Store
-	provider     Provider
-	catalog      Catalog
-	radarr       *Radarr
-	directory    string
-	enabled      bool
-	maxFileBytes int64
-	dailyBytes   int64
-	limits       TransferLimits
-	now          func() time.Time
-	maxQueue     int64
-	detailedLogs bool
-	root         *os.Root
-	client       *http.Client
-	validate     func(context.Context, string) error
-	freeSpace    func() (uint64, error)
-	processMu    sync.Mutex
-	actionMu     sync.Mutex
-	activeID     string
-	cancel       context.CancelFunc
+	store           *Store
+	provider        Provider
+	catalog         Catalog
+	radarr          *Radarr
+	directory       string
+	enabled         bool
+	serverDownloads bool
+	maxFileBytes    int64
+	dailyBytes      int64
+	limits          TransferLimits
+	now             func() time.Time
+	maxQueue        int64
+	detailedLogs    bool
+	root            *os.Root
+	client          *http.Client
+	validate        func(context.Context, string) error
+	freeSpace       func() (uint64, error)
+	processMu       sync.Mutex
+	actionMu        sync.Mutex
+	activeID        string
+	cancel          context.CancelFunc
 }
 
 func NewQueue(s *Store, p Provider, c Catalog, dir, ffprobe string, enabled bool) (*Queue, error) {
@@ -253,7 +254,9 @@ func (q *Queue) Process(parent context.Context, id string) {
 		}
 		j.Status = "Downloading"
 		j.RetryAt = 0
-		j.AttemptID = 0
+		if j.Server == nil {
+			j.AttemptID = 0
+		}
 		j.Started = time.Now()
 		j.Error = ""
 		return nil
@@ -395,7 +398,12 @@ func (q *Queue) process(ctx context.Context, id string) error {
 	} else {
 		log.Printf("job %s downloading", id)
 	}
-	raw, e := q.resolve(ctx, id, s)
+	var raw string
+	if j.Server != nil {
+		raw, e = q.waitForServer(ctx, id, s, j.Server)
+	} else {
+		raw, e = q.resolve(ctx, id, s)
+	}
 	if e != nil {
 		return e
 	}

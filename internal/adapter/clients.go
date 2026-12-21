@@ -303,6 +303,7 @@ func (p *TwojLimit) Check(ctx context.Context, s Source) (FileQuote, error) {
 		Filename string          `json:"filename"`
 		Full     string          `json:"filename_full"`
 		Charge   json.RawMessage `json:"chargeuser"`
+		Server   json.RawMessage `json:"sdownload"`
 	}
 	if json.Unmarshal(result["file"], &f) != nil || truth(f.Error) || f.Hash == "" {
 		p.logFileError("files/check", f.Error)
@@ -316,6 +317,13 @@ func (p *TwojLimit) Check(ctx context.Context, s Source) (FileQuote, error) {
 		return FileQuote{}, errors.New("TwojLimit filename changed; search again")
 	}
 	quote := FileQuote{Hash: f.Hash}
+	switch string(f.Server) {
+	case "1", `"1"`, "true":
+		quote.Server = true
+	case "", "null", "0", `"0"`, "false":
+	default:
+		return FileQuote{}, errors.New("invalid TwojLimit download mode")
+	}
 	// Older responses without a usable quote still work when limits are disabled.
 	if charge, err := strconv.ParseInt(string(f.Charge), 10, 64); err == nil && charge >= 0 {
 		quote.Charge = &charge
@@ -333,6 +341,9 @@ func (p *TwojLimit) Download(ctx context.Context, hash string, reserve func() er
 		URL   string          `json:"url"`
 	}
 	if json.Unmarshal(result["file"], &f) != nil || truth(f.Error) || f.URL == "" {
+		if string(f.Error) == "1001" || string(f.Error) == `"1001"` {
+			return "", errServerRequired
+		}
 		p.logFileError("files/download", f.Error)
 		return "", errors.New("TwojLimit could not generate download")
 	}
