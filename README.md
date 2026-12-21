@@ -127,6 +127,8 @@ Two rules keep this working:
 
 | Setting | Function |
 | --- | --- |
+| `DAILY_TRANSFER_LIMIT_GIB` | Limit the total transfer requested by this adapter per Warsaw calendar day. |
+| `MIN_TRANSFER_REMAINING_GIB` | Keep a reserve in the standard TwojLimit balance. |
 | `SONARR_URL`, `SONARR_API_KEY` | Let TwojLimitarr read your Sonarr library. Use Sonarr's address, such as `http://sonarr:8989`, and its API key. |
 | `RSS_ENABLED`, `RSS_SINCE` | With Sonarr access, offer a feed of missing episodes. |
 | `FFPROBE_PATH` | Check downloaded media for the expected stream type and a positive duration. |
@@ -134,6 +136,23 @@ Two rules keep this working:
 | `LISTEN_ADDR` | Listen address inside the container; defaults to `0.0.0.0:8486`. Keep the port mapping and `PUBLIC_URL` consistent with it. |
 | `STATE_PATH` | Database file inside the container; defaults to `/state/adapter-go.db`. Keep its directory mounted persistently. |
 | `DOWNLOAD_DIR` | Download directory inside the container; defaults to `/downloads`. Keep its mount and the Arr apps' paths consistent. |
+
+### Transfer limits
+
+Both limits are off by default. To enable either one, add its line under the service's `environment` in Compose. Use positive GiB amounts with up to nine decimal places. Remove the setting to disable it.
+
+```yaml
+    environment:
+      DAILY_TRANSFER_LIMIT_GIB: "10"
+      MIN_TRANSFER_REMAINING_GIB: "50"
+```
+
+With these settings, TwojLimitarr can request up to 10 GiB each day while keeping at least 50 GiB in reserve. It checks disk space and TwojLimit's quoted cost before asking for a download. For a nonzero charge, the reserve check reads the current standard balance, assumes the full cost comes from it and leaves an extra 0.01 GiB for rounding. This can pause a download even when Premium or bonus transfer is available. Another client spending at the same time can reduce the balance below the reserve.
+
+- If a file fits the daily limit but exceeds today's remaining budget, it waits until midnight in Europe/Warsaw. Smaller jobs can still run. Manually pausing the waiting job cancels its automatic retry.
+- If a file exceeds the entire daily limit, would use the reserve, or cannot be priced reliably, it stays paused. Check the queue message or logs, fix the cause and [retry manually](#troubleshooting).
+- With either limit enabled, the adapter records each quote in the state database before requesting a download. The daily total survives restarts and job deletion. Spending outside this adapter or while both limits were off is excluded.
+- An interrupted or unsuccessful request may already have consumed transfer. Its quote still counts. Check your TwojLimit account before retrying. A new download request gets a fresh quote. Retrying the same direct link uses the original reservation.
 
 ### Sonarr library and RSS
 
@@ -168,7 +187,7 @@ Start with `docker compose logs twojlimitarr` (or `docker logs twojlimitarr` for
 | Arr app cannot connect | `PUBLIC_URL` must be reachable from the app, and the API key must match. The log records requests with a wrong key. |
 | Search fails | The log shows the reason TwojLimit gave. After a rejected login, TwojLimitarr waits 15 minutes before trying again. |
 | Grab is rejected | Check that `DOWNLOADS_ENABLED` is `true` and the file still exists (search again). For results matched through Sonarr, the series and episode must be monitored and the episode must have no file. |
-| Download shows as paused | It failed, or an app paused it. The log gives the job ID and the reason, such as disk space or account access. Fix the cause, then retry it with the command below. |
+| Download shows as paused | Check the log for the job ID and reason. A [daily budget wait](#transfer-limits) clears at midnight in Warsaw. For other pauses, fix the cause and retry with the command below. |
 | Import fails | Same downloads folder in both containers, same user, or a Remote Path Mapping. |
 
 To retry a failed download:
@@ -180,6 +199,8 @@ curl -H "X-Api-Key: $ADAPTER_API_KEY" 'http://127.0.0.1:8486/api?mode=queue&name
 Removing the item from the Arr app's queue deletes it instead.
 
 ## Updating and backups
+
+The transfer limits update upgrades the state database to version 3 on startup, even when both limits are off. Back up the state folder before upgrading. Older versions require the pre-upgrade backup. Restoring a backup also rolls back the recorded spending, so check the balance before resuming downloads.
 
 Version tags such as `0.1.1` identify a specific release. Change the version in `image:`, then:
 

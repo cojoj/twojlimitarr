@@ -38,7 +38,13 @@ func (p *fakeProvider) Search(context.Context, string) ([]SearchRow, error) {
 	p.searches.Add(1)
 	return p.rows, p.err
 }
-func (p *fakeProvider) Resolve(context.Context, Source) (string, error) {
+func (p *fakeProvider) Check(_ context.Context, s Source) (FileQuote, error) {
+	return FileQuote{Hash: "fixture", Charge: &s.Size}, nil
+}
+func (p *fakeProvider) Balance(context.Context) (int64, error) {
+	return 100 * gib, nil
+}
+func (p *fakeProvider) Download(context.Context, string) (string, error) {
 	p.resolves.Add(1)
 	return "https://direct.twojlimit.pl/test-signed-fixture", p.err
 }
@@ -76,7 +82,7 @@ func fixture(t *testing.T) (*App, *fakeProvider, *fakeCatalog) {
 	t.Cleanup(func() { s.Close() })
 	p := &fakeProvider{rows: []SearchRow{{Filename: testName, Size: int64(len(testData)), URL: "https://files.example.test/fixture", Host: "fixture"}}}
 	c := &fakeCatalog{shows: []Series{{ID: 1, TVDB: 100, Title: "Przykładowy Serial (PL)", Monitored: true}}}
-	q, e := NewQueue(s, p, c, filepath.Join(dir, "downloads"), "ffprobe", true)
+	q, e := NewQueue(s, p, c, Config{DownloadDir: filepath.Join(dir, "downloads"), FFprobe: "ffprobe", DownloadsEnabled: true})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -397,6 +403,9 @@ func TestInvalidMediaResponsesRemainPaused(t *testing.T) {
 				p.err = errors.New("credential-in-signed-url")
 			}
 			a.Queue.Process(context.Background(), id)
+			if scenario == "disk-full" && p.resolves.Load() != 0 {
+				t.Fatal("requested a paid download without free space")
+			}
 			if job(t, a, id).Status != "Failed" {
 				t.Fatal(job(t, a, id))
 			}
@@ -415,6 +424,7 @@ func TestInvalidMediaResponsesRemainPaused(t *testing.T) {
 }
 func TestTransportRetriesReuseOneResolvedURL(t *testing.T) {
 	a, p, _ := fixture(t)
+	a.Queue.limits.Daily = int64(len(testData))
 	id := addJob(t, a)
 	var attempts int
 	a.Queue.client = &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {

@@ -75,6 +75,7 @@ type Job struct {
 	Archived   bool
 	Validator  string
 	DeleteData bool
+	RetryAt    int64 `json:",omitempty"`
 }
 type Series struct {
 	ID              int    `json:"id"`
@@ -104,9 +105,15 @@ type SearchRow struct {
 	URL      string
 	Host     string
 }
+type FileQuote struct {
+	Hash   string
+	Charge *int64
+}
 type Provider interface {
 	Search(context.Context, string) ([]SearchRow, error)
-	Resolve(context.Context, Source) (string, error)
+	Check(context.Context, Source) (FileQuote, error)
+	Balance(context.Context) (int64, error)
+	Download(context.Context, string) (string, error)
 }
 type Catalog interface {
 	Series(context.Context) ([]Series, error)

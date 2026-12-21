@@ -17,6 +17,7 @@ type Config struct {
 	Username, Password, APIKey, SonarrKey                         string
 	DownloadsEnabled, RSSEnabled                                  bool
 	RSSSince                                                      time.Time
+	Limits                                                        TransferLimits
 }
 
 func LoadConfig() (Config, error) {
@@ -47,6 +48,14 @@ func LoadConfig() (Config, error) {
 		return c, errors.New("ADAPTER_API_KEY must contain at least 32 characters")
 	}
 	c.DownloadsEnabled, err = flag("DOWNLOADS_ENABLED")
+	if err != nil {
+		return c, err
+	}
+	c.Limits.Daily, err = transferSetting("DAILY_TRANSFER_LIMIT_GIB")
+	if err != nil {
+		return c, err
+	}
+	c.Limits.Reserve, err = transferSetting("MIN_TRANSFER_REMAINING_GIB")
 	if err != nil {
 		return c, err
 	}

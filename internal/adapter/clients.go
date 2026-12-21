@@ -259,35 +259,60 @@ func (p *TwojLimit) Search(ctx context.Context, q string) ([]SearchRow, error) {
 	}
 	return out, nil
 }
-func (p *TwojLimit) Resolve(ctx context.Context, s Source) (string, error) {
+func (p *TwojLimit) Balance(ctx context.Context) (int64, error) {
+	result, err := p.call(ctx, "account", url.Values{})
+	if err != nil {
+		return 0, err
+	}
+	var account struct {
+		Remaining string `json:"transfer_left_gb"`
+	}
+	if json.Unmarshal(result["account"], &account) != nil {
+		return 0, errors.New("invalid TwojLimit account response")
+	}
+	return gibBytes(account.Remaining)
+}
+
+func (p *TwojLimit) Check(ctx context.Context, s Source) (FileQuote, error) {
 	result, e := p.call(ctx, "files/check", url.Values{"url": {s.URL}})
 	if e != nil {
-		return "", e
+		return FileQuote{}, e
 	}
 	var f struct {
 		Error    json.RawMessage `json:"error"`
 		Hash     string          `json:"hash"`
 		Filename string          `json:"filename"`
 		Full     string          `json:"filename_full"`
-		URL      string          `json:"url"`
+		Charge   json.RawMessage `json:"chargeuser"`
 	}
 	if json.Unmarshal(result["file"], &f) != nil || truth(f.Error) || f.Hash == "" {
 		p.logFileError("files/check", f.Error)
-		return "", errors.New("TwojLimit file is unavailable")
+		return FileQuote{}, errors.New("TwojLimit file is unavailable")
 	}
 	name := f.Full
 	if name == "" {
 		name = f.Filename
 	}
 	if name != s.Filename {
-		return "", errors.New("TwojLimit filename changed; search again")
+		return FileQuote{}, errors.New("TwojLimit filename changed; search again")
 	}
-	result, e = p.call(ctx, "files/download", url.Values{"hash": {f.Hash}, "mode": {"qnap"}})
+	quote := FileQuote{Hash: f.Hash}
+	// Older responses without a usable quote still work when limits are disabled.
+	if charge, err := strconv.ParseInt(string(f.Charge), 10, 64); err == nil && charge >= 0 {
+		quote.Charge = &charge
+	}
+	return quote, nil
+}
+
+func (p *TwojLimit) Download(ctx context.Context, hash string) (string, error) {
+	result, e := p.call(ctx, "files/download", url.Values{"hash": {hash}, "mode": {"qnap"}})
 	if e != nil {
 		return "", e
 	}
-	f.URL = ""
-	f.Error = nil
+	var f struct {
+		Error json.RawMessage `json:"error"`
+		URL   string          `json:"url"`
+	}
 	if json.Unmarshal(result["file"], &f) != nil || truth(f.Error) || f.URL == "" {
 		p.logFileError("files/download", f.Error)
 		return "", errors.New("TwojLimit could not generate download")

@@ -53,7 +53,7 @@ func run() error {
 	if c.SonarrURL != "" {
 		catalog = adapter.NewSonarr(c.SonarrURL, c.SonarrKey)
 	}
-	q, e := adapter.NewQueue(s, provider, catalog, c.DownloadDir, c.FFprobe, c.DownloadsEnabled)
+	q, e := adapter.NewQueue(s, provider, catalog, c)
 	if e != nil {
 		return fmt.Errorf("could not open download directory: %w", e)
 	}

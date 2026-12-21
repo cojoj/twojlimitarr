@@ -34,6 +34,8 @@ type Queue struct {
 	catalog   Catalog
 	directory string
 	enabled   bool
+	limits    TransferLimits
+	now       func() time.Time
 	root      *os.Root
 	client    *http.Client
 	validate  func(context.Context, string) error
@@ -44,8 +46,8 @@ type Queue struct {
 	cancel    context.CancelFunc
 }
 
-func NewQueue(s *Store, p Provider, c Catalog, dir, ffprobe string, enabled bool) (*Queue, error) {
-	dir, e := filepath.Abs(dir)
+func NewQueue(s *Store, p Provider, c Catalog, config Config) (*Queue, error) {
+	dir, e := filepath.Abs(config.DownloadDir)
 	if e != nil {
 		return nil, e
 	}
@@ -56,8 +58,8 @@ func NewQueue(s *Store, p Provider, c Catalog, dir, ffprobe string, enabled bool
 	if e != nil {
 		return nil, e
 	}
-	q := &Queue{store: s, provider: p, catalog: c, directory: dir, enabled: enabled, root: root, client: downloadClient()}
-	if ffprobe != "" {
+	q := &Queue{store: s, provider: p, catalog: c, directory: dir, enabled: config.DownloadsEnabled, root: root, client: downloadClient(), limits: config.Limits, now: time.Now}
+	if ffprobe := config.FFprobe; ffprobe != "" {
 		q.validate = func(ctx context.Context, path string) error { return validateMedia(ctx, ffprobe, path) }
 	}
 	q.freeSpace = func() (uint64, error) {
@@ -130,6 +132,10 @@ func (q *Queue) Add(ctx context.Context, id string, paused bool, category string
 	}
 	return q.store.Add(s, paused, category)
 }
+func (j Job) runnable(now time.Time) bool {
+	return !j.Archived && (j.Status == "Queued" || (j.Status == "Paused" && j.RetryAt > 0 && now.Unix() >= j.RetryAt))
+}
+
 func (q *Queue) Run(ctx context.Context) {
 	for {
 		if ctx.Err() != nil {
@@ -139,7 +145,7 @@ func (q *Queue) Run(ctx context.Context) {
 			jobs, e := q.store.Jobs()
 			if e == nil {
 				for _, j := range jobs {
-					if !j.Archived && j.Status == "Queued" {
+					if j.runnable(q.now()) {
 						q.Process(ctx, j.ID)
 						break
 					}
@@ -163,10 +169,11 @@ func (q *Queue) Process(parent context.Context, id string) {
 	defer cancel()
 	q.actionMu.Lock()
 	e := q.store.Mutate(id, func(j *Job) error {
-		if j.Status != "Queued" || j.Archived {
+		if !j.runnable(q.now()) {
 			return errInterrupted
 		}
 		j.Status = "Downloading"
+		j.RetryAt = 0
 		j.Started = time.Now()
 		j.Error = ""
 		return nil
@@ -188,7 +195,12 @@ func (q *Queue) Process(parent context.Context, id string) {
 			return nil
 		}
 		if ctx.Err() != nil {
-			j.Status = "Queued"
+			return q.store.recoverDownload(j)
+		}
+		var pause *dailyPause
+		if errors.As(e, &pause) {
+			j.Status, j.Error, j.RetryAt = "Paused", pause.Error(), pause.until
+			log.Printf("job %s paused: %s", id, j.Error)
 			return nil
 		}
 		j.Finished = time.Now()
@@ -289,12 +301,14 @@ func (q *Queue) process(ctx context.Context, id string) error {
 		}
 		return q.root.Rename(part, target)
 	}
+	// A server can ignore a range request, so allow for a full restart before spending.
+	if e = q.checkSpace(s.Size); e != nil {
+		return e
+	}
 	log.Printf("job %s downloading: %s", id, s.Filename)
-	raw, e := q.provider.Resolve(ctx, s)
+	raw, e := q.resolve(ctx, id, s)
 	if e != nil {
-		// Provider errors are fixed messages; the signed URL never appears in them.
-		log.Printf("job %s: TwojLimit did not provide a download: %v", id, e)
-		return fail("TwojLimit could not resolve selected download")
+		return e
 	}
 	if e = ValidateDownloadURL(raw); e != nil {
 		return fail("unsafe download URL")
@@ -329,6 +343,17 @@ func (q *Queue) process(ctx context.Context, id string) error {
 	}
 	return q.root.Rename(part, target)
 }
+func (q *Queue) checkSpace(size int64) error {
+	free, e := q.freeSpace()
+	if e != nil {
+		return fail("could not check free download space")
+	}
+	if free < uint64(size)+1<<30 {
+		return fail("insufficient free download space")
+	}
+	return nil
+}
+
 func (q *Queue) transfer(ctx context.Context, id string, s Source, raw, part string) error {
 	j, e := q.store.Job(id)
 	if e != nil {
@@ -344,12 +369,8 @@ func (q *Queue) transfer(ctx context.Context, id string, s Source, raw, part str
 	if j.Validator == "" {
 		offset = 0
 	}
-	free, e := q.freeSpace()
-	if e != nil {
-		return fail("could not check free download space")
-	}
-	if free < uint64(s.Size-offset)+1<<30 {
-		return fail("insufficient free download space")
+	if e := q.checkSpace(s.Size - offset); e != nil {
+		return e
 	}
 	req, e := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
 	if e != nil {
@@ -474,6 +495,8 @@ func (q *Queue) Action(id, action string, deleteData bool) error {
 				return errors.New("job cannot be paused")
 			}
 			j.Status = "Paused"
+			j.RetryAt = 0
+			j.Error = ""
 		case "resume", "retry":
 			if !q.enabled {
 				return ErrDisabled
@@ -482,6 +505,7 @@ func (q *Queue) Action(id, action string, deleteData bool) error {
 				return errors.New("job cannot be resumed")
 			}
 			j.Status = "Queued"
+			j.RetryAt = 0
 			j.Error = ""
 		default:
 			return errors.New("unsupported job action")

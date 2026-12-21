@@ -319,7 +319,7 @@ func TestStandaloneDedupCategoryPersistenceAndLegacyState(t *testing.T) {
 	}
 	var version int
 	s.db.QueryRow("PRAGMA user_version").Scan(&version)
-	if version != 2 {
+	if version != 3 {
 		t.Fatal("schema version not upgraded")
 	}
 }
@@ -460,7 +460,7 @@ func TestStandaloneTransferValidation(t *testing.T) {
 
 func TestMediaValidationIsOptional(t *testing.T) {
 	a, p, _ := fixture(t)
-	q, err := NewQueue(a.Store, p, nil, t.TempDir(), "", true)
+	q, err := NewQueue(a.Store, p, nil, Config{DownloadDir: t.TempDir(), DownloadsEnabled: true})
 	if err != nil {
 		t.Fatal(err)
 	}

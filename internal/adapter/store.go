@@ -65,15 +65,18 @@ func OpenStore(path string) (*Store, error) {
 	if err = db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table'").Scan(&count); err != nil {
 		return fail(err)
 	}
-	if (count > 0 && app != 1414285127) || version > 2 {
+	if (count > 0 && app != 1414285127) || version > 3 {
 		return fail(errors.New("state database belongs to another application or schema; use a new Go state path"))
 	}
-	_, err = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA application_id=1414285127; PRAGMA user_version=2;
+	_, err = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA application_id=1414285127;
  CREATE TABLE IF NOT EXISTS sources(id TEXT PRIMARY KEY,data TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,episode_key TEXT NOT NULL,status TEXT NOT NULL,archived INTEGER NOT NULL,data TEXT NOT NULL);
  CREATE UNIQUE INDEX IF NOT EXISTS one_episode ON jobs(episode_key) WHERE archived=0;
  CREATE TABLE IF NOT EXISTS releases(id TEXT PRIMARY KEY,first_seen INTEGER NOT NULL);
- CREATE TABLE IF NOT EXISTS checks(episode_key TEXT PRIMARY KEY,checked INTEGER NOT NULL);`)
+ CREATE TABLE IF NOT EXISTS checks(episode_key TEXT PRIMARY KEY,checked INTEGER NOT NULL);
+ CREATE TABLE IF NOT EXISTS transfer_attempts(id INTEGER PRIMARY KEY, job_id TEXT NOT NULL, day TEXT NOT NULL, bytes INTEGER NOT NULL CHECK(bytes>=0), accepted INTEGER NOT NULL DEFAULT 0);
+ CREATE INDEX IF NOT EXISTS transfer_day ON transfer_attempts(day);
+ PRAGMA user_version=3;`)
 	if err != nil {
 		return fail(err)
 	}
@@ -84,13 +87,30 @@ func OpenStore(path string) (*Store, error) {
 	}
 	for _, j := range jobs {
 		if j.Status == "Downloading" {
-			if err = s.Mutate(j.ID, func(j *Job) error { j.Status = "Queued"; return nil }); err != nil {
+			if err = s.Mutate(j.ID, s.recoverDownload); err != nil {
 				return fail(err)
 			}
 		}
 	}
 	keepLock = true
 	return s, nil
+}
+func (s *Store) recoverDownload(j *Job) error {
+	var accepted int
+	err := s.db.QueryRow("SELECT accepted FROM transfer_attempts WHERE job_id=? ORDER BY id DESC LIMIT 1", j.ID).Scan(&accepted)
+	if err == sql.ErrNoRows {
+		j.Status = "Queued"
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	j.Status = "Failed"
+	j.Error = "transfer charge uncertain; check TwojLimit before retrying"
+	if accepted != 0 {
+		j.Error = "download interrupted after acceptance; check TwojLimit before retrying"
+	}
+	return nil
 }
 func (s *Store) Close() error {
 	s.closeOnce.Do(func() { s.closeError = s.db.Close(); _ = s.lockFile.Close() })

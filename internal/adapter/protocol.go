@@ -257,6 +257,8 @@ func (a *App) Sab(ctx context.Context, p url.Values, upload []byte) (any, error)
 			v := map[string]any{"nzo_id": j.ID, "status": j.Status, "cat": j.DownloadCategory(), "category": j.DownloadCategory()}
 			if j.Status == "Failed" {
 				v["status"] = "Paused"
+			}
+			if j.Status == "Failed" || j.RetryAt > 0 {
 				v["error"] = j.Error
 				v["fail_message"] = j.Error
 			}
