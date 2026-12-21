@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -316,7 +317,7 @@ func TestMediaValidationRequiresFiniteDurationAndVideo(t *testing.T) {
 			if e := os.WriteFile(bin, []byte(script), 0700); e != nil {
 				t.Fatal(e)
 			}
-			e := validateMedia(context.Background(), bin, "fixture.mkv")
+			e := validateMedia(exec.CommandContext(context.Background(), bin), "fixture.mkv")
 			if (e == nil) != scenario.ok {
 				t.Fatal(e)
 			}
@@ -336,7 +337,7 @@ printf '%s' '{"streams":[{"codec_type":"video"}],"format":{"duration":"10"}}'
 	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := validateMedia(context.Background(), bin, "fixture.mkv"); err != nil {
+	if err := validateMedia(exec.CommandContext(context.Background(), bin), "fixture.mkv"); err != nil {
 		t.Fatal(err)
 	}
 }

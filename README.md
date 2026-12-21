@@ -19,6 +19,8 @@ It has no web interface. Use Prowlarr alone to search and download, or connect S
 
 ### Docker Compose (recommended)
 
+These instructions describe the current source. For unreleased security changes, build this checkout using [the development instructions](CONTRIBUTING.md#development) and select the local image. The example image tag identifies an earlier release.
+
 Copy [compose.yaml](compose.yaml) into an empty directory. The example assumes that the Arr apps run directly on the same host. For other setups, see [Networking](#networking).
 
 ```yaml
@@ -26,10 +28,16 @@ services:
   twojlimitarr:
     image: ghcr.io/cojoj/twojlimitarr:0.1.1
     user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
     environment:
       TWOJLIMIT_USERNAME:
       TWOJLIMIT_PASSWORD:
       ADAPTER_API_KEY:
+      SEARCH_API_KEY:
+      DOWNLOAD_API_KEY:
       PUBLIC_URL: http://127.0.0.1:8486
       DOWNLOADS_ENABLED: "false"
     volumes:
@@ -41,21 +49,52 @@ services:
 ```
 
 1. Set `user` to the output of `id -u` and `id -g`, separated by a colon.
-2. Supply `TWOJLIMIT_USERNAME`, `TWOJLIMIT_PASSWORD` and `ADAPTER_API_KEY` through your shell environment or secret manager whenever you run Compose. The blank entries pass those variables through. Generate a unique API key once and keep it for the Arr apps. Keep credentials out of the YAML and shell history.
+2. Prefer [file-based secrets and separate client keys](#credentials-and-permissions). The blank entries also accept shell variables. For a minimal installation supply `TWOJLIMIT_USERNAME`, `TWOJLIMIT_PASSWORD` and `ADAPTER_API_KEY` whenever you run Compose. Keep credentials out of YAML and shell history.
 3. Choose an image. For a published release, use its attached Compose file. If you have no registry access or the version is unreleased, [build locally](CONTRIBUTING.md#development) and change `image` to `twojlimitarr:dev`.
 
 ```sh
-mkdir state downloads
+mkdir -m 700 state downloads
 docker compose up -d --wait
 curl -fsS http://127.0.0.1:8486/health
 ```
 
-Expect `status` to be `ok` and `downloads_enabled` to be `false`. This checks the adapter. A manual search tests the provider login.
+Expect only `{"status":"ok"}`. Use the admin key in the `X-Api-Key` header on `/health` to see download settings and RSS diagnostics. This checks the adapter. A manual search tests the provider login.
+
+### Credentials and permissions
+
+Use different random keys of at least 32 characters. Keep the Sonarr library credential separate from all adapter keys. Generate each separately with `openssl rand -hex 32`. Keep the admin key private when using scoped keys.
+
+| Credential | Where to configure it | Permissions |
+| --- | --- | --- |
+| `SEARCH_API_KEY` | Newznab indexer | Search, RSS and reference retrieval |
+| `DOWNLOAD_API_KEY` | SABnzbd download client | Indexer access, queue and history, including job removal. File deletion requires `ALLOW_DOWNLOAD_DELETE=true` |
+| `ADAPTER_API_KEY` | Administrator | All operations, including detailed health and file deletion. Also works in both client fields for single-key installations |
+
+When downloads are disabled, no role can change jobs or remove files. A search key still allows viewing RSS results derived from your configured library.
+
+For file-based credentials replace the `environment` and `volumes` blocks in the Compose example with the following.
+
+```yaml
+    environment:
+      TWOJLIMIT_USERNAME_FILE: /run/secrets/username
+      TWOJLIMIT_PASSWORD_FILE: /run/secrets/password
+      ADAPTER_API_KEY_FILE: /run/secrets/admin
+      SEARCH_API_KEY_FILE: /run/secrets/search
+      DOWNLOAD_API_KEY_FILE: /run/secrets/download
+      PUBLIC_URL: http://127.0.0.1:8486
+      DOWNLOADS_ENABLED: "false"
+    volumes:
+      - ./secrets:/run/secrets:ro
+      - ./state:/state
+      - ./downloads:/downloads
+```
+
+Make the directory accessible only to the dedicated adapter user (mode 0700) and each file readable only by its owner (0600). Put one value in each file. Omit unused optional keys. Never mount this directory or state into the Arr containers.
 
 ### Networking
 
 - **Same host** — Keep the defaults for native apps.
-- **Shared Docker network** — Join the same network as the Arr containers, set `PUBLIC_URL` to `http://twojlimitarr:8486` and use `twojlimitarr` as the SABnzbd host. You can remove `ports` if you do not need access from the host.
+- **Shared Docker network** — Use a dedicated network shared only by the adapter and trusted Arr containers, set `PUBLIC_URL` to `http://twojlimitarr:8486` and use `twojlimitarr` as the SABnzbd host. You can remove `ports` if you do not need access from the host.
 - **Private LAN** — Replace `127.0.0.1` in both `ports` and `PUBLIC_URL` with the server’s LAN address. Restrict access to trusted clients. Never expose this port to the internet.
 
 ### Docker CLI
@@ -63,13 +102,14 @@ Expect `status` to be `ok` and `downloads_enabled` to be `false`. This checks th
 Use the same environment variables and network settings as above. Substitute your locally built image if needed.
 
 ```sh
-mkdir state downloads
+mkdir -m 700 state downloads
 docker run -d \
   --name twojlimitarr \
+  --read-only --cap-drop ALL --security-opt no-new-privileges:true --pids-limit 128 \
   --user "$(id -u):$(id -g)" \
   -e TWOJLIMIT_USERNAME \
   -e TWOJLIMIT_PASSWORD \
-  -e ADAPTER_API_KEY \
+  -e ADAPTER_API_KEY -e SEARCH_API_KEY -e DOWNLOAD_API_KEY \
   -e PUBLIC_URL=http://127.0.0.1:8486 \
   -e DOWNLOADS_ENABLED=false \
   -v "$PWD/state:/state" \
@@ -86,7 +126,7 @@ docker run -d \
 | `user: "1000:1000"` | User and group that own the downloaded files. Use the output of `id -u` and `id -g`. The two folders must belong to that user. |
 | `TWOJLIMIT_USERNAME` | Your TwojLimit login. |
 | `TWOJLIMIT_PASSWORD` | Your TwojLimit password. |
-| `ADAPTER_API_KEY` | A key you choose, at least 32 characters. You paste the same key into Prowlarr, Sonarr and Radarr. `openssl rand -hex 32` makes one. |
+| `ADAPTER_API_KEY` | Required administrator key. Use separate indexer and download keys where possible. |
 | `PUBLIC_URL` | The address your Arr apps use to reach TwojLimitarr: `http://<this server's IP>:8486`. If they share a Docker network with it, `http://twojlimitarr:8486` also works. |
 | `DOWNLOADS_ENABLED` | `false` allows searching only. Set it to `true` once searches return what you expect. |
 | `./state:/state` | Queue and settings database. Keep it on a local disk, not a network share. One container per state folder. |
@@ -103,15 +143,15 @@ docker run -d \
 
 ### Prowlarr
 
-1. **Prowlarr → Indexers → Add → Generic Newznab.** URL `<PUBLIC_URL>/newznab`, API path `/api`, API key as above. Test it; it should report eight categories.
-2. **Prowlarr → Settings → Download Clients → Add → SABnzbd.** Host and port of TwojLimitarr, the same API key, category `*`.
+1. **Prowlarr → Indexers → Add → Generic Newznab.** URL `<PUBLIC_URL>/newznab`, API path `/api`, search key. Test it; it should report eight categories.
+2. **Prowlarr → Settings → Download Clients → Add → SABnzbd.** Host and port of TwojLimitarr, download key, category `*`.
 3. Search in Prowlarr with this indexer. Downloads go to the mounted downloads folder; Prowlarr does not import them into a media library.
 
 ### Sonarr and Radarr
 
-Sync the indexer from Prowlarr, or add a Newznab indexer directly in each app with URL `<PUBLIC_URL>/newznab` and `ADAPTER_API_KEY`. The API endpoint is `<PUBLIC_URL>/newznab/api`. Then, in each app:
+Sync the indexer from Prowlarr, or add a Newznab indexer directly in each app with URL `<PUBLIC_URL>/newznab` and the search key. The API endpoint is `<PUBLIC_URL>/newznab/api`. Then, in each app:
 
-- Add a SABnzbd download client pointing to TwojLimitarr's host and port, with `ADAPTER_API_KEY`, category `tv` in Sonarr or `movies` in Radarr, and tie the indexer to it.
+- Add a SABnzbd download client pointing to TwojLimitarr's host and port, with the download key, category `tv` in Sonarr or `movies` in Radarr, and tie the indexer to it.
 - Enable Completed Download Handling.
 - Mount the same downloads folder at `/downloads`, or add a Remote Path Mapping from `/downloads/` to where the app sees it.
 - Run the app as the same user as TwojLimitarr. Downloaded files are readable by their owner only.
@@ -130,10 +170,25 @@ Two rules keep this working:
 | `SONARR_URL`, `SONARR_API_KEY` | Let TwojLimitarr read your Sonarr library. Use Sonarr's address, such as `http://sonarr:8989`, and its API key. |
 | `RSS_ENABLED`, `RSS_SINCE` | With Sonarr access, offer a feed of missing episodes. |
 | `FFPROBE_PATH` | Check downloaded media for the expected stream type and a positive duration. |
-| `TWOJLIMIT_USERNAME_FILE`, `TWOJLIMIT_PASSWORD_FILE`, `ADAPTER_API_KEY_FILE`, `SONARR_API_KEY_FILE` | Read a credential from a file inside the container, such as a Docker secret, instead of the variable. Set the variable or its `_FILE` form, not both. |
+| `TWOJLIMIT_USERNAME_FILE`, `TWOJLIMIT_PASSWORD_FILE`, `ADAPTER_API_KEY_FILE`, `SEARCH_API_KEY_FILE`, `DOWNLOAD_API_KEY_FILE`, `SONARR_API_KEY_FILE` | Read a credential from a file inside the container, such as a Docker secret, instead of the variable. Set the variable or its `_FILE` form, not both. |
 | `LISTEN_ADDR` | Listen address inside the container; defaults to `0.0.0.0:8486`. Keep the port mapping and `PUBLIC_URL` consistent with it. |
 | `STATE_PATH` | Database file inside the container; defaults to `/state/adapter-go.db`. Keep its directory mounted persistently. |
 | `DOWNLOAD_DIR` | Download directory inside the container; defaults to `/downloads`. Keep its mount and the Arr apps' paths consistent. |
+
+### Transfer and privacy settings
+
+Add optional settings to the service environment. The three limits default to zero (unlimited).
+
+| Setting | Behavior |
+| --- | --- |
+| `MAX_FILE_BYTES` | Reject larger advertised files. |
+| `MAX_QUEUE_SIZE` | Limit active jobs, including paused and failed jobs. Duplicate grabs reuse the existing job. |
+| `DAILY_TRANSFER_BYTES` | Reserve the full advertised size before each provider resolution. The ledger survives restarts and resets at midnight UTC. |
+| `RETENTION_DAYS` | Defaults to 30. Hourly cleanup removes stale, unreferenced sources, archived jobs and expired discovery records. Set to 0 to disable cleanup. |
+| `DETAILED_LOGS` | Defaults to false. Enable temporarily to include filenames and redacted provider messages. |
+| `ALLOW_DOWNLOAD_DELETE` | Defaults to false. Allows the download key to remove job files when requested. Admins already have this permission. |
+
+Free space is checked before requesting a download link. The daily budget is a conservative local estimate for this database. Failed resolutions, resumes and manual retries may each consume a full reservation. Transport retries sharing one URL use one reservation. Restoring an old backup can rewind the ledger. Other clients and provider pricing can affect your real balance.
 
 ### Sonarr library and RSS
 
@@ -141,11 +196,13 @@ Sonarr can search and download without `SONARR_URL` or `SONARR_API_KEY`. Setting
 
 These checks apply only to results matched through the Sonarr library. Generic searches and title searches for shows outside that library do not get them. An unknown TVDB ID needs a title query to fall back to a plain search.
 
-For a feed of newly aired missing episodes, also set `RSS_ENABLED` to `"true"` and `RSS_SINCE` to a fixed start date such as `2025-01-01T00:00:00Z`, then enable RSS for the indexer. Only monitored, missing episodes aired since that date enter the feed, so do not keep moving the date. `http://<server>:8486/health` shows whether the feed is working.
+For a feed of newly aired missing episodes, also set `RSS_ENABLED` to `"true"` and `RSS_SINCE` to a fixed start date such as `2025-01-01T00:00:00Z`, then enable RSS for the indexer. Only monitored, missing episodes aired since that date enter the feed, so do not keep moving the date. An admin-authenticated request to `/health` shows whether the feed is working.
 
 ### Media check with `ffprobe`
 
 Every download must match the size from the search result, and a response that is an HTML page is rejected. That does not prove a video plays. Sonarr and Radarr inspect files when they import them; with Prowlarr alone nothing else does.
+
+This optional check requires Linux Landlock ABI 4 (Linux 6.7 or newer with Landlock enabled), procfs and a container policy that permits Landlock. Startup fails if the sandbox or probe cannot start. Leave `FFPROBE_PATH` unset on unsupported hosts. The probe receives a read-only input descriptor, an empty environment and restrictions on file access and TCP.
 
 To add a check, mount a static `ffprobe` binary for your architecture and point `FFPROBE_PATH` at it. The image does not include one. The check requires a video stream for video files, an audio stream for audio files, and a finite positive duration. It does not decode the entire file or guarantee complete playback.
 
@@ -160,13 +217,13 @@ The first log line shows `media-validation=ffprobe` when the check is active.
 
 ## Troubleshooting
 
-Start with `docker compose logs twojlimitarr` (or `docker logs twojlimitarr` for the CLI). It names each download, each failed request and the reason. Request logs omit query strings. Messages from TwojLimit are logged with links, your login and your password removed on a best-effort basis, so read a log before you share it.
+Start with `docker compose logs twojlimitarr` (or `docker logs twojlimitarr` for the CLI). Logs use job IDs and fixed errors by default. Detailed logging can reveal private information even after redaction. Avoid sharing raw logs.
 
 | Problem | Check |
 | --- | --- |
 | Container does not start | The log names the missing setting or the folder it cannot write. Both folders must belong to the user in `user:`. |
 | Arr app cannot connect | `PUBLIC_URL` must be reachable from the app, and the API key must match. The log records requests with a wrong key. |
-| Search fails | The log shows the reason TwojLimit gave. After a rejected login, TwojLimitarr waits 15 minutes before trying again. |
+| Search fails | Check the error category and temporarily enable detailed logging if needed. After a rejected login, TwojLimitarr waits 15 minutes before trying again. |
 | Grab is rejected | Check that `DOWNLOADS_ENABLED` is `true` and the file still exists (search again). For results matched through Sonarr, the series and episode must be monitored and the episode must have no file. |
 | Download shows as paused | It failed, or an app paused it. The log gives the job ID and the reason, such as disk space or account access. Fix the cause, then retry it with the command below. |
 | Import fails | Same downloads folder in both containers, same user, or a Remote Path Mapping. |
@@ -190,6 +247,8 @@ docker compose up -d --wait
 
 `latest` follows tested releases. The `main` tag only updates during private development. To follow releases automatically, use `:latest` and configure your container manager to pull and recreate the container when the image changes.
 
+The security update migrates the database to schema 3. Older builds need a pre-upgrade backup. Rotate the admin key to invalidate old result URLs that contained it, update your clients and repeat pending searches. Old tickets no longer work. New result links and tickets expire after one hour. Already queued jobs do not depend on these tickets.
+
 Before an update, let downloads finish, stop the container and copy the whole `state` folder. To roll back, stop the container, put that copy back and start the previous version. Downloads queued after the copy are lost. If you change the API key, update it in the Arr apps and search again; older search results stop working.
 
 ## Capabilities and limits
@@ -199,7 +258,7 @@ Before an update, let downloads finish, stop the container and copy the whole `s
 - One download at a time. The queue survives restarts, and downloads can be paused, resumed and retried. Partial downloads resume when the server supports byte ranges and the stored file validator; otherwise they may restart from the beginning.
 - Audio and Books categories support generic searches; dedicated music/book search APIs and Lidarr/Readarr compatibility are not provided.
 - Archive extraction and multipart files are not supported.
-- Meant for private networks. Use HTTPS across untrusted networks. Result links contain the API key, so a reverse proxy must not log query strings.
+- Meant for private networks. Use HTTPS across untrusted networks. Disable proxy query logging. Client requests can include API keys, and result links carry short-lived credentials.
 - `/health` reports that the service is running, not that your TwojLimit login works.
 
 ## Development and license

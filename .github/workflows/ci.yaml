@@ -24,7 +24,9 @@ jobs:
       - run: go test -race ./...
       - run: go vet ./...
       - run: go mod verify
+      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
       - run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/twojlimitarr-amd64 ./cmd/twojlimitarr
+      - run: bash .github/check-probe.sh /tmp/twojlimitarr-amd64
       - run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /tmp/twojlimitarr-arm64 ./cmd/twojlimitarr
   compose:
     runs-on: ubuntu-latest
@@ -55,13 +57,23 @@ jobs:
           cd "$root"
           docker compose config --quiet
       - run: docker build --build-arg VERSION="$VERSION" -t twojlimitarr:install-test .
+      - name: Install pinned Trivy
+        uses: aquasecurity/setup-trivy@v0.3.1
+        with:
+          version: v0.77.0
+          cache: false
+      - name: Scan tracked files and runtime image
+        run: |
+          trivy fs --scanners secret --exit-code 1 --skip-dirs .git .
+          trivy image --scanners vuln,secret --severity HIGH,CRITICAL --exit-code 1 twojlimitarr:install-test
       - name: Start and verify search-only defaults
         working-directory: ${{ runner.temp }}/twojlimitarr-install-test
         run: |
           docker compose up -d --wait --wait-timeout 120
           docker compose exec -T twojlimitarr /usr/local/bin/twojlimitarr --healthcheck
           docker compose exec -T twojlimitarr /usr/local/bin/twojlimitarr --version 2>&1 | grep -F "$VERSION"
-          curl --fail --silent http://127.0.0.1:8486/health | jq -e '.status == "ok" and .downloads_enabled == false and .discovery.enabled == false'
+          curl --fail --silent http://127.0.0.1:8486/health | jq -e '. == {"status":"ok"}'
+          curl --fail --silent -H "X-Api-Key: $ADAPTER_API_KEY" http://127.0.0.1:8486/health | jq -e '.status == "ok" and .downloads_enabled == false and .discovery.enabled == false'
           test "$(curl --silent -o /dev/null -w '%{http_code}' 'http://127.0.0.1:8486/api?mode=queue')" = 401
           curl --fail --silent -H "X-Api-Key: $ADAPTER_API_KEY" 'http://127.0.0.1:8486/api?mode=queue&output=json' | jq -e '.queue.slots | length == 0'
           test -s "$RUNNER_TEMP/twojlimitarr-install-test/state/adapter-go.db"

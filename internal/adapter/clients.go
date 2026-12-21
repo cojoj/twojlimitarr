@@ -83,6 +83,7 @@ const loginCooldown = 15 * time.Minute
 
 type TwojLimit struct {
 	username, password, base, token string
+	DetailedLogs                    bool
 	expires, blocked                time.Time
 	client                          *http.Client
 	mu                              sync.Mutex
@@ -101,7 +102,11 @@ func (p *TwojLimit) post(ctx context.Context, endpoint string, v url.Values) (ma
 		return nil, e
 	}
 	if truth(out["error"]) {
-		log.Printf("TwojLimit %s rejected the request: %s", endpoint, p.redact(out["error"]))
+		if p.DetailedLogs {
+			log.Printf("TwojLimit %s rejected the request: %s", endpoint, p.redact(out["error"]))
+		} else {
+			log.Printf("TwojLimit %s rejected the request", endpoint)
+		}
 		return nil, errRejected
 	}
 	return out, nil
@@ -109,7 +114,7 @@ func (p *TwojLimit) post(ctx context.Context, endpoint string, v url.Values) (ma
 
 var linkPattern = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*(?::|%3a)(?:/|%2f){2}\S+`)
 
-// Provider messages are logged for diagnosis. Links and anything echoing the account are removed first.
+// With detailed logs enabled, provider messages are logged for diagnosis. Links and anything echoing the account are removed first.
 // The provider's format is undocumented, so this is best effort.
 func (p *TwojLimit) redact(raw json.RawMessage) string {
 	s := string(raw)
@@ -295,7 +300,7 @@ func (p *TwojLimit) Resolve(ctx context.Context, s Source) (string, error) {
 	return f.URL, nil
 }
 func (p *TwojLimit) logFileError(endpoint string, raw json.RawMessage) {
-	if !truth(raw) {
+	if !p.DetailedLogs || !truth(raw) {
 		return
 	}
 	p.mu.Lock()

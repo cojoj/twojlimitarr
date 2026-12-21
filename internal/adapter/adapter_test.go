@@ -710,6 +710,10 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 		t.Setenv(k, "")
 	}
 	t.Setenv("SONARR_URL", "http://127.0.0.1:8989")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("Sonarr key reused for adapter")
+	}
+	t.Setenv("SONARR_API_KEY", "fixture-sonarr-key")
 	c, e := LoadConfig()
 	if e != nil || c.DownloadsEnabled || c.RSSEnabled || c.Listen != "127.0.0.1:8486" {
 		t.Fatal(c.Listen, e)
