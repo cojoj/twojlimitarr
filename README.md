@@ -19,14 +19,14 @@ It has no web interface. Use Prowlarr alone to search and download, or connect S
 
 ### Docker Compose (recommended)
 
-These instructions describe the current source. For unreleased security changes, build this checkout using [the development instructions](CONTRIBUTING.md#development) and select the local image. The example image tag identifies an earlier release.
+**Upgrading from 0.1.1?** Stop the adapter and back up the state directory before starting 0.2.0. This release migrates the database. Rotate the admin API key and refresh saved searches. See [Updating and backups](#updating-and-backups).
 
 Copy [compose.yaml](compose.yaml) into an empty directory. The example assumes that the Arr apps run directly on the same host. For other setups, see [Networking](#networking).
 
 ```yaml
 services:
   twojlimitarr:
-    image: ghcr.io/cojoj/twojlimitarr:0.1.1
+    image: ghcr.io/cojoj/twojlimitarr:0.2.0
     user: "1000:1000"
     read_only: true
     cap_drop: [ALL]
@@ -116,7 +116,7 @@ docker run -d \
   -v "$PWD/downloads:/downloads" \
   -p 127.0.0.1:8486:8486 \
   --restart unless-stopped \
-  ghcr.io/cojoj/twojlimitarr:0.1.1
+  ghcr.io/cojoj/twojlimitarr:0.2.0
 ```
 
 ## Parameters
@@ -238,7 +238,7 @@ Removing the item from the Arr app's queue deletes it instead.
 
 ## Updating and backups
 
-Version tags such as `0.1.1` identify a specific release. Change the version in `image:`, then:
+Version tags such as `0.2.0` identify a specific release. Change the version in `image:`, then:
 
 ```sh
 docker compose pull

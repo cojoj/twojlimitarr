@@ -1,6 +1,6 @@
 services:
   twojlimitarr:
-    image: ghcr.io/cojoj/twojlimitarr:0.1.1
+    image: ghcr.io/cojoj/twojlimitarr:0.2.0
     user: "1000:1000"
     read_only: true
     cap_drop: [ALL]
