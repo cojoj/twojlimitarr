@@ -19,16 +19,18 @@ It has no web interface. Use Prowlarr alone to search and download, or connect S
 
 ### Docker Compose (recommended)
 
-**Upgrading from 0.1.1?** Stop the adapter and back up the state directory before starting 0.2.0. This release migrates the database. Rotate the admin API key and refresh saved searches. See [Updating and backups](#updating-and-backups).
+**Upgrading an existing installation?** Back up the state directory and add the `tmpfs` mount below if your container has a read-only root filesystem. See [Updating and backups](#updating-and-backups) for migration and key rotation instructions.
 
 Copy [compose.yaml](compose.yaml) into an empty directory. The example assumes that the Arr apps run directly on the same host. For other setups, see [Networking](#networking).
 
 ```yaml
 services:
   twojlimitarr:
-    image: ghcr.io/cojoj/twojlimitarr:0.2.0
+    image: ghcr.io/cojoj/twojlimitarr:0.3.1
     user: "1000:1000"
     read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     pids_limit: 128
@@ -106,6 +108,7 @@ mkdir -m 700 state downloads
 docker run -d \
   --name twojlimitarr \
   --read-only --cap-drop ALL --security-opt no-new-privileges:true --pids-limit 128 \
+  --tmpfs /tmp:size=64m,mode=1777 \
   --user "$(id -u):$(id -g)" \
   -e TWOJLIMIT_USERNAME \
   -e TWOJLIMIT_PASSWORD \
@@ -116,7 +119,7 @@ docker run -d \
   -v "$PWD/downloads:/downloads" \
   -p 127.0.0.1:8486:8486 \
   --restart unless-stopped \
-  ghcr.io/cojoj/twojlimitarr:0.2.0
+  ghcr.io/cojoj/twojlimitarr:0.3.1
 ```
 
 ## Parameters
@@ -261,7 +264,13 @@ Removing the item from the Arr app's queue deletes it instead.
 
 ## Updating and backups
 
-Version tags such as `0.2.0` identify a specific release. Change the version in `image:`, then:
+Let downloads finish, stop the adapter and copy the whole `state` directory before upgrading. Keep the matching image version for rollback.
+
+SQLite may need temporary files during a migration. If you use an older Compose file with `read_only: true`, copy the `tmpfs` block from the [Compose example](#docker-compose-recommended) into your service. Pulling a new image alone leaves the old mount configuration in place.
+
+If startup fails with `disk I/O error (6410)`, check that `/tmp` is writable. The example allows up to 64 MiB. Increase it if your database needs more space.
+
+Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.3.1`, then run:
 
 ```sh
 docker compose pull
@@ -270,9 +279,9 @@ docker compose up -d --wait
 
 `latest` follows tested releases. The `main` tag only updates during private development. To follow releases automatically, use `:latest` and configure your container manager to pull and recreate the container when the image changes.
 
-The transfer limits update migrates the database to schema 4, even with both settings off. Restoring a backup also rolls back recorded spending. Older builds need a pre-upgrade backup. When upgrading from 0.1.1, rotate the admin key to invalidate old result URLs that contained it, update your clients and repeat pending searches. Old tickets no longer work. New result links and tickets expire after one hour. Already queued jobs do not depend on these tickets.
+Versions 0.3.0 and 0.3.1 use schema 4, even with transfer limits disabled. When upgrading from 0.1.1, rotate the admin key to invalidate old result URLs that contained it, update your clients and repeat pending searches. Old tickets no longer work. New result links and tickets expire after one hour. Already queued jobs do not depend on these tickets.
 
-Before an update, let downloads finish, stop the container and copy the whole `state` folder. To roll back, stop the container, put that copy back and start the previous version. Downloads queued after the copy are lost. If you change the API key, update it in the Arr apps and search again; older search results stop working.
+To roll back, stop the container, restore the pre-upgrade copy of `state` and start the previous version. Restoring a backup rewinds recorded spending and removes jobs queued after the backup.
 
 ## Capabilities and limits
 
