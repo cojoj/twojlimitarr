@@ -100,33 +100,7 @@ jobs:
         run: |
           docker compose down
           mv state state-fresh
-          mkdir state
-          python3 - <<'PY'
-          import sqlite3
-
-          with sqlite3.connect("state/adapter-go.db") as db:
-              db.executescript("""
-                  PRAGMA application_id=1414285127;
-                  PRAGMA user_version=2;
-                  CREATE TABLE sources(id TEXT PRIMARY KEY, data BLOB NOT NULL);
-                  CREATE TABLE jobs(id TEXT PRIMARY KEY, episode_key TEXT NOT NULL, status TEXT NOT NULL, archived INTEGER NOT NULL, data BLOB NOT NULL);
-                  WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<2048)
-                  INSERT INTO sources SELECT printf('%064x', n), CAST('{"filename":"fixture.mkv"}' AS BLOB) FROM seq;
-                  INSERT INTO jobs VALUES('test', 'fixture', 'Paused', 0, '{"ID":"test","Status":"Paused"}');
-              """)
-          PY
-          docker compose up -d --wait --wait-timeout 60
-          test "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' "$(docker compose ps -q twojlimitarr)")" = true
-          docker compose stop twojlimitarr
-          python3 - <<'PY'
-          import sqlite3
-
-          with sqlite3.connect("state/adapter-go.db") as db:
-              assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-              assert db.execute("PRAGMA user_version").fetchone() == (4,)
-              assert db.execute("SELECT COUNT(*) FROM sources WHERE seen > 0").fetchone() == (2048,)
-              assert db.execute("SELECT status FROM jobs WHERE id='test' AND updated > 0").fetchone() == ("Paused",)
-          PY
+          python3 "$GITHUB_WORKSPACE/.github/check-migration.py"
       - name: Logs and cleanup
         working-directory: ${{ runner.temp }}/twojlimitarr-install-test
         if: always()
