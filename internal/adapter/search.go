@@ -34,6 +34,7 @@ func NewApp(c Config, s *Store, p Provider, cat Catalog, q *Queue) *App {
 	q.maxFileBytes, q.dailyBytes, q.maxQueue = c.MaxFileBytes, c.DailyBytes, c.MaxQueue
 	q.detailedLogs = c.DetailedLogs
 	q.limits = c.Limits
+	q.serverDownloads = c.ServerDownloadsEnabled
 	a := &App{requests: make(chan struct{}, 32), Config: c, Store: s, Provider: p, Catalog: cat, Queue: q, cache: map[string]cachedSearch{}}
 	if c.RadarrURL != "" {
 		a.radarr = NewRadarr(c.RadarrURL, c.RadarrKey)
@@ -119,6 +120,11 @@ func (a *App) searchEpisodes(ctx context.Context, show Series, season, ep int) (
 	})
 }
 
+func validSourceURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && u.Hostname() != "" && u.User == nil && (u.Scheme == "http" || u.Scheme == "https")
+}
+
 func (a *App) search(ctx context.Context, key, query string, accept func(*Source) bool) ([]Source, error) {
 	a.searchMu.Lock()
 	defer a.searchMu.Unlock()
@@ -146,8 +152,7 @@ func (a *App) search(ctx context.Context, key, query string, accept func(*Source
 		if !safeName(row.Filename) || row.Size <= 0 {
 			continue
 		}
-		u, err := url.Parse(row.URL)
-		if err != nil || u.Hostname() == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		if !validSourceURL(row.URL) {
 			continue
 		}
 		src := Source{Filename: row.Filename, Size: row.Size, URL: row.URL, Host: row.Host, Category: classify(row.Filename)}

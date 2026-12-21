@@ -717,6 +717,7 @@ func TestHTTPBodyLimitsAndSafeErrors(t *testing.T) {
 	}
 }
 func TestConfigDefaultsAndValidation(t *testing.T) {
+	t.Setenv("SERVER_DOWNLOADS_ENABLED", "")
 	for _, k := range []string{"TWOJLIMIT_USERNAME", "TWOJLIMIT_PASSWORD", "SONARR_API_KEY", "ADAPTER_API_KEY"} {
 		t.Setenv(k, strings.Repeat("fixture-", 8))
 		t.Setenv(k+"_FILE", "")
@@ -730,8 +731,16 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 	}
 	t.Setenv("SONARR_API_KEY", "fixture-sonarr-key")
 	c, e := LoadConfig()
-	if e != nil || c.DownloadsEnabled || c.RSSEnabled || c.Listen != "127.0.0.1:8486" {
+	if e != nil || c.DownloadsEnabled || c.ServerDownloadsEnabled || c.RSSEnabled || c.Listen != "127.0.0.1:8486" {
 		t.Fatal(c.Listen, e)
+	}
+	t.Setenv("SERVER_DOWNLOADS_ENABLED", "bad")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("invalid server download flag accepted")
+	}
+	t.Setenv("SERVER_DOWNLOADS_ENABLED", "true")
+	if cfg, err := LoadConfig(); err != nil || !cfg.ServerDownloadsEnabled || cfg.DownloadsEnabled {
+		t.Fatal("unexpected server download settings", err)
 	}
 	t.Setenv("RSS_ENABLED", "true")
 	t.Setenv("RSS_SINCE", "2025-01-01")

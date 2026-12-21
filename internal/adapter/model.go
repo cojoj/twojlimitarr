@@ -81,8 +81,9 @@ type Job struct {
 	Archived   bool
 	Validator  string
 	DeleteData bool
-	RetryAt    int64 `json:",omitempty"`
-	AttemptID  int64 `json:",omitempty"`
+	RetryAt    int64           `json:",omitempty"`
+	AttemptID  int64           `json:",omitempty"`
+	Server     *ServerTransfer `json:",omitempty"`
 }
 type Series struct {
 	ID              int    `json:"id"`
@@ -116,6 +117,7 @@ type SearchRow struct {
 type FileQuote struct {
 	Hash   string
 	Charge *int64
+	Server bool
 }
 type Provider interface {
 	Search(context.Context, string) ([]SearchRow, error)
