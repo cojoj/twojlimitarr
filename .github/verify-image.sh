@@ -8,6 +8,10 @@ docker buildx imagetools inspect "$image" --format '{{json .Image}}' |
     all(.["linux/amd64"], .["linux/arm64"];
       .config.Labels["org.opencontainers.image.revision"] == $rev and
       .config.Labels["org.opencontainers.image.version"] == $version)' >/dev/null
+# BuildKit uses different build type identifiers in SLSA v0.2 and v1.
 docker buildx imagetools inspect "$image" --format '{{json .Provenance}}' |
   jq -e 'all(.["linux/amd64"], .["linux/arm64"];
-    .SLSA | type == "object" and ((.buildType // .buildDefinition.buildType) | startswith("https://mobyproject.org/buildkit@")))' >/dev/null
+    .SLSA | type == "object" and (
+      .buildType == "https://mobyproject.org/buildkit@v1" or
+      .buildDefinition.buildType == "https://github.com/moby/buildkit/blob/master/docs/attestations/slsa-definitions.md"
+    ))' >/dev/null
