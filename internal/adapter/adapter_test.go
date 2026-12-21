@@ -561,7 +561,7 @@ func TestPathAndURLConfinement(t *testing.T) {
 func TestDiscoveryCutoffPersistenceAndFailure(t *testing.T) {
 	a, p, c := fixture(t)
 	now := time.Now().Truncate(time.Second)
-	c.candidates = []Candidate{{Source: Source{SeriesID: 1, Season: 1, Episode: 2}, TVDB: 100}}
+	c.candidates = []Candidate{{Source: Source{SeriesID: 1, Season: 1, Episode: 2}, show: c.shows[0]}}
 	d := NewDiscovery(a, now.Add(-time.Hour))
 	a.Discovery = d
 	if e := d.Refresh(context.Background(), now); e != nil {
@@ -610,7 +610,7 @@ func TestDiscoveryFairnessAndLimit(t *testing.T) {
 	a, p, c := fixture(t)
 	now := time.Now()
 	for ep := 1; ep <= 21; ep++ {
-		c.candidates = append(c.candidates, Candidate{Source: Source{SeriesID: 1, Season: 1, Episode: ep}, TVDB: 100})
+		c.candidates = append(c.candidates, Candidate{Source: Source{SeriesID: 1, Season: 1, Episode: ep}, show: c.shows[0]})
 	}
 	d := NewDiscovery(a, now.Add(-time.Hour))
 	for i, want := range []int32{10, 20, 21} {
@@ -721,7 +721,7 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 		t.Setenv(k, strings.Repeat("fixture-", 8))
 		t.Setenv(k+"_FILE", "")
 	}
-	for _, k := range []string{"DOWNLOADS_ENABLED", "RSS_ENABLED", "RSS_SINCE", "LISTEN_ADDR", "PUBLIC_URL", "SONARR_URL", "STATE_PATH", "DOWNLOAD_DIR"} {
+	for _, k := range []string{"DOWNLOADS_ENABLED", "RSS_ENABLED", "RSS_SINCE", "LISTEN_ADDR", "PUBLIC_URL", "SONARR_URL", "RADARR_URL", "RADARR_API_KEY", "RADARR_API_KEY_FILE", "STATE_PATH", "DOWNLOAD_DIR"} {
 		t.Setenv(k, "")
 	}
 	t.Setenv("SONARR_URL", "http://127.0.0.1:8989")

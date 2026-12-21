@@ -158,7 +158,14 @@ func (a *App) Feed(rows []Source, offset, limit int, placeholder bool, testCateg
 			date = time.Now()
 		}
 		link := a.resultLink(v.ID)
-		r.Channel.Items = append(r.Channel.Items, item{Title: v.Filename, Date: date.UTC().Format("Mon, 02 Jan 2006 15:04:05 GMT"), GUID: guid{Value: v.ID}, Link: link, Enclosure: enclosure{link, v.Size, "application/x-nzb"}, Attrs: []attribute{{"category", strconv.Itoa(v.CategoryID())}, {"size", strconv.FormatInt(v.Size, 10)}}})
+		attrs := []attribute{{"category", strconv.Itoa(v.CategoryID())}, {"size", strconv.FormatInt(v.Size, 10)}}
+		if v.TMDB > 0 {
+			attrs = append(attrs, attribute{"tmdbid", strconv.Itoa(v.TMDB)})
+		}
+		if v.IMDB != "" {
+			attrs = append(attrs, attribute{"imdb", v.IMDB})
+		}
+		r.Channel.Items = append(r.Channel.Items, item{Title: v.Filename, Date: date.UTC().Format("Mon, 02 Jan 2006 15:04:05 GMT"), GUID: guid{Value: v.ID}, Link: link, Enclosure: enclosure{link, v.Size, "application/x-nzb"}, Attrs: attrs})
 	}
 	b, e := xml.Marshal(r)
 	return append([]byte(xml.Header), b...), e

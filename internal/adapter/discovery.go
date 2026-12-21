@@ -4,9 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
-	"net/url"
 	"sort"
-	"strconv"
 	"sync"
 	"time"
 )
@@ -36,29 +34,51 @@ type Discovery struct {
 	since                time.Time
 	mu                   sync.Mutex
 	refreshMu            sync.Mutex
-	eligible             map[string]bool
+	eligible             map[string]*movie // nil for Sonarr episodes
+	movieCount           int
 	ready                bool
 	started, lastSuccess time.Time
 	lastError            string
 }
 
 func NewDiscovery(a *App, since time.Time) *Discovery {
-	return &Discovery{app: a, since: since, started: time.Now(), eligible: map[string]bool{}}
+	return &Discovery{app: a, since: since, started: time.Now()}
 }
 func (d *Discovery) Refresh(ctx context.Context, now time.Time) (err error) {
 	d.refreshMu.Lock()
 	defer d.refreshMu.Unlock()
+	updated := false
 	defer func() {
-		if err != nil {
+		if err != nil && !updated {
 			d.mu.Lock()
 			d.ready = false
 			d.lastError = err.Error()
 			d.mu.Unlock()
 		}
 	}()
-	candidates, err := d.app.Catalog.Candidates(ctx, d.since, now)
-	if err != nil {
-		return &discoveryError{stage: "sonarr catalog", cause: err}
+	var catalogErr error
+	var candidates []Candidate
+	healthy := false
+	if d.app.Catalog != nil {
+		episodes, e := d.app.Catalog.Candidates(ctx, d.since, now)
+		if e != nil {
+			catalogErr = &discoveryError{stage: "sonarr catalog", cause: e}
+		} else {
+			healthy = true
+			candidates = append(candidates, episodes...)
+		}
+	}
+	if d.app.radarr != nil {
+		movies, e := d.app.radarr.candidates(ctx, d.since, now)
+		if e != nil {
+			catalogErr = errors.Join(catalogErr, &discoveryError{stage: "radarr catalog", cause: e})
+		} else {
+			healthy = true
+			candidates = append(candidates, movies...)
+		}
+	}
+	if !healthy && catalogErr != nil {
+		return &catalogOutage{catalogErr}
 	}
 	checked, err := d.app.Store.Checks()
 	if err != nil {
@@ -75,20 +95,34 @@ func (d *Discovery) Refresh(ctx context.Context, now time.Time) (err error) {
 		}
 		return a.Before(b)
 	})
-	eligible := map[string]bool{}
-	count := 0
+	eligible := map[string]*movie{}
+	count, movieCount := 0, 0
 	for _, v := range candidates {
-		eligible[v.Key()] = true
+		if _, ok := eligible[v.Key()]; ok {
+			continue
+		}
+		eligible[v.Key()] = v.movie
+		if v.movie != nil {
+			movieCount++
+		}
 		if pending[v.Key()] || now.Sub(checked[v.Key()]) < time.Hour || count >= 10 {
 			continue
 		}
 		count++
-		rows, e := d.app.Search(ctx, url.Values{"tvdbid": {strconv.Itoa(v.TVDB)}, "season": {strconv.Itoa(v.Season)}, "ep": {strconv.Itoa(v.Episode)}})
+		var rows []Source
+		var e error
+		stage := "episode search"
+		if v.movie != nil {
+			stage = "movie search"
+			rows, e = d.app.searchMovie(ctx, v.movie, v.movie.Title, v.movie.Year)
+		} else {
+			rows, e = d.app.searchEpisodes(ctx, v.show, v.Season, v.Episode)
+		}
 		if e != nil {
 			if err = d.app.Store.Record(v.Key(), nil, now); err != nil {
 				return &discoveryError{stage: "state record failed search", cause: err}
 			}
-			return &discoveryError{stage: "episode search", cause: e}
+			return &discoveryError{stage: stage, cause: e}
 		}
 		if err = d.app.Store.Record(v.Key(), rows, now); err != nil {
 			return &discoveryError{stage: "state record releases", cause: err}
@@ -96,11 +130,16 @@ func (d *Discovery) Refresh(ctx context.Context, now time.Time) (err error) {
 	}
 	d.mu.Lock()
 	d.eligible = eligible
+	d.movieCount = movieCount
 	d.ready = true
 	d.lastError = ""
+	if catalogErr != nil {
+		d.lastError = catalogErr.Error()
+	}
 	d.lastSuccess = now
+	updated = true
 	d.mu.Unlock()
-	return nil
+	return catalogErr
 }
 func (d *Discovery) Releases() ([]Source, error) {
 	d.mu.Lock()
@@ -118,9 +157,11 @@ func (d *Discovery) Releases() ([]Source, error) {
 	}
 	out := []Source{}
 	for _, s := range rows {
-		if d.eligible[s.Key()] && !pending[s.Key()] {
-			out = append(out, s)
+		m, ok := d.eligible[s.Key()]
+		if !ok || pending[s.Key()] || (m != nil && !m.matchesSource(s)) {
+			continue
 		}
+		out = append(out, s)
 	}
 	return out, nil
 }
@@ -132,8 +173,12 @@ func (d *Discovery) Health() (map[string]any, bool) {
 		last = d.started
 	}
 	stale := time.Since(last) > time.Hour
-	return map[string]any{"enabled": true, "since": d.since, "ready": d.ready, "eligible_episodes": len(d.eligible), "last_success": d.lastSuccess, "error": d.lastError, "stale": stale}, d.lastError == "" && !stale
+	return map[string]any{"enabled": true, "since": d.since, "ready": d.ready, "eligible_episodes": len(d.eligible) - d.movieCount, "eligible_movies": d.movieCount, "last_success": d.lastSuccess, "error": d.lastError, "stale": stale}, d.lastError == "" && !stale
 }
+
+// A complete outage occurs before any provider searches, so it is safe to retry early.
+type catalogOutage struct{ error }
+
 func (d *Discovery) Run(ctx context.Context) {
 	retry := 10 * time.Second
 	failed := false
@@ -146,9 +191,8 @@ func (d *Discovery) Run(ctx context.Context) {
 			return
 		}
 		delay := 15 * time.Minute
-		var failure *discoveryError
-		if errors.As(err, &failure) && failure.stage == "sonarr catalog" {
-			// Catalog failures happen before provider searches; retrying cannot expand them.
+		var failure *catalogOutage
+		if errors.As(err, &failure) {
 			delay = retry
 			retry = min(2*retry, time.Minute)
 		} else {

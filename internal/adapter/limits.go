@@ -102,6 +102,12 @@ func (q *Queue) resolve(ctx context.Context, id string, src Source) (string, err
 	var attempt int64
 	var reservationErr error
 	raw, err := q.provider.Download(ctx, quote.Hash, func() error {
+		if src.MovieID != 0 || q.unmatchedMovie(src) {
+			if e := q.recheck(ctx, id, &src); e != nil {
+				reservationErr = fail(e.Error())
+				return reservationErr
+			}
+		}
 		attempt, reservationErr = q.reserveDownload(ctx, id, src.Size, charge)
 		return reservationErr
 	})

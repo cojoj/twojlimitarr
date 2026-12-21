@@ -131,7 +131,7 @@ func TestDiscoverySearchFailureKeepsPollingInterval(t *testing.T) {
 	logs := captureDiscoveryLogs(t)
 	synctest.Test(t, func(t *testing.T) {
 		a, p, c := fixture(t)
-		c.candidates = []Candidate{{Source: Source{SeriesID: 1, Season: 1, Episode: 2}, TVDB: 100}}
+		c.candidates = []Candidate{{Source: Source{SeriesID: 1, Season: 1, Episode: 2}, show: c.shows[0]}}
 		p.err = errors.New("provider response contains secret-token")
 		d := NewDiscovery(a, time.Now().Add(-time.Hour))
 		ctx, cancel := context.WithCancel(context.Background())

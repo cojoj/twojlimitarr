@@ -36,6 +36,9 @@ func apiClient() *http.Client {
 	return &http.Client{Timeout: apiTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("API redirects are not supported") }}
 }
 func requestJSON(ctx context.Context, client *http.Client, method, target string, form url.Values, key string, out any) error {
+	return requestJSONLimit(ctx, client, method, target, form, key, out, 8<<20)
+}
+func requestJSONLimit(ctx context.Context, client *http.Client, method, target string, form url.Values, key string, out any, limit int64) error {
 	var body io.Reader
 	if form != nil {
 		body = strings.NewReader(form.Encode())
@@ -71,8 +74,8 @@ func requestJSON(ctx context.Context, client *http.Client, method, target string
 	if resp.StatusCode != 200 {
 		return &upstreamHTTPError{status: resp.StatusCode}
 	}
-	b, e := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024+1))
-	if e != nil || len(b) > 8*1024*1024 {
+	b, e := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if e != nil || int64(len(b)) > limit {
 		return errors.New("invalid upstream response")
 	}
 	if e = json.Unmarshal(b, out); e != nil {
@@ -416,7 +419,7 @@ func (s *Sonarr) Candidates(ctx context.Context, since, now time.Time) ([]Candid
 		if !ok || !v.Monitored || v.HasFile || e != nil || aired.Before(since) || aired.After(now) {
 			continue
 		}
-		c := Candidate{Source: Source{SeriesID: v.SeriesID, Season: v.Season, Episode: v.Episode}, TVDB: show.TVDB}
+		c := Candidate{Source: Source{SeriesID: v.SeriesID, Season: v.Season, Episode: v.Episode}, show: show}
 		if !seen[c.Key()] {
 			out = append(out, c)
 			seen[c.Key()] = true

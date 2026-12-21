@@ -263,7 +263,7 @@ func writeJob(db sqlWriter, j Job) error {
 	if e != nil {
 		return e
 	}
-	_, e = db.Exec("UPDATE jobs SET status=?,archived=?,data=?,updated=unixepoch() WHERE id=?", j.Status, j.Archived, b, j.ID)
+	_, e = db.Exec("UPDATE jobs SET episode_key=?,status=?,archived=?,data=?,updated=unixepoch() WHERE id=?", j.EpisodeKey, j.Status, j.Archived, b, j.ID)
 	return e
 }
 func (s *Store) Pending() (map[string]bool, error) {

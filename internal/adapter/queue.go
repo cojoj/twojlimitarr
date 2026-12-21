@@ -32,6 +32,7 @@ type Queue struct {
 	store        *Store
 	provider     Provider
 	catalog      Catalog
+	radarr       *Radarr
 	directory    string
 	enabled      bool
 	maxFileBytes int64
@@ -93,7 +94,46 @@ func NewQueue(s *Store, p Provider, c Catalog, dir, ffprobe string, enabled bool
 	return q, nil
 }
 func (q *Queue) Close() error { q.client.CloseIdleConnections(); return q.root.Close() }
+
+func (q *Queue) unmatchedMovie(src Source) bool {
+	return q.radarr != nil && src.MovieID == 0 && src.SeriesID == 0 && src.CategoryID() == 2000
+}
+
+// A generic release may have entered Radarr since admission. Claim its TMDB
+// key before spending so another release cannot race this job into the queue.
+func (q *Queue) recheck(ctx context.Context, id string, src *Source) error {
+	if !q.unmatchedMovie(*src) {
+		return q.eligible(ctx, *src)
+	}
+	matched, err := q.radarr.identify(ctx, *src)
+	if err != nil || matched.MovieID == 0 {
+		return err
+	}
+	if err := q.eligible(ctx, matched); err != nil {
+		return err
+	}
+	matched, err = q.store.SaveSource(matched)
+	if err != nil {
+		return errRadarrCheck
+	}
+	err = q.store.Mutate(id, func(j *Job) error {
+		if j.Status != "Downloading" || j.Archived || j.SourceID != src.ID {
+			return errInterrupted
+		}
+		j.SourceID, j.EpisodeKey = matched.ID, matched.Key()
+		return nil
+	})
+	if err != nil {
+		return errors.New("could not claim Radarr movie; check for another queued release")
+	}
+	*src = matched
+	return nil
+}
+
 func (q *Queue) eligible(ctx context.Context, src Source) error {
+	if src.MovieID != 0 {
+		return q.radarr.eligible(ctx, src)
+	}
 	if src.SeriesID == 0 {
 		return nil
 	}
@@ -146,6 +186,19 @@ func (q *Queue) Add(ctx context.Context, id string, paused bool, category string
 	s, e := q.store.Source(id)
 	if e != nil {
 		return "", e
+	}
+	if q.unmatchedMovie(s) {
+		// Plain searches and previously issued references can also point to a library movie.
+		s, e = q.radarr.identify(ctx, s)
+		if e != nil {
+			return "", e
+		}
+		if s.MovieID != 0 {
+			s, e = q.store.SaveSource(s)
+			if e != nil {
+				return "", e
+			}
+		}
 	}
 	if e := q.eligible(ctx, s); e != nil {
 		return "", e
