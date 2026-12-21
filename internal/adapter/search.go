@@ -32,6 +32,7 @@ type App struct {
 func NewApp(c Config, s *Store, p Provider, cat Catalog, q *Queue) *App {
 	q.maxFileBytes, q.dailyBytes, q.maxQueue = c.MaxFileBytes, c.DailyBytes, c.MaxQueue
 	q.detailedLogs = c.DetailedLogs
+	q.limits = c.Limits
 	return &App{requests: make(chan struct{}, 32), Config: c, Store: s, Provider: p, Catalog: cat, Queue: q, cache: map[string]cachedSearch{}}
 }
 func number(p url.Values, key string) (int, error) {

@@ -81,7 +81,11 @@ func TestTwojLimitAPIContract(t *testing.T) {
 			if checks.Load() != 0 || downloads.Load() != 0 {
 				t.Fatal("search generated download")
 			}
-			raw, e := p.Resolve(context.Background(), Source{Filename: testName, URL: rows[0].URL})
+			quote, e := p.Check(context.Background(), Source{Filename: testName, URL: rows[0].URL})
+			if e != nil || quote.Charge != nil {
+				t.Fatal("expected a file without a quote", e)
+			}
+			raw, e := p.Download(context.Background(), quote.Hash, func() error { return nil })
 			if e != nil || raw != "https://direct.twojlimit.pl/fixture-signed" {
 				t.Fatal(raw, e)
 			}
@@ -195,7 +199,7 @@ func TestChangedFilenameNeverGeneratesDownload(t *testing.T) {
 	defer srv.Close()
 	p := NewTwojLimit("fixture-user", "fixture-password")
 	p.base = srv.URL + "/"
-	if _, e := p.Resolve(context.Background(), Source{Filename: testName, URL: "https://files.example.test/fixture"}); e == nil {
+	if _, e := p.Check(context.Background(), Source{Filename: testName, URL: "https://files.example.test/fixture"}); e == nil {
 		t.Fatal("changed file accepted")
 	}
 	if downloads.Load() != 0 {

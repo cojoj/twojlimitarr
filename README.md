@@ -167,6 +167,8 @@ Two rules keep this working:
 
 | Setting | Function |
 | --- | --- |
+| `DAILY_TRANSFER_LIMIT_GIB` | Limit the total transfer requested by this adapter per Warsaw calendar day. |
+| `MIN_TRANSFER_REMAINING_GIB` | Keep a reserve in the standard TwojLimit balance. |
 | `SONARR_URL`, `SONARR_API_KEY` | Let TwojLimitarr read your Sonarr library. Use Sonarr's address, such as `http://sonarr:8989`, and its API key. |
 | `RSS_ENABLED`, `RSS_SINCE` | With Sonarr access, offer a feed of missing episodes. |
 | `FFPROBE_PATH` | Check downloaded media for the expected stream type and a positive duration. |
@@ -174,6 +176,27 @@ Two rules keep this working:
 | `LISTEN_ADDR` | Listen address inside the container; defaults to `0.0.0.0:8486`. Keep the port mapping and `PUBLIC_URL` consistent with it. |
 | `STATE_PATH` | Database file inside the container; defaults to `/state/adapter-go.db`. Keep its directory mounted persistently. |
 | `DOWNLOAD_DIR` | Download directory inside the container; defaults to `/downloads`. Keep its mount and the Arr apps' paths consistent. |
+
+### Transfer limits
+
+Both GiB settings are off by default. Add either or both under the service's `environment` in Compose. Use positive amounts with up to nine decimal places. Remove a setting to disable it.
+
+```yaml
+    environment:
+      DAILY_TRANSFER_LIMIT_GIB: "10"
+      MIN_TRANSFER_REMAINING_GIB: "50"
+```
+
+This example caps daily requests at 10 GiB and aims to keep 50 GiB in reserve. TwojLimitarr checks disk space and TwojLimit's quoted cost before asking for a download. For a nonzero charge, the reserve check reads the current standard balance, assumes the full cost comes from it and leaves an extra 0.01 GiB for rounding. This can pause a download even when Premium or bonus transfer is available. Another client spending at the same time can reduce the balance below the reserve.
+
+Choose one daily limit. `DAILY_TRANSFER_LIMIT_GIB` uses quoted charges and Warsaw time. `DAILY_TRANSFER_BYTES` uses advertised file sizes and UTC. Enabling both prevents startup. They keep separate totals, so switching mid-day can leave earlier spending uncounted. The minimum balance setting works with either.
+
+- With `DAILY_TRANSFER_LIMIT_GIB`, a file that fits the daily limit but exceeds today's remaining budget waits until midnight in Europe/Warsaw. Smaller jobs can still run. Manually pausing the waiting job cancels its automatic retry. Exhausting `DAILY_TRANSFER_BYTES` still requires a manual retry.
+- If a file exceeds the entire daily limit, would use the reserve, or cannot be priced reliably, it stays paused. Check the queue message or logs, fix the cause and [retry manually](#troubleshooting).
+- With either GiB setting enabled, the adapter records each quote in the state database before requesting a download. The daily total survives restarts and job deletion. Spending outside this adapter or while both GiB settings were off is excluded.
+- An interrupted or unsuccessful request may already have consumed transfer. Its quote still counts. Check your TwojLimit account before retrying. A new download request gets a fresh quote. Retrying the same direct link uses the original reservation.
+- With either GiB setting enabled, restart recovery checks only the current attempt. A job interrupted before its reservation returns to the queue. A job interrupted after reserving transfer stays paused for review.
+- With a daily limit, the adapter waits out the final 30 seconds before the reset so the download request has time to connect. Waiting jobs retry automatically after midnight with a fresh quote.
 
 ### Transfer and privacy settings
 
@@ -183,7 +206,7 @@ Add optional settings to the service environment. The three limits default to ze
 | --- | --- |
 | `MAX_FILE_BYTES` | Reject larger advertised files. |
 | `MAX_QUEUE_SIZE` | Limit active jobs, including paused and failed jobs. Duplicate grabs reuse the existing job. |
-| `DAILY_TRANSFER_BYTES` | Reserve the full advertised size before each provider resolution. The ledger survives restarts and resets at midnight UTC. |
+| `DAILY_TRANSFER_BYTES` | Reserve the full advertised size after the file check and login, just before requesting the download link. The ledger survives restarts and resets at midnight UTC. |
 | `RETENTION_DAYS` | Defaults to 30. Hourly cleanup removes stale, unreferenced sources, archived jobs and expired discovery records. Set to 0 to disable cleanup. |
 | `DETAILED_LOGS` | Defaults to false. Enable temporarily to include filenames and redacted provider messages. |
 | `ALLOW_DOWNLOAD_DELETE` | Defaults to false. Allows the download key to remove job files when requested. Admins already have this permission. |
@@ -225,7 +248,7 @@ Start with `docker compose logs twojlimitarr` (or `docker logs twojlimitarr` for
 | Arr app cannot connect | `PUBLIC_URL` must be reachable from the app, and the API key must match. The log records requests with a wrong key. |
 | Search fails | Check the error category and temporarily enable detailed logging if needed. After a rejected login, TwojLimitarr waits 15 minutes before trying again. |
 | Grab is rejected | Check that `DOWNLOADS_ENABLED` is `true` and the file still exists (search again). For results matched through Sonarr, the series and episode must be monitored and the episode must have no file. |
-| Download shows as paused | It failed, or an app paused it. The log gives the job ID and the reason, such as disk space or account access. Fix the cause, then retry it with the command below. |
+| Download shows as paused | Check the log for the job ID and reason. A [quoted cost budget wait](#transfer-limits) retries at midnight in Warsaw. For other pauses, fix the cause and retry with the command below. |
 | Import fails | Same downloads folder in both containers, same user, or a Remote Path Mapping. |
 
 To retry a failed download:
@@ -247,7 +270,7 @@ docker compose up -d --wait
 
 `latest` follows tested releases. The `main` tag only updates during private development. To follow releases automatically, use `:latest` and configure your container manager to pull and recreate the container when the image changes.
 
-The security update migrates the database to schema 3. Older builds need a pre-upgrade backup. Rotate the admin key to invalidate old result URLs that contained it, update your clients and repeat pending searches. Old tickets no longer work. New result links and tickets expire after one hour. Already queued jobs do not depend on these tickets.
+The transfer limits update migrates the database to schema 4, even with both settings off. Restoring a backup also rolls back recorded spending. Older builds need a pre-upgrade backup. When upgrading from 0.1.1, rotate the admin key to invalidate old result URLs that contained it, update your clients and repeat pending searches. Old tickets no longer work. New result links and tickets expire after one hour. Already queued jobs do not depend on these tickets.
 
 Before an update, let downloads finish, stop the container and copy the whole `state` folder. To roll back, stop the container, put that copy back and start the previous version. Downloads queued after the copy are lost. If you change the API key, update it in the Arr apps and search again; older search results stop working.
 

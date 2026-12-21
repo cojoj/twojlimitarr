@@ -21,6 +21,7 @@ type Config struct {
 	Retention                                                     time.Duration
 	DownloadsEnabled, RSSEnabled                                  bool
 	RSSSince                                                      time.Time
+	Limits                                                        TransferLimits
 }
 
 func LoadConfig() (Config, error) {
@@ -99,6 +100,17 @@ func LoadConfig() (Config, error) {
 	}
 	c.Retention = time.Duration(days) * 24 * time.Hour
 	c.DownloadsEnabled, err = flag("DOWNLOADS_ENABLED")
+	if err != nil {
+		return c, err
+	}
+	c.Limits.Daily, err = transferSetting("DAILY_TRANSFER_LIMIT_GIB")
+	if err != nil {
+		return c, err
+	}
+	if c.DailyBytes > 0 && c.Limits.Daily > 0 {
+		return c, errors.New("set only one of DAILY_TRANSFER_BYTES and DAILY_TRANSFER_LIMIT_GIB")
+	}
+	c.Limits.Reserve, err = transferSetting("MIN_TRANSFER_REMAINING_GIB")
 	if err != nil {
 		return c, err
 	}

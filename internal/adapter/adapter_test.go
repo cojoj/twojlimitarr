@@ -38,7 +38,16 @@ func (p *fakeProvider) Search(context.Context, string) ([]SearchRow, error) {
 	p.searches.Add(1)
 	return p.rows, p.err
 }
-func (p *fakeProvider) Resolve(context.Context, Source) (string, error) {
+func (p *fakeProvider) Check(_ context.Context, s Source) (FileQuote, error) {
+	return FileQuote{Hash: "fixture", Charge: &s.Size}, nil
+}
+func (p *fakeProvider) Balance(context.Context) (int64, error) {
+	return 100 * gib, nil
+}
+func (p *fakeProvider) Download(_ context.Context, _ string, reserve func() error) (string, error) {
+	if err := reserve(); err != nil {
+		return "", err
+	}
 	p.resolves.Add(1)
 	return "https://direct.twojlimit.pl/test-signed-fixture", p.err
 }
@@ -81,6 +90,8 @@ func fixture(t *testing.T) (*App, *fakeProvider, *fakeCatalog) {
 		t.Fatal(e)
 	}
 	t.Cleanup(func() { q.Close() })
+	// Keep unrelated tests outside the daily rollover window.
+	q.now = func() time.Time { return time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC) }
 	q.freeSpace = func() (uint64, error) { return 1 << 40, nil }
 	q.validate = func(ctx context.Context, path string) error {
 		b, e := os.ReadFile(path)
@@ -397,6 +408,9 @@ func TestInvalidMediaResponsesRemainPaused(t *testing.T) {
 				p.err = errors.New("credential-in-signed-url")
 			}
 			a.Queue.Process(context.Background(), id)
+			if scenario == "disk-full" && p.resolves.Load() != 0 {
+				t.Fatal("requested a paid download without free space")
+			}
 			if job(t, a, id).Status != "Failed" {
 				t.Fatal(job(t, a, id))
 			}
@@ -415,6 +429,7 @@ func TestInvalidMediaResponsesRemainPaused(t *testing.T) {
 }
 func TestTransportRetriesReuseOneResolvedURL(t *testing.T) {
 	a, p, _ := fixture(t)
+	a.Queue.limits.Daily = int64(len(testData))
 	id := addJob(t, a)
 	var attempts int
 	a.Queue.client = &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {

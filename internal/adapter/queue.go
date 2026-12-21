@@ -36,6 +36,8 @@ type Queue struct {
 	enabled      bool
 	maxFileBytes int64
 	dailyBytes   int64
+	limits       TransferLimits
+	now          func() time.Time
 	maxQueue     int64
 	detailedLogs bool
 	root         *os.Root
@@ -60,7 +62,7 @@ func NewQueue(s *Store, p Provider, c Catalog, dir, ffprobe string, enabled bool
 	if e != nil {
 		return nil, e
 	}
-	q := &Queue{store: s, provider: p, catalog: c, directory: dir, enabled: enabled, root: root, client: downloadClient()}
+	q := &Queue{store: s, provider: p, catalog: c, directory: dir, enabled: enabled, root: root, client: downloadClient(), now: time.Now}
 	if ffprobe != "" {
 		q.validate = func(ctx context.Context, path string) error {
 			relative, err := filepath.Rel(dir, path)
@@ -156,6 +158,10 @@ func (q *Queue) Add(ctx context.Context, id string, paused bool, category string
 	}
 	return q.store.add(s, paused, category, q.maxQueue)
 }
+func (j Job) runnable(now time.Time) bool {
+	return !j.Archived && (j.Status == "Queued" || (j.Status == "Paused" && j.RetryAt > 0 && now.Unix() >= j.RetryAt))
+}
+
 func (q *Queue) Run(ctx context.Context) {
 	for {
 		if ctx.Err() != nil {
@@ -165,7 +171,7 @@ func (q *Queue) Run(ctx context.Context) {
 			jobs, e := q.store.Jobs()
 			if e == nil {
 				for _, j := range jobs {
-					if !j.Archived && j.Status == "Queued" {
+					if j.runnable(q.now()) {
 						q.Process(ctx, j.ID)
 						break
 					}
@@ -189,10 +195,12 @@ func (q *Queue) Process(parent context.Context, id string) {
 	defer cancel()
 	q.actionMu.Lock()
 	e := q.store.Mutate(id, func(j *Job) error {
-		if j.Status != "Queued" || j.Archived {
+		if !j.runnable(q.now()) {
 			return errInterrupted
 		}
 		j.Status = "Downloading"
+		j.RetryAt = 0
+		j.AttemptID = 0
 		j.Started = time.Now()
 		j.Error = ""
 		return nil
@@ -214,7 +222,12 @@ func (q *Queue) Process(parent context.Context, id string) {
 			return nil
 		}
 		if ctx.Err() != nil {
-			j.Status = "Queued"
+			return q.store.recoverDownload(j)
+		}
+		var pause *dailyPause
+		if errors.As(e, &pause) {
+			j.Status, j.Error, j.RetryAt = "Paused", pause.Error(), pause.until
+			log.Printf("job %s paused: %s", id, j.Error)
 			return nil
 		}
 		j.Finished = time.Now()
@@ -324,19 +337,14 @@ func (q *Queue) process(ctx context.Context, id string) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if e = q.store.reserve(time.Now(), s.Size, q.dailyBytes); e != nil {
-		return e
-	}
 	if q.detailedLogs {
 		log.Printf("job %s downloading: %s", id, printable(s.Filename, 240))
 	} else {
 		log.Printf("job %s downloading", id)
 	}
-	raw, e := q.provider.Resolve(ctx, s)
+	raw, e := q.resolve(ctx, id, s)
 	if e != nil {
-		// Never log provider error text here.
-		log.Printf("job %s: TwojLimit did not provide a download", id)
-		return fail("TwojLimit could not resolve selected download")
+		return e
 	}
 	if e = ValidateDownloadURL(raw); e != nil {
 		return fail("unsafe download URL")
@@ -531,11 +539,14 @@ func (q *Queue) Action(id, action string, deleteData bool) error {
 				return errors.New("job cannot be paused")
 			}
 			j.Status = "Paused"
+			j.RetryAt = 0
+			j.Error = ""
 		case "resume", "retry":
 			if j.Status != "Paused" && j.Status != "Failed" {
 				return errors.New("job cannot be resumed")
 			}
 			j.Status = "Queued"
+			j.RetryAt = 0
 			j.Error = ""
 		default:
 			return errors.New("unsupported job action")

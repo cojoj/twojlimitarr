@@ -200,7 +200,7 @@ func TestSecurityStateAcrossRestart(t *testing.T) {
 	id := addJob(t, a)
 	link := a.resultLink(source(t, a).ID)
 	day := time.Date(2026, 1, 1, 23, 59, 59, 0, time.UTC)
-	if err := a.Store.reserve(day, 7, 10); err != nil {
+	if err := reserveUTC(a.Store.db, day, 7, 10); err != nil {
 		t.Fatal(err)
 	}
 	path := strings.TrimSuffix(a.Store.lockFile.Name(), ".lock")
@@ -214,7 +214,7 @@ func TestSecurityStateAcrossRestart(t *testing.T) {
 	if _, e = a.referenceURL(link); e != nil {
 		t.Fatal("link lost on restart", e)
 	}
-	if store.reserve(day, 4, 10) == nil || store.reserve(day, 3, 10) != nil || store.reserve(day.Add(time.Second), 10, 10) != nil {
+	if reserveUTC(store.db, day, 4, 10) == nil || reserveUTC(store.db, day, 3, 10) != nil || reserveUTC(store.db, day.Add(time.Second), 10, 10) != nil {
 		t.Fatal("daily ledger incorrect")
 	}
 	cutoff := time.Now().Add(time.Hour)

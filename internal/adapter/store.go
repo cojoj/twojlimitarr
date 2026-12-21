@@ -67,7 +67,7 @@ func OpenStore(path string) (*Store, error) {
 	if err = db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table'").Scan(&count); err != nil {
 		return fail(err)
 	}
-	if (count > 0 && app != 1414285127) || version > 3 {
+	if (count > 0 && app != 1414285127) || version > 4 {
 		return fail(errors.New("state database belongs to another application or schema; use a new Go state path"))
 	}
 	_, err = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA application_id=1414285127; PRAGMA secure_delete=ON;
@@ -89,13 +89,30 @@ func OpenStore(path string) (*Store, error) {
 	}
 	for _, j := range jobs {
 		if j.Status == "Downloading" {
-			if err = s.Mutate(j.ID, func(j *Job) error { j.Status = "Queued"; return nil }); err != nil {
+			if err = s.Mutate(j.ID, s.recoverDownload); err != nil {
 				return fail(err)
 			}
 		}
 	}
 	keepLock = true
 	return s, nil
+}
+func (s *Store) recoverDownload(j *Job) error {
+	if j.AttemptID == 0 {
+		j.Status = "Queued"
+		return nil
+	}
+	var accepted int
+	err := s.db.QueryRow("SELECT accepted FROM transfer_attempts WHERE id=? AND job_id=?", j.AttemptID, j.ID).Scan(&accepted)
+	if err != nil {
+		return err
+	}
+	j.Status = "Failed"
+	j.Error = "transfer charge uncertain; check TwojLimit before retrying"
+	if accepted != 0 {
+		j.Error = "download interrupted after acceptance; check TwojLimit before retrying"
+	}
+	return nil
 }
 func (s *Store) Close() error {
 	s.closeOnce.Do(func() { s.closeError = s.db.Close(); _ = s.lockFile.Close() })
@@ -234,11 +251,19 @@ func (s *Store) Mutate(id string, fn func(*Job) error) error {
 	if e = fn(&j); e != nil {
 		return e
 	}
+	return writeJob(s.db, j)
+}
+
+type sqlWriter interface {
+	Exec(string, ...any) (sql.Result, error)
+}
+
+func writeJob(db sqlWriter, j Job) error {
 	b, e := json.Marshal(j)
 	if e != nil {
 		return e
 	}
-	_, e = s.db.Exec("UPDATE jobs SET status=?,archived=?,data=?,updated=unixepoch() WHERE id=?", j.Status, j.Archived, b, id)
+	_, e = db.Exec("UPDATE jobs SET status=?,archived=?,data=?,updated=unixepoch() WHERE id=?", j.Status, j.Archived, b, j.ID)
 	return e
 }
 func (s *Store) Pending() (map[string]bool, error) {
@@ -334,22 +359,28 @@ func (s *Store) initSecurity(version int) error {
 			return e
 		}
 	}
+	if version < 4 {
+		if _, e = tx.Exec(`
+ CREATE TABLE IF NOT EXISTS transfer_attempts(id INTEGER PRIMARY KEY, job_id TEXT NOT NULL, day TEXT NOT NULL, bytes INTEGER NOT NULL CHECK(bytes>=0), accepted INTEGER NOT NULL DEFAULT 0);
+ CREATE INDEX IF NOT EXISTS transfer_day ON transfer_attempts(day);
+ PRAGMA user_version=4;`); e != nil {
+			return e
+		}
+	}
 	if e = tx.QueryRow("SELECT secret FROM instance WHERE id=1").Scan(&s.signingKey); e != nil || len(s.signingKey) != 32 {
 		return errors.New("invalid state signing key")
 	}
 	return tx.Commit()
 }
 
-// Charge the full advertised size before a potentially billable operation.
-// A failed or interrupted resolution may already have consumed provider credit.
-func (s *Store) reserve(now time.Time, size, limit int64) error {
+func reserveUTC(db sqlWriter, now time.Time, size, limit int64) error {
 	if limit == 0 {
 		return nil
 	}
 	if size <= 0 || size > limit {
 		return fail("daily transfer limit reached")
 	}
-	result, e := s.db.Exec(`INSERT INTO budget VALUES(?,?)
+	result, e := db.Exec(`INSERT INTO budget VALUES(?,?)
  ON CONFLICT(day) DO UPDATE SET used=used+excluded.used WHERE used<=?`,
 		now.UTC().Format(time.DateOnly), size, limit-size)
 	if e != nil {
@@ -376,6 +407,7 @@ func (s *Store) prune(cutoff time.Time) error {
 		"DELETE FROM sources WHERE seen<? AND id NOT IN (SELECT json_extract(CAST(data AS TEXT),'$.SourceID') FROM jobs)",
 		"DELETE FROM releases WHERE first_seen<? AND NOT EXISTS (SELECT 1 FROM sources WHERE sources.id=releases.id)",
 		"DELETE FROM budget WHERE day<date(?,'unixepoch')",
+		"DELETE FROM transfer_attempts WHERE day<date(?,'unixepoch') AND job_id NOT IN (SELECT id FROM jobs WHERE archived=0)",
 	} {
 		if _, e = tx.Exec(stmt, cutoff.Unix()); e != nil {
 			return e
