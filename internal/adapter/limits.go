@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"os"
 	"strconv"
 	"strings"
@@ -64,9 +63,13 @@ func (*dailyPause) Error() string {
 }
 
 func (q *Queue) resolve(ctx context.Context, id string, src Source) (string, error) {
+	if q.limits == (TransferLimits{}) {
+		if err := q.store.reserve(q.now(), src.Size, q.dailyBytes); err != nil {
+			return "", err
+		}
+	}
 	quote, err := q.provider.Check(ctx, src)
 	if err != nil {
-		log.Printf("job %s: TwojLimit file check failed: %v", id, err)
 		return "", fail("TwojLimit could not check selected download")
 	}
 	var attempt int64
@@ -92,6 +95,10 @@ func (q *Queue) resolve(ctx context.Context, id string, src Source) (string, err
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
+		// With the legacy UTC limit, a failed balance check must not consume budget.
+		if err := q.store.reserve(q.now(), src.Size, q.dailyBytes); err != nil {
+			return "", err
+		}
 		attempt, err = q.store.reserveTransfer(id, charge, q.limits.Daily, q.now())
 		if err != nil {
 			return "", err
@@ -99,7 +106,6 @@ func (q *Queue) resolve(ctx context.Context, id string, src Source) (string, err
 	}
 	raw, err := q.provider.Download(ctx, quote.Hash)
 	if err != nil {
-		log.Printf("job %s: TwojLimit did not provide a download: %v", id, err)
 		if attempt != 0 {
 			return "", fail("transfer charge uncertain; check TwojLimit before retrying")
 		}

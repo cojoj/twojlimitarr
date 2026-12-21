@@ -22,6 +22,7 @@ func TestLogsExplainFailuresWithoutSecrets(t *testing.T) {
 	}))
 	defer srv.Close()
 	provider := NewTwojLimit("fixture-user", "fixture p@ss")
+	provider.DetailedLogs = true
 	provider.base = srv.URL + "/"
 	if _, e := provider.Search(context.Background(), "test"); e == nil {
 		t.Fatal("rejected login accepted")

@@ -82,7 +82,7 @@ func fixture(t *testing.T) (*App, *fakeProvider, *fakeCatalog) {
 	t.Cleanup(func() { s.Close() })
 	p := &fakeProvider{rows: []SearchRow{{Filename: testName, Size: int64(len(testData)), URL: "https://files.example.test/fixture", Host: "fixture"}}}
 	c := &fakeCatalog{shows: []Series{{ID: 1, TVDB: 100, Title: "Przykładowy Serial (PL)", Monitored: true}}}
-	q, e := NewQueue(s, p, c, Config{DownloadDir: filepath.Join(dir, "downloads"), FFprobe: "ffprobe", DownloadsEnabled: true})
+	q, e := NewQueue(s, p, c, filepath.Join(dir, "downloads"), "ffprobe", true)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -720,6 +720,10 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 		t.Setenv(k, "")
 	}
 	t.Setenv("SONARR_URL", "http://127.0.0.1:8989")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("Sonarr key reused for adapter")
+	}
+	t.Setenv("SONARR_API_KEY", "fixture-sonarr-key")
 	c, e := LoadConfig()
 	if e != nil || c.DownloadsEnabled || c.RSSEnabled || c.Listen != "127.0.0.1:8486" {
 		t.Fatal(c.Listen, e)

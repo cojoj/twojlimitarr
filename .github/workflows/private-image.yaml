@@ -9,13 +9,13 @@ permissions:
   contents: read
 jobs:
   checks:
-    if: github.event.repository.private
+    if: github.event.repository.private && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     uses: ./.github/workflows/ci.yaml
     with:
       version: sha-${{ github.sha }}
   package:
     needs: checks
-    if: github.event.repository.private
+    if: github.event.repository.private && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -25,7 +25,6 @@ jobs:
       cancel-in-progress: false
     env:
       VERSION: sha-${{ github.sha }}
-      GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v7
@@ -39,6 +38,8 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
       - name: Push only to a private package
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           package="${GH_REPO,,}"
@@ -82,7 +83,7 @@ jobs:
             exit 1
           fi
           require_no_anonymous_access 'Nothing was pushed.'
-          docker buildx build --push --platform linux/amd64,linux/arm64 --tag "$image" \
+          docker buildx build --provenance=mode=min --push --platform linux/amd64,linux/arm64 --tag "$image" \
             --build-arg VERSION="$VERSION" --build-arg REVISION="$GITHUB_SHA" --build-arg SOURCE="$GITHUB_SERVER_URL/$GH_REPO" \
             --metadata-file "$RUNNER_TEMP/image.json" .
           pushed='The image was pushed: check the package visibility now.'
@@ -93,12 +94,14 @@ jobs:
           fi
           require_no_anonymous_access "$pushed"
           digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[a-f0-9]{64}$"))' "$RUNNER_TEMP/image.json")
+          bash .github/verify-image.sh "ghcr.io/$package@$digest"
           docker run --rm "ghcr.io/$package@$digest" --version 2>&1 | grep -F "$VERSION"
           echo "ghcr.io/$package@$digest"
           echo "Image: \`ghcr.io/$package@$digest\` (tag \`$VERSION\`)" >> "$GITHUB_STEP_SUMMARY"
       - name: Move the rolling tag to the tested image
         if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         env:
+          GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail

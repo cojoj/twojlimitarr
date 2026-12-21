@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-// Accept signed references issued before the project rename. New references use twojlimitarr.
+// Allow the legacy label only with a current, expiring signature.
 const legacyReferenceType = "twojlimit-adapter"
 
 const nzbNS = "http://www.newzbin.com/DTD/2003/nzb"
@@ -46,19 +46,35 @@ type segment struct {
 }
 type signedReference struct {
 	ID        string `json:"id"`
+	Expires   int64  `json:"expires"`
 	Signature string `json:"signature"`
 }
 
-func (a *App) signature(id string) string {
-	h := hmac.New(sha256.New, []byte(a.Config.APIKey))
-	h.Write([]byte(id))
+const referenceTTL = time.Hour
+
+// Separate URL and ticket purposes. Rotating the admin key revokes both.
+func (a *App) signature(purpose, id string, expires int64) string {
+	h := hmac.New(sha256.New, a.Store.signingKey)
+	fmt.Fprintf(h, "%s:%s:%d:%s", purpose, id, expires, a.Config.APIKey)
 	return hex.EncodeToString(h.Sum(nil))
 }
+func (a *App) resultLink(id string) string {
+	expires := time.Now().Add(referenceTTL).Unix()
+	return a.Config.PublicURL + "/newznab/api?" + url.Values{"t": {"get"}, "id": {id}, "expires": {strconv.FormatInt(expires, 10)}, "sig": {a.signature("get", id, expires)}}.Encode()
+}
+func (a *App) validLink(p url.Values) bool {
+	id := p.Get("id")
+	expiry, err := strconv.ParseInt(p.Get("expires"), 10, 64)
+	return err == nil && p.Get("t") == "get" && sourceIDPattern.MatchString(id) && expiry > time.Now().Unix() && hmac.Equal([]byte(p.Get("sig")), []byte(a.signature("get", id, expiry)))
+}
 func (a *App) Ticket(id string) ([]byte, error) {
+	return a.ticketUntil(id, time.Now().Add(referenceTTL).Unix())
+}
+func (a *App) ticketUntil(id string, expires int64) ([]byte, error) {
 	if _, e := a.Store.Source(id); e != nil {
 		return nil, e
 	}
-	b, _ := json.Marshal(signedReference{id, a.signature(id)})
+	b, _ := json.Marshal(signedReference{id, expires, a.signature("ticket", id, expires)})
 	v := ticket{Namespace: nzbNS, Meta: []meta{{"twojlimitarr", string(b)}}, Files: []ticketFile{{Poster: "twojlimitarr", Date: "0", Subject: "TwojLimitarr reference", Groups: []string{"alt.binaries.twojlimitarr"}, Segments: []segment{{1, 1, "reference@twojlimitarr.invalid"}}}}}
 	b, e := xml.Marshal(v)
 	return append([]byte(xml.Header), b...), e
@@ -82,7 +98,7 @@ func (a *App) ReadTicket(b []byte) (string, error) {
 			}
 		}
 	}
-	if count != 1 || !sourceIDPattern.MatchString(data.ID) || !hmac.Equal([]byte(a.signature(data.ID)), []byte(data.Signature)) {
+	if count != 1 || !sourceIDPattern.MatchString(data.ID) || data.Expires <= time.Now().Unix() || !hmac.Equal([]byte(a.signature("ticket", data.ID, data.Expires)), []byte(data.Signature)) {
 		return "", bad
 	}
 	if _, e := a.Store.Source(data.ID); e != nil {
@@ -141,7 +157,7 @@ func (a *App) Feed(rows []Source, offset, limit int, placeholder bool, testCateg
 		if date.IsZero() {
 			date = time.Now()
 		}
-		link := a.Config.PublicURL + "/newznab/api?" + url.Values{"t": {"get"}, "id": {v.ID}, "apikey": {a.Config.APIKey}}.Encode()
+		link := a.resultLink(v.ID)
 		r.Channel.Items = append(r.Channel.Items, item{Title: v.Filename, Date: date.UTC().Format("Mon, 02 Jan 2006 15:04:05 GMT"), GUID: guid{Value: v.ID}, Link: link, Enclosure: enclosure{link, v.Size, "application/x-nzb"}, Attrs: []attribute{{"category", strconv.Itoa(v.CategoryID())}, {"size", strconv.FormatInt(v.Size, 10)}}})
 	}
 	b, e := xml.Marshal(r)
@@ -173,7 +189,7 @@ func (a *App) referenceURL(raw string) (string, error) {
 		return "", errors.New("only local reference URLs are supported")
 	}
 	p, err := url.ParseQuery(u.RawQuery)
-	if err != nil || p.Get("t") != "get" || p.Get("apikey") != a.Config.APIKey {
+	if err != nil || !a.validLink(p) {
 		return "", errors.New("only local reference URLs are supported")
 	}
 	if _, err = a.Store.Source(p.Get("id")); err != nil {

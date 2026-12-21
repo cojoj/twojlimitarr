@@ -24,6 +24,9 @@ func main() {
 	}
 }
 func run() error {
+	if len(os.Args) >= 4 && os.Args[1] == "--probe" {
+		return runProbe(os.Args[2], os.Args[3:])
+	}
 	if len(os.Args) == 2 && os.Args[1] == "--healthcheck" {
 		return healthCheck()
 	}
@@ -38,8 +41,15 @@ func run() error {
 	}
 	validation := "off"
 	if c.FFprobe != "" {
-		if _, e = exec.LookPath(c.FFprobe); e != nil {
+		if c.FFprobe, e = exec.LookPath(c.FFprobe); e != nil {
 			return errors.New("FFPROBE_PATH does not point to a working ffprobe")
+		}
+		checkCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		check := exec.CommandContext(checkCtx, "/proc/self/exe", "--probe", c.FFprobe, "-version")
+		check.Env = []string{}
+		if check.Run() != nil {
+			return errors.New("cannot start isolated ffprobe (requires a static binary, procfs and Linux Landlock ABI 4)")
 		}
 		validation = "ffprobe"
 	}
@@ -49,11 +59,12 @@ func run() error {
 	}
 	defer s.Close()
 	provider := adapter.NewTwojLimit(c.Username, c.Password)
+	provider.DetailedLogs = c.DetailedLogs
 	var catalog adapter.Catalog
 	if c.SonarrURL != "" {
 		catalog = adapter.NewSonarr(c.SonarrURL, c.SonarrKey)
 	}
-	q, e := adapter.NewQueue(s, provider, catalog, c)
+	q, e := adapter.NewQueue(s, provider, catalog, c.DownloadDir, c.FFprobe, c.DownloadsEnabled)
 	if e != nil {
 		return fmt.Errorf("could not open download directory: %w", e)
 	}
@@ -69,6 +80,8 @@ func run() error {
 	var workers sync.WaitGroup
 	workers.Add(1)
 	go func() { defer workers.Done(); q.Run(ctx) }()
+	workers.Add(1)
+	go func() { defer workers.Done(); s.RunRetention(ctx, c.Retention) }()
 	if c.RSSEnabled {
 		a.Discovery = adapter.NewDiscovery(a, c.RSSSince)
 		workers.Add(1)

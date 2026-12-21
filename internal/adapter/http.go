@@ -2,7 +2,6 @@ package adapter
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -11,6 +10,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"strconv"
 	"time"
 )
 
@@ -30,32 +30,52 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		send(w, 405, map[string]any{"error": "method not allowed"}, "application/json")
 		return
 	}
-	if r.URL.Path == "/health" {
-		health := map[string]any{"enabled": false}
-		ok := true
-		if a.Discovery != nil {
-			health, ok = a.Discovery.Health()
-		}
-		status := 200
-		label := "ok"
-		if !ok {
-			status = 503
-			label = "degraded"
-		}
-		send(w, status, map[string]any{"status": label, "version": Version, "downloads_enabled": a.Config.DownloadsEnabled, "discovery": health}, "application/json")
-		return
-	}
 	p := r.URL.Query()
 	key := r.Header.Get("X-Api-Key")
 	if key == "" {
 		key = p.Get("apikey")
 	}
-	// Arr sends the key in the query or header; authenticate before reading uploads.
-	if subtle.ConstantTimeCompare([]byte(key), []byte(a.Config.APIKey)) != 1 || a.Config.APIKey == "" {
-		log.Printf("%s: request from %s rejected, wrong or missing API key", printable(r.URL.Path, 64), r.RemoteAddr)
-		send(w, 401, map[string]any{"status": false, "error": "API Key Incorrect"}, "application/json")
+	if r.URL.Path == "/health" && key == "" {
+		a.health(w, false)
 		return
 	}
+	if a.failures.blocked(r.RemoteAddr, false) {
+		limited(w)
+		return
+	}
+	select {
+	case a.requests <- struct{}{}:
+		defer func() { <-a.requests }()
+	default:
+		limited(w)
+		return
+	}
+	role := a.Config.authenticate(key)
+	// Signed URLs grant only get for a specific source. Never widen them
+	// to other routes or renew their expiry on conversion to an NZB.
+	signed := r.URL.Path == "/newznab/api" && (p.Has("sig") || p.Has("expires"))
+	if (signed && !a.validLink(p)) || (!signed && role == anonymous) {
+		if a.failures.blocked(r.RemoteAddr, true) {
+			limited(w)
+			return
+		}
+		log.Print("request rejected, wrong or missing API key or expired reference")
+		send(w, 401, map[string]any{"status": false, "error": "API Key Incorrect or invalid reference"}, "application/json")
+		return
+	}
+	if r.URL.Path == "/health" {
+		if role != adminAccess {
+			forbidden(w)
+			return
+		}
+		a.health(w, true)
+		return
+	}
+	if r.URL.Path == "/api" && role != adminAccess && role != downloadAccess {
+		forbidden(w)
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
 	defer cancel()
 	var e error
@@ -69,7 +89,12 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			body, e = a.capabilities()
 		case "get":
 			kind = "application/x-nzb"
-			body, e = a.Ticket(p.Get("id"))
+			if signed {
+				expires, _ := strconv.ParseInt(p.Get("expires"), 10, 64)
+				body, e = a.ticketUntil(p.Get("id"), expires)
+			} else {
+				body, e = a.Ticket(p.Get("id"))
+			}
 		case "search", "tvsearch", "movie":
 			var rows []Source
 			offset, err := number(p, "offset")
@@ -110,6 +135,11 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			upload, e = readPost(r, p)
 		}
 		if e == nil {
+			// Form fields can override query parameters. Check the effective request.
+			if role == downloadAccess && p.Get("del_files") == "1" && !a.Config.AllowDownloadDelete {
+				forbidden(w)
+				return
+			}
 			body, e = a.Sab(ctx, p, upload)
 		}
 	default:
@@ -117,9 +147,9 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if e != nil {
-		// Clients get a fixed message; the log keeps the cause. Query strings are never logged: they carry the API key.
-		log.Printf("%s %s failed: %v", r.URL.Path, printable(p.Get("t")+p.Get("mode"), 32), e)
+		// Log only fixed messages. Query parameters may contain credentials.
 		message := publicError(e)
+		log.Printf("%s request failed: %s", r.URL.Path, message)
 		if r.URL.Path == "/newznab/api" {
 			body, _ = xml.Marshal(struct {
 				XMLName     xml.Name `xml:"error"`
@@ -135,7 +165,7 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 func publicError(e error) string {
 	// Only fixed, local messages may cross the API boundary.
-	allowed := []string{"downloads are disabled", "invalid search number", "release is unknown; search again", "invalid release identifier", "not a valid TwojLimitarr reference", "unsupported download category", "unsupported search category", "invalid search query", "ID search is unavailable; use a title query", "TVDB search requires optional Sonarr configuration", "invalid download file", "only local reference URLs are supported", "episode is unmonitored or already exists in Sonarr", "Sonarr eligibility check failed", "invalid job identifier", "unknown job", "job is archived", "job cannot be paused", "job cannot be resumed", "unsupported job action", "unsupported queue action", "unsupported SABnzbd operation", "unsupported Newznab operation", "invalid request body", "request body too large", "unsupported request body"}
+	allowed := []string{"search rate limit reached", "download exceeds file limit", "queue limit reached", "downloads are disabled", "invalid search number", "release is unknown; search again", "invalid release identifier", "not a valid TwojLimitarr reference", "unsupported download category", "unsupported search category", "invalid search query", "ID search is unavailable; use a title query", "TVDB search requires optional Sonarr configuration", "invalid download file", "only local reference URLs are supported", "episode is unmonitored or already exists in Sonarr", "Sonarr eligibility check failed", "invalid job identifier", "unknown job", "job is archived", "job cannot be paused", "job cannot be resumed", "unsupported job action", "unsupported queue action", "unsupported SABnzbd operation", "unsupported Newznab operation", "invalid request body", "request body too large", "unsupported request body"}
 	for _, v := range allowed {
 		if e.Error() == v {
 			return v
@@ -201,4 +231,23 @@ func readPost(r *http.Request, p url.Values) ([]byte, error) {
 	default:
 		return nil, errors.New("unsupported request body")
 	}
+}
+
+func (a *App) health(w http.ResponseWriter, detailed bool) {
+	health := map[string]any{"enabled": false}
+	ok := true
+	if a.Discovery != nil {
+		health, ok = a.Discovery.Health()
+	}
+	status := 200
+	label := "ok"
+	if !ok {
+		status = 503
+		label = "degraded"
+	}
+	if !detailed {
+		send(w, status, map[string]string{"status": label}, "application/json")
+		return
+	}
+	send(w, status, map[string]any{"status": label, "version": Version, "downloads_enabled": a.Config.DownloadsEnabled, "discovery": health}, "application/json")
 }

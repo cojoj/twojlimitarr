@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
@@ -20,6 +21,7 @@ import (
 
 type Store struct {
 	db         *sql.DB
+	signingKey []byte
 	mu         sync.Mutex
 	lockFile   *os.File
 	closeOnce  sync.Once
@@ -65,22 +67,22 @@ func OpenStore(path string) (*Store, error) {
 	if err = db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table'").Scan(&count); err != nil {
 		return fail(err)
 	}
-	if (count > 0 && app != 1414285127) || version > 3 {
+	if (count > 0 && app != 1414285127) || version > 4 {
 		return fail(errors.New("state database belongs to another application or schema; use a new Go state path"))
 	}
-	_, err = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA application_id=1414285127;
+	_, err = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA application_id=1414285127; PRAGMA secure_delete=ON;
  CREATE TABLE IF NOT EXISTS sources(id TEXT PRIMARY KEY,data TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,episode_key TEXT NOT NULL,status TEXT NOT NULL,archived INTEGER NOT NULL,data TEXT NOT NULL);
  CREATE UNIQUE INDEX IF NOT EXISTS one_episode ON jobs(episode_key) WHERE archived=0;
  CREATE TABLE IF NOT EXISTS releases(id TEXT PRIMARY KEY,first_seen INTEGER NOT NULL);
- CREATE TABLE IF NOT EXISTS checks(episode_key TEXT PRIMARY KEY,checked INTEGER NOT NULL);
- CREATE TABLE IF NOT EXISTS transfer_attempts(id INTEGER PRIMARY KEY, job_id TEXT NOT NULL, day TEXT NOT NULL, bytes INTEGER NOT NULL CHECK(bytes>=0), accepted INTEGER NOT NULL DEFAULT 0);
- CREATE INDEX IF NOT EXISTS transfer_day ON transfer_attempts(day);
- PRAGMA user_version=3;`)
+ CREATE TABLE IF NOT EXISTS checks(episode_key TEXT PRIMARY KEY,checked INTEGER NOT NULL);`)
 	if err != nil {
 		return fail(err)
 	}
 	s := &Store{db: db, lockFile: lockFile}
+	if err = s.initSecurity(version); err != nil {
+		return fail(err)
+	}
 	jobs, err := s.Jobs()
 	if err != nil {
 		return fail(err)
@@ -126,7 +128,7 @@ func (s *Store) SaveSource(v Source) (Source, error) {
 	h := sha256.Sum256(b)
 	v.ID = hex.EncodeToString(h[:])
 	b, _ = json.Marshal(v)
-	_, e = s.db.Exec("INSERT INTO sources(id,data) VALUES(?,?) ON CONFLICT(id) DO NOTHING", v.ID, b)
+	_, e = s.db.Exec("INSERT INTO sources(id,data,seen) VALUES(?,?,unixepoch()) ON CONFLICT(id) DO UPDATE SET seen=unixepoch()", v.ID, b)
 	return v, e
 }
 func (s *Store) Source(id string) (Source, error) {
@@ -175,6 +177,9 @@ func (s *Store) Jobs() ([]Job, error) {
 	return out, rows.Err()
 }
 func (s *Store) Add(v Source, paused bool, category string) (string, error) {
+	return s.add(v, paused, category, 0)
+}
+func (s *Store) add(v Source, paused bool, category string, limit int64) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cat := category
@@ -188,7 +193,11 @@ func (s *Store) Add(v Source, paused bool, category string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	var active int64
 	for _, job := range jobs {
+		if !job.Archived && job.Status != "Completed" {
+			active++
+		}
 		if job.Archived {
 			continue
 		}
@@ -208,6 +217,13 @@ func (s *Store) Add(v Source, paused bool, category string) (string, error) {
 	if e != sql.ErrNoRows {
 		return "", e
 	}
+	if limit > 0 && active >= limit {
+		return "", errors.New("queue limit reached")
+	}
+	// Retention may have run between request validation and admission.
+	if _, err = s.Source(v.ID); err != nil {
+		return "", err
+	}
 	b := make([]byte, 16)
 	if _, e = rand.Read(b); e != nil {
 		return "", e
@@ -219,10 +235,10 @@ func (s *Store) Add(v Source, paused bool, category string) (string, error) {
 	}
 	j := Job{Category: cat, ID: id, SourceID: v.ID, EpisodeKey: v.Key(), Name: strings.TrimSuffix(v.Filename, filepath.Ext(v.Filename)), Size: v.Size, Status: status, Created: time.Now()}
 	data, _ := json.Marshal(j)
-	if _, e = s.db.Exec("INSERT INTO jobs VALUES(?,?,?,?,?)", id, v.Key(), status, 0, data); e != nil {
+	if _, e = s.db.Exec("INSERT INTO jobs(id,episode_key,status,archived,data) VALUES(?,?,?,?,?)", id, v.Key(), status, 0, data); e != nil {
 		return "", e
 	}
-	log.Printf("job %s %s in %s: %s", id, strings.ToLower(status), cat, v.Filename)
+	log.Printf("job %s %s", id, strings.ToLower(status))
 	return id, nil
 }
 func (s *Store) Mutate(id string, fn func(*Job) error) error {
@@ -239,7 +255,7 @@ func (s *Store) Mutate(id string, fn func(*Job) error) error {
 	if e != nil {
 		return e
 	}
-	_, e = s.db.Exec("UPDATE jobs SET status=?,archived=?,data=? WHERE id=?", j.Status, j.Archived, b, id)
+	_, e = s.db.Exec("UPDATE jobs SET status=?,archived=?,data=?,updated=unixepoch() WHERE id=?", j.Status, j.Archived, b, id)
 	return e
 }
 func (s *Store) Pending() (map[string]bool, error) {
@@ -306,4 +322,107 @@ func (s *Store) Releases() ([]Source, error) {
 		out = append(out, v)
 	}
 	return out, r.Err()
+}
+
+// Give legacy records a full retention period from the upgrade date.
+func (s *Store) initSecurity(version int) error {
+	tx, e := s.db.Begin()
+	if e != nil {
+		return e
+	}
+	defer tx.Rollback()
+	if version < 3 {
+		_, e = tx.Exec(`
+ ALTER TABLE sources ADD COLUMN seen INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE jobs ADD COLUMN updated INTEGER NOT NULL DEFAULT 0;
+ UPDATE sources SET seen=unixepoch();
+ UPDATE jobs SET updated=unixepoch();
+ CREATE TABLE IF NOT EXISTS instance(id INTEGER PRIMARY KEY CHECK(id=1),secret BLOB NOT NULL);
+ CREATE TABLE IF NOT EXISTS budget(day TEXT PRIMARY KEY,used INTEGER NOT NULL);
+ PRAGMA user_version=3;`)
+		if e != nil {
+			return e
+		}
+		key := make([]byte, 32)
+		if _, e = rand.Read(key); e != nil {
+			return e
+		}
+		if _, e = tx.Exec("INSERT OR IGNORE INTO instance VALUES(1,?)", key); e != nil {
+			return e
+		}
+	}
+	if version < 4 {
+		if _, e = tx.Exec(`
+ CREATE TABLE IF NOT EXISTS transfer_attempts(id INTEGER PRIMARY KEY, job_id TEXT NOT NULL, day TEXT NOT NULL, bytes INTEGER NOT NULL CHECK(bytes>=0), accepted INTEGER NOT NULL DEFAULT 0);
+ CREATE INDEX IF NOT EXISTS transfer_day ON transfer_attempts(day);
+ PRAGMA user_version=4;`); e != nil {
+			return e
+		}
+	}
+	if e = tx.QueryRow("SELECT secret FROM instance WHERE id=1").Scan(&s.signingKey); e != nil || len(s.signingKey) != 32 {
+		return errors.New("invalid state signing key")
+	}
+	return tx.Commit()
+}
+
+// Charge the full advertised size before a potentially billable operation.
+// A failed or interrupted resolution may already have consumed provider credit.
+func (s *Store) reserve(now time.Time, size, limit int64) error {
+	if limit == 0 {
+		return nil
+	}
+	if size <= 0 || size > limit {
+		return fail("daily transfer limit reached")
+	}
+	result, e := s.db.Exec(`INSERT INTO budget VALUES(?,?)
+ ON CONFLICT(day) DO UPDATE SET used=used+excluded.used WHERE used<=?`,
+		now.UTC().Format(time.DateOnly), size, limit-size)
+	if e != nil {
+		return fail("could not reserve transfer budget")
+	}
+	n, e := result.RowsAffected()
+	if e != nil || n != 1 {
+		return fail("daily transfer limit reached")
+	}
+	return nil
+}
+
+func (s *Store) prune(cutoff time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, e := s.db.Begin()
+	if e != nil {
+		return e
+	}
+	defer tx.Rollback()
+	for _, stmt := range []string{
+		"DELETE FROM jobs WHERE archived=1 AND updated<?",
+		"DELETE FROM checks WHERE checked<?",
+		"DELETE FROM sources WHERE seen<? AND id NOT IN (SELECT json_extract(CAST(data AS TEXT),'$.SourceID') FROM jobs)",
+		"DELETE FROM releases WHERE first_seen<? AND NOT EXISTS (SELECT 1 FROM sources WHERE sources.id=releases.id)",
+		"DELETE FROM budget WHERE day<date(?,'unixepoch')",
+		"DELETE FROM transfer_attempts WHERE day<date(?,'unixepoch') AND job_id NOT IN (SELECT id FROM jobs WHERE archived=0)",
+	} {
+		if _, e = tx.Exec(stmt, cutoff.Unix()); e != nil {
+			return e
+		}
+	}
+	return tx.Commit()
+}
+func (s *Store) RunRetention(ctx context.Context, retention time.Duration) {
+	if retention <= 0 {
+		return
+	}
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	for {
+		if e := s.prune(time.Now().Add(-retention)); e != nil {
+			log.Print("state retention failed")
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }

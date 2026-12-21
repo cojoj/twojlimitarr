@@ -23,6 +23,12 @@ func TestTransferSettings(t *testing.T) {
 	if err != nil || c.Limits != (TransferLimits{Daily: 10*gib + gib/2, Reserve: 50 * gib}) {
 		t.Fatalf("limits %+v: %v", c.Limits, err)
 	}
+	t.Run("conflicting daily limits", func(t *testing.T) {
+		t.Setenv("DAILY_TRANSFER_BYTES", "4096")
+		if _, err := LoadConfig(); err == nil || !strings.Contains(err.Error(), "DAILY_TRANSFER_BYTES") {
+			t.Fatal("accepted overlapping daily limits", err)
+		}
+	})
 	for _, key := range []string{"DAILY_TRANSFER_LIMIT_GIB", "MIN_TRANSFER_REMAINING_GIB"} {
 		for _, bad := range []string{"", "0", "-1", "1e4", "NaN", "8589934592", "1.0000000001", "2.", "0.5x"} {
 			t.Run(key+"/"+bad, func(t *testing.T) {
@@ -32,6 +38,35 @@ func TestTransferSettings(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestTransferMigrationFromSchemaThree(t *testing.T) {
+	a, _, _ := fixture(t)
+	link := a.resultLink(source(t, a).ID)
+	now := time.Now()
+	if err := a.Store.reserve(now, 7, 10); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Store.db.Exec("DROP TABLE transfer_attempts; PRAGMA user_version=3"); err != nil {
+		t.Fatal(err)
+	}
+	path := strings.TrimSuffix(a.Store.lockFile.Name(), ".lock")
+	a.Store.Close()
+	s, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	a.Store = s
+	if _, err := a.referenceURL(link); err != nil {
+		t.Fatal("lost signed link on upgrade", err)
+	}
+	if s.reserve(now, 4, 10) == nil || s.reserve(now, 3, 10) != nil {
+		t.Fatal("lost existing UTC budget on upgrade")
+	}
+	if _, err := s.reserveTransfer("new-job", 1, 1, now); err != nil {
+		t.Fatal("new budget unavailable after upgrade", err)
 	}
 }
 
