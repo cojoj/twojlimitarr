@@ -56,10 +56,20 @@ var warsaw = func() *time.Location {
 	return loc
 }()
 
-type dailyPause struct{ until int64 }
+type dailyPause struct {
+	until    int64
+	rollover bool
+}
 
-func (*dailyPause) Error() string {
+func (p *dailyPause) Error() string {
+	if p.rollover {
+		return "waiting for the next budget day before requesting a download"
+	}
 	return "daily transfer limit reached; retrying at midnight in Warsaw"
+}
+
+func nextMidnight(local time.Time) time.Time {
+	return time.Date(local.Year(), local.Month(), local.Day()+1, 0, 0, 0, 0, local.Location())
 }
 
 func (q *Queue) resolve(ctx context.Context, id string, src Source) (string, error) {
@@ -134,6 +144,17 @@ func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int
 	}
 	defer tx.Rollback()
 	now := q.now()
+	// DNS, TCP and TLS can still delay the POST after the reservation.
+	// Allow the full HTTP timeout before the active budget resets.
+	var cutoff time.Time
+	if q.limits.Daily > 0 {
+		cutoff = nextMidnight(now.In(warsaw))
+	} else if q.dailyBytes > 0 {
+		cutoff = nextMidnight(now.UTC())
+	}
+	if !cutoff.IsZero() && !now.Add(apiTimeout).Before(cutoff) {
+		return 0, &dailyPause{until: cutoff.Unix(), rollover: true}
+	}
 	if err := reserveUTC(tx, now, size, q.dailyBytes); err != nil {
 		return 0, err
 	}
@@ -149,12 +170,9 @@ func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int
 	if err := tx.Commit(); err != nil {
 		return 0, fail("could not commit transfer reservation")
 	}
-	// A disk stall during commit can also straddle midnight. Never send
-	// against yesterday's allowance, even if the old reservation succeeded.
-	today := q.now()
-	if (q.dailyBytes > 0 && now.UTC().Format(time.DateOnly) != today.UTC().Format(time.DateOnly)) ||
-		(q.limits.Daily > 0 && now.In(warsaw).Format(time.DateOnly) != today.In(warsaw).Format(time.DateOnly)) {
-		return 0, fail("transfer day changed during reservation; retry the download")
+	// Recheck after a potentially slow commit.
+	if !cutoff.IsZero() && !q.now().Add(apiTimeout).Before(cutoff) {
+		return 0, &dailyPause{until: cutoff.Unix(), rollover: true}
 	}
 	return j.AttemptID, nil
 }
@@ -176,7 +194,7 @@ func reserveTransfer(db sqlWriter, id string, charge, daily int64, now time.Time
 		return 0, err
 	}
 	if count == 0 {
-		return 0, &dailyPause{until: time.Date(local.Year(), local.Month(), local.Day()+1, 0, 0, 0, 0, warsaw).Unix()}
+		return 0, &dailyPause{until: nextMidnight(local).Unix()}
 	}
 	return result.LastInsertId()
 }

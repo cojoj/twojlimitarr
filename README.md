@@ -191,12 +191,12 @@ This example caps daily requests at 10 GiB and aims to keep 50 GiB in reserve. T
 
 Choose one daily limit. `DAILY_TRANSFER_LIMIT_GIB` uses quoted charges and Warsaw time. `DAILY_TRANSFER_BYTES` uses advertised file sizes and UTC. Enabling both prevents startup. They keep separate totals, so switching mid-day can leave earlier spending uncounted. The minimum balance setting works with either.
 
-- If a file fits the daily limit but exceeds today's remaining budget, it waits until midnight in Europe/Warsaw. Smaller jobs can still run. Manually pausing the waiting job cancels its automatic retry.
+- With `DAILY_TRANSFER_LIMIT_GIB`, a file that fits the daily limit but exceeds today's remaining budget waits until midnight in Europe/Warsaw. Smaller jobs can still run. Manually pausing the waiting job cancels its automatic retry. Exhausting `DAILY_TRANSFER_BYTES` still requires a manual retry.
 - If a file exceeds the entire daily limit, would use the reserve, or cannot be priced reliably, it stays paused. Check the queue message or logs, fix the cause and [retry manually](#troubleshooting).
-- With either limit enabled, the adapter records each quote in the state database before requesting a download. The daily total survives restarts and job deletion. Spending outside this adapter or while both limits were off is excluded.
+- With either GiB setting enabled, the adapter records each quote in the state database before requesting a download. The daily total survives restarts and job deletion. Spending outside this adapter or while both GiB settings were off is excluded.
 - An interrupted or unsuccessful request may already have consumed transfer. Its quote still counts. Check your TwojLimit account before retrying. A new download request gets a fresh quote. Retrying the same direct link uses the original reservation.
 - With either GiB setting enabled, restart recovery checks only the current attempt. A job interrupted before its reservation returns to the queue. A job interrupted after reserving transfer stays paused for review.
-- If midnight passes while saving a daily reservation, the adapter stops before sending the request. Retry to use the new day's budget.
+- With a daily limit, the adapter waits out the final 30 seconds before the reset so the download request has time to connect. Waiting jobs retry automatically after midnight with a fresh quote.
 
 ### Transfer and privacy settings
 

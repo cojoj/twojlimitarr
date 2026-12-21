@@ -71,6 +71,37 @@ func TestDownloadBudgetAfterMidnightLogin(t *testing.T) {
 	}
 }
 
+func TestWaitForDownloadRequestWindow(t *testing.T) {
+	for _, zone := range []*time.Location{warsaw, time.UTC} {
+		t.Run(zone.String(), func(t *testing.T) {
+			a, p, _ := fixture(t)
+			id := addJob(t, a)
+			q := a.Queue
+			if zone == warsaw {
+				q.limits.Daily = int64(len(testData))
+			} else {
+				q.dailyBytes = int64(len(testData))
+			}
+			midnight := time.Date(2026, 10, 26, 0, 0, 0, 0, zone)
+			now := midnight.Add(-apiTimeout)
+			q.now = func() time.Time { return now }
+			q.Process(t.Context(), id)
+			if j := job(t, a, id); j.Status != "Paused" || j.RetryAt != midnight.Unix() || p.resolves.Load() != 0 {
+				t.Fatalf("expected a wait until midnight, got %s %d", j.Status, j.RetryAt)
+			}
+			var n int
+			if err := a.Store.db.QueryRow("SELECT (SELECT count(*) FROM budget)+(SELECT count(*) FROM transfer_attempts)").Scan(&n); err != nil || n != 0 {
+				t.Fatal("reserved transfer while waiting", n, err)
+			}
+			now = midnight
+			q.Process(t.Context(), id)
+			if j := job(t, a, id); j.Status != "Completed" || p.resolves.Load() != 1 {
+				t.Fatalf("expected one download after midnight, got %s", j.Status)
+			}
+		})
+	}
+}
+
 func TestMidnightDuringBudgetCommit(t *testing.T) {
 	for _, zone := range []*time.Location{warsaw, time.UTC} {
 		t.Run(zone.String(), func(t *testing.T) {
@@ -85,10 +116,10 @@ func TestMidnightDuringBudgetCommit(t *testing.T) {
 			} else {
 				q.dailyBytes = gib
 			}
-			now := time.Date(2026, 12, 21, 23, 59, 59, 0, zone)
+			now := time.Date(2026, 12, 21, 23, 59, 59, 0, zone).Add(-apiTimeout)
 			q.now = func() time.Time {
 				before := now
-				now = now.Add(2 * time.Second)
+				now = now.Add(apiTimeout + 2*time.Second)
 				return before
 			}
 			src := source(t, a)
@@ -140,8 +171,6 @@ func TestCombinedReservationRollback(t *testing.T) {
 	a, p, _ := fixture(t)
 	id := addJob(t, a)
 	q := a.Queue
-	now := time.Now()
-	q.now = func() time.Time { return now }
 	q.dailyBytes = int64(len(testData))
 	q.limits.Reserve = gib
 	if _, err := a.Store.db.Exec("CREATE TRIGGER simulate_error BEFORE INSERT ON transfer_attempts BEGIN SELECT RAISE(ABORT,'write failure'); END;"); err != nil {
@@ -356,8 +385,6 @@ func TestUncertainTransferSurvivesRestart(t *testing.T) {
 	a, p, _ := fixture(t)
 	id := addJob(t, a)
 	q := a.Queue
-	now := time.Now()
-	q.now = func() time.Time { return now }
 	q.limits.Daily = int64(len(testData))
 	p.err = errors.New("upstream request timed out")
 	q.Process(t.Context(), id)
@@ -398,8 +425,6 @@ func TestAcceptedRequestStillCountsAfterTransferFailure(t *testing.T) {
 	a, p, _ := fixture(t)
 	id := addJob(t, a)
 	q := a.Queue
-	now := time.Now()
-	q.now = func() time.Time { return now }
 	q.limits.Daily = int64(len(testData))
 	q.client.Transport = roundTrip(func(*http.Request) (*http.Response, error) {
 		return responseFor(nil, http.StatusForbidden, nil), nil

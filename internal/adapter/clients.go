@@ -30,8 +30,10 @@ func (e *upstreamHTTPError) Error() string {
 	return fmt.Sprintf("upstream returned HTTP %d", e.status)
 }
 
+const apiTimeout = 30 * time.Second
+
 func apiClient() *http.Client {
-	return &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("API redirects are not supported") }}
+	return &http.Client{Timeout: apiTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("API redirects are not supported") }}
 }
 func requestJSON(ctx context.Context, client *http.Client, method, target string, form url.Values, key string, out any) error {
 	var body io.Reader

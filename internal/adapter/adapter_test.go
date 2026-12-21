@@ -90,6 +90,8 @@ func fixture(t *testing.T) (*App, *fakeProvider, *fakeCatalog) {
 		t.Fatal(e)
 	}
 	t.Cleanup(func() { q.Close() })
+	// Keep unrelated tests outside the daily rollover window.
+	q.now = func() time.Time { return time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC) }
 	q.freeSpace = func() (uint64, error) { return 1 << 40, nil }
 	q.validate = func(ctx context.Context, path string) error {
 		b, e := os.ReadFile(path)
