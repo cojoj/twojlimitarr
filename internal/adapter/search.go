@@ -20,6 +20,7 @@ type App struct {
 	Store     *Store
 	Provider  Provider
 	Catalog   Catalog
+	radarr    *Radarr
 	Queue     *Queue
 	Discovery *Discovery
 	requests  chan struct{}
@@ -33,7 +34,13 @@ func NewApp(c Config, s *Store, p Provider, cat Catalog, q *Queue) *App {
 	q.maxFileBytes, q.dailyBytes, q.maxQueue = c.MaxFileBytes, c.DailyBytes, c.MaxQueue
 	q.detailedLogs = c.DetailedLogs
 	q.limits = c.Limits
-	return &App{requests: make(chan struct{}, 32), Config: c, Store: s, Provider: p, Catalog: cat, Queue: q, cache: map[string]cachedSearch{}}
+	q.serverDownloads = c.ServerDownloadsEnabled
+	a := &App{requests: make(chan struct{}, 32), Config: c, Store: s, Provider: p, Catalog: cat, Queue: q, cache: map[string]cachedSearch{}}
+	if c.RadarrURL != "" {
+		a.radarr = NewRadarr(c.RadarrURL, c.RadarrKey)
+	}
+	q.radarr = a.radarr
+	return a
 }
 func number(p url.Values, key string) (int, error) {
 	if p.Get(key) == "" {
@@ -80,7 +87,10 @@ func (a *App) searchTV(ctx context.Context, p url.Values) ([]Source, error) {
 	if len(matches) != 1 {
 		return []Source{}, nil
 	}
-	show := matches[0]
+	return a.searchEpisodes(ctx, matches[0], season, ep)
+}
+
+func (a *App) searchEpisodes(ctx context.Context, show Series, season, ep int) ([]Source, error) {
 	query := strings.NewReplacer("(", "", ")", "").Replace(show.Title)
 	if season > 0 {
 		query += " S" + pad(season)
@@ -110,12 +120,24 @@ func (a *App) searchTV(ctx context.Context, p url.Values) ([]Source, error) {
 	})
 }
 
+func validSourceURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && u.Hostname() != "" && u.User == nil && (u.Scheme == "http" || u.Scheme == "https")
+}
+
 func (a *App) search(ctx context.Context, key, query string, accept func(*Source) bool) ([]Source, error) {
 	a.searchMu.Lock()
 	defer a.searchMu.Unlock()
 	now := time.Now()
 	if cached, ok := a.cache[key]; ok && now.Before(cached.Until) {
-		return append([]Source{}, cached.Rows...), nil
+		// Library titles and years can change while a provider search is cached.
+		rows := make([]Source, 0, len(cached.Rows))
+		for _, src := range cached.Rows {
+			if accept(&src) {
+				rows = append(rows, src)
+			}
+		}
+		return rows, nil
 	}
 	if !a.searches.allow(now, 60) {
 		return nil, errors.New("search rate limit reached")
@@ -130,8 +152,7 @@ func (a *App) search(ctx context.Context, key, query string, accept func(*Source
 		if !safeName(row.Filename) || row.Size <= 0 {
 			continue
 		}
-		u, err := url.Parse(row.URL)
-		if err != nil || u.Hostname() == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		if !validSourceURL(row.URL) {
 			continue
 		}
 		src := Source{Filename: row.Filename, Size: row.Size, URL: row.URL, Host: row.Host, Category: classify(row.Filename)}

@@ -96,7 +96,7 @@ func run() error {
 		defer cancel()
 		_ = server.Shutdown(shutdown)
 	}()
-	log.Printf("TwojLimitarr %s listening on %s; downloads=%t media-validation=%s sonarr=%t RSS=%t", adapter.Version, c.Listen, c.DownloadsEnabled, validation, c.SonarrURL != "", c.RSSEnabled)
+	log.Printf("TwojLimitarr %s listening on %s; downloads=%t server-downloads=%t media-validation=%s sonarr=%t radarr=%t RSS=%t", adapter.Version, c.Listen, c.DownloadsEnabled, c.ServerDownloadsEnabled, validation, c.SonarrURL != "", c.RadarrURL != "", c.RSSEnabled)
 	e = server.Serve(listener)
 	stop()
 	<-done

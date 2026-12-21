@@ -18,7 +18,7 @@ func (a *App) Search(ctx context.Context, p url.Values) ([]Source, error) {
 			return nil, err
 		}
 	}
-	for _, key := range []string{"imdbid", "tmdbid", "rid", "tvmazeid"} {
+	for _, key := range []string{"rid", "tvmazeid"} {
 		if p.Get(key) != "" {
 			return nil, errors.New("ID search is unavailable; use a title query")
 		}
@@ -27,12 +27,21 @@ func (a *App) Search(ctx context.Context, p url.Values) ([]Source, error) {
 		return nil, errors.New("TVDB search requires optional Sonarr configuration")
 	}
 	var rows []Source
-	if strings.TrimSpace(p.Get("q")) == "" && p.Get("tvdbid") == "" {
+	movieID := p.Get("imdbid") != "" || p.Get("tmdbid") != ""
+	if movieID && a.radarr == nil {
+		return nil, errors.New("ID search is unavailable; use a title query")
+	}
+	if movieID && (p.Get("tvdbid") != "" || p.Get("t") == "tvsearch" || p.Get("season") != "" || p.Get("ep") != "") {
+		return nil, errors.New("invalid search query")
+	}
+	if strings.TrimSpace(p.Get("q")) == "" && p.Get("tvdbid") == "" && !movieID {
 		if a.Discovery != nil {
 			rows, err = a.Discovery.Releases()
 		}
 	} else if a.Catalog != nil && (p.Get("t") == "tvsearch" || p.Get("tvdbid") != "") {
 		rows, err = a.searchTV(ctx, p)
+	} else if a.radarr != nil && (movieID || p.Get("t") == "movie" || movieCategories(requested)) {
+		rows, err = a.searchRadarr(ctx, p)
 	} else {
 		rows, err = a.searchGeneral(ctx, p)
 	}

@@ -399,7 +399,7 @@ func TestStandaloneConfigurationWithoutArr(t *testing.T) {
 		t.Setenv(key, strings.Repeat("fixture-", 8))
 		t.Setenv(key+"_FILE", "")
 	}
-	for _, key := range []string{"SONARR_URL", "SONARR_API_KEY", "SONARR_API_KEY_FILE", "RSS_ENABLED", "RSS_SINCE", "DOWNLOADS_ENABLED", "PUBLIC_URL", "LISTEN_ADDR"} {
+	for _, key := range []string{"SONARR_URL", "SONARR_API_KEY", "SONARR_API_KEY_FILE", "RADARR_URL", "RADARR_API_KEY", "RADARR_API_KEY_FILE", "RSS_ENABLED", "RSS_SINCE", "DOWNLOADS_ENABLED", "PUBLIC_URL", "LISTEN_ADDR"} {
 		t.Setenv(key, "")
 	}
 	if c, err := LoadConfig(); err != nil || c.SonarrURL != "" || c.SonarrKey != "" {
@@ -488,7 +488,7 @@ func TestMediaValidationIsOptional(t *testing.T) {
 		t.Setenv(key, strings.Repeat("fixture-", 8))
 		t.Setenv(key+"_FILE", "")
 	}
-	for _, key := range []string{"SONARR_URL", "SONARR_API_KEY", "SONARR_API_KEY_FILE", "RSS_ENABLED", "DOWNLOADS_ENABLED", "PUBLIC_URL", "LISTEN_ADDR"} {
+	for _, key := range []string{"SONARR_URL", "SONARR_API_KEY", "SONARR_API_KEY_FILE", "RADARR_URL", "RADARR_API_KEY", "RADARR_API_KEY_FILE", "RSS_ENABLED", "DOWNLOADS_ENABLED", "PUBLIC_URL", "LISTEN_ADDR"} {
 		t.Setenv(key, "")
 	}
 	if c, err := LoadConfig(); err != nil || c.FFprobe != "" {

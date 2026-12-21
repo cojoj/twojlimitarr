@@ -28,6 +28,9 @@ type Source struct {
 	Size      int64     `json:"size"`
 	URL       string    `json:"url"`
 	SeriesID  int       `json:"series_id"`
+	MovieID   int       `json:"movie_id,omitempty"`
+	TMDB      int       `json:"tmdb_id,omitempty"`
+	IMDB      string    `json:"imdb_id,omitempty"`
 	Season    int       `json:"season"`
 	Episode   int       `json:"episode"`
 	Host      string    `json:"host"`
@@ -38,6 +41,9 @@ func (s Source) FileKey() string {
 	return fmt.Sprintf("file:%x", sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d", s.URL, s.Filename, s.Size))))
 }
 func (s Source) Key() string {
+	if s.MovieID > 0 {
+		return fmt.Sprintf("movie:%d", s.TMDB)
+	}
 	if s.SeriesID > 0 {
 		return fmt.Sprintf("%d:%d:%d", s.SeriesID, s.Season, s.Episode)
 	}
@@ -75,8 +81,9 @@ type Job struct {
 	Archived   bool
 	Validator  string
 	DeleteData bool
-	RetryAt    int64 `json:",omitempty"`
-	AttemptID  int64 `json:",omitempty"`
+	RetryAt    int64           `json:",omitempty"`
+	AttemptID  int64           `json:",omitempty"`
+	Server     *ServerTransfer `json:",omitempty"`
 }
 type Series struct {
 	ID              int    `json:"id"`
@@ -98,7 +105,8 @@ func (s Series) Titles() []string {
 
 type Candidate struct {
 	Source
-	TVDB int
+	show  Series
+	movie *movie
 }
 type SearchRow struct {
 	Filename string
@@ -109,6 +117,7 @@ type SearchRow struct {
 type FileQuote struct {
 	Hash   string
 	Charge *int64
+	Server bool
 }
 type Provider interface {
 	Search(context.Context, string) ([]SearchRow, error)
@@ -126,8 +135,17 @@ type Catalog interface {
 func normalize(s string) string {
 	s = strings.NewReplacer("ł", "l", "Ł", "L").Replace(s)
 	var b strings.Builder
+	// Fold Latin accents, but keep marks that distinguish letters in other scripts.
+	keepMarks := false
 	for _, r := range norm.NFKD.String(strings.ToLower(s)) {
-		if !unicode.Is(unicode.Mn, r) && ((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')) {
+		if unicode.IsMark(r) {
+			if keepMarks {
+				b.WriteRune(r)
+			}
+			continue
+		}
+		keepMarks = unicode.IsLetter(r) && !unicode.Is(unicode.Latin, r)
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
 			b.WriteRune(r)
 		}
 	}

@@ -98,7 +98,8 @@ func OpenStore(path string) (*Store, error) {
 	return s, nil
 }
 func (s *Store) recoverDownload(j *Job) error {
-	if j.AttemptID == 0 {
+	// A server job can resume by polling without making another paid request.
+	if j.Server != nil || j.AttemptID == 0 {
 		j.Status = "Queued"
 		return nil
 	}
@@ -263,7 +264,7 @@ func writeJob(db sqlWriter, j Job) error {
 	if e != nil {
 		return e
 	}
-	_, e = db.Exec("UPDATE jobs SET status=?,archived=?,data=?,updated=unixepoch() WHERE id=?", j.Status, j.Archived, b, j.ID)
+	_, e = db.Exec("UPDATE jobs SET episode_key=?,status=?,archived=?,data=?,updated=unixepoch() WHERE id=?", j.EpisodeKey, j.Status, j.Archived, b, j.ID)
 	return e
 }
 func (s *Store) Pending() (map[string]bool, error) {

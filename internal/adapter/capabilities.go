@@ -34,6 +34,9 @@ func (a *App) capabilities() ([]byte, error) {
 	if a.Catalog != nil {
 		v.TV.Params = "q,tvdbid,season,ep"
 	}
+	if a.radarr != nil {
+		v.Movie.Params = "q,imdbid,tmdbid"
+	}
 	for _, c := range categories {
 		cat := capCategory{ID: c.ID, Name: c.Name}
 		if c.ID == 5000 {

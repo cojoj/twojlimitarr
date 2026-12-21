@@ -26,7 +26,7 @@ Copy [compose.yaml](compose.yaml) into an empty directory. The example assumes t
 ```yaml
 services:
   twojlimitarr:
-    image: ghcr.io/cojoj/twojlimitarr:0.3.1
+    image: ghcr.io/cojoj/twojlimitarr:0.4.0
     user: "1000:1000"
     read_only: true
     tmpfs:
@@ -64,7 +64,7 @@ Expect only `{"status":"ok"}`. Use the admin key in the `X-Api-Key` header on `/
 
 ### Credentials and permissions
 
-Use different random keys of at least 32 characters. Keep the Sonarr library credential separate from all adapter keys. Generate each separately with `openssl rand -hex 32`. Keep the admin key private when using scoped keys.
+Use different random keys of at least 32 characters for the adapter. Generate each separately with `openssl rand -hex 32`. Keep the admin key private when using scoped keys. Give Sonarr and Radarr distinct API keys and never reuse them as adapter keys.
 
 | Credential | Where to configure it | Permissions |
 | --- | --- | --- |
@@ -119,7 +119,7 @@ docker run -d \
   -v "$PWD/downloads:/downloads" \
   -p 127.0.0.1:8486:8486 \
   --restart unless-stopped \
-  ghcr.io/cojoj/twojlimitarr:0.3.1
+  ghcr.io/cojoj/twojlimitarr:0.4.0
 ```
 
 ## Parameters
@@ -142,7 +142,7 @@ docker run -d \
 | --- | --- |
 | Prowlarr | Search and download across all eight categories without Sonarr or Radarr. |
 | Sonarr | TV searches by title, season and episode; optional TVDB lookup, library checks and missing-episode RSS. |
-| Radarr | Movie searches by title and year. No IMDb/TMDB lookup or Radarr library-based RSS. |
+| Radarr | Movie searches by title and year, with optional IMDb/TMDB lookup, duplicate checks and missing-movie RSS. |
 
 ### Prowlarr
 
@@ -170,15 +170,35 @@ Two rules keep this working:
 
 | Setting | Function |
 | --- | --- |
+| `SERVER_DOWNLOADS_ENABLED` | Allow TwojLimit to store a temporary copy for files flagged for [server download](#server-downloads). Off by default. |
 | `DAILY_TRANSFER_LIMIT_GIB` | Limit the total transfer requested by this adapter per Warsaw calendar day. |
 | `MIN_TRANSFER_REMAINING_GIB` | Keep a reserve in the standard TwojLimit balance. |
 | `SONARR_URL`, `SONARR_API_KEY` | Let TwojLimitarr read your Sonarr library. Use Sonarr's address, such as `http://sonarr:8989`, and its API key. |
-| `RSS_ENABLED`, `RSS_SINCE` | With Sonarr access, offer a feed of missing episodes. |
+| `RADARR_URL`, `RADARR_API_KEY` | Let TwojLimitarr read your Radarr library. Use Radarr's address, such as `http://radarr:7878`, and its API key. |
+| `RSS_ENABLED`, `RSS_SINCE` | Offer missing episodes from Sonarr, missing movies from Radarr, or both. |
 | `FFPROBE_PATH` | Check downloaded media for the expected stream type and a positive duration. |
-| `TWOJLIMIT_USERNAME_FILE`, `TWOJLIMIT_PASSWORD_FILE`, `ADAPTER_API_KEY_FILE`, `SEARCH_API_KEY_FILE`, `DOWNLOAD_API_KEY_FILE`, `SONARR_API_KEY_FILE` | Read a credential from a file inside the container, such as a Docker secret, instead of the variable. Set the variable or its `_FILE` form, not both. |
+| `TWOJLIMIT_USERNAME_FILE`, `TWOJLIMIT_PASSWORD_FILE`, `ADAPTER_API_KEY_FILE`, `SEARCH_API_KEY_FILE`, `DOWNLOAD_API_KEY_FILE`, `SONARR_API_KEY_FILE`, `RADARR_API_KEY_FILE` | Read a credential from a file inside the container, such as a Docker secret, instead of the variable. Set the variable or its `_FILE` form, not both. |
 | `LISTEN_ADDR` | Listen address inside the container; defaults to `0.0.0.0:8486`. Keep the port mapping and `PUBLIC_URL` consistent with it. |
 | `STATE_PATH` | Database file inside the container; defaults to `/state/adapter-go.db`. Keep its directory mounted persistently. |
 | `DOWNLOAD_DIR` | Download directory inside the container; defaults to `/downloads`. Keep its mount and the Arr apps' paths consistent. |
+
+### Server downloads
+
+Some hosts require TwojLimit to fetch the file to your account first. To allow this, add the following settings under the service in Compose and recreate the container. This works with Prowlarr, Sonarr and Radarr.
+
+```yaml
+    environment:
+      DOWNLOADS_ENABLED: "true"
+      SERVER_DOWNLOADS_ENABLED: "true"
+```
+
+When TwojLimit marks a file for server download (`sdownload=1`), the adapter checks your account for an existing copy with the same source URL, filename and byte size. It reuses a unique match. If an entry could be the same file but lacks a usable source URL, the job stops before spending transfer. Check the file list in your account before retrying.
+
+If there is no match, the adapter applies the configured transfer limits before submitting a single server request. Other files use direct downloads. The adapter never automatically switches modes after a failed request.
+
+- While TwojLimit fetches the file, the queue shows **Downloading**. Local progress starts when the server copy is ready. This occupies the single download slot. The adapter checks every ten seconds and waits up to two hours. It checks the library again before transferring a matched item.
+- Pausing or removing a job stops local work. TwojLimit can still finish the request and charge your account. The adapter leaves the server copy in your account until you remove it or it expires.
+- Resuming, retrying or restarting a submitted server job only checks the existing request and resumes the local download. If the file expired or the server job failed, inspect your account before removing the job and grabbing it again. A new grab can cost transfer.
 
 ### Transfer limits
 
@@ -198,7 +218,7 @@ Choose one daily limit. `DAILY_TRANSFER_LIMIT_GIB` uses quoted charges and Warsa
 - If a file exceeds the entire daily limit, would use the reserve, or cannot be priced reliably, it stays paused. Check the queue message or logs, fix the cause and [retry manually](#troubleshooting).
 - With either GiB setting enabled, the adapter records each quote in the state database before requesting a download. The daily total survives restarts and job deletion. Spending outside this adapter or while both GiB settings were off is excluded.
 - An interrupted or unsuccessful request may already have consumed transfer. Its quote still counts. Check your TwojLimit account before retrying. A new download request gets a fresh quote. Retrying the same direct link uses the original reservation.
-- With either GiB setting enabled, restart recovery checks only the current attempt. A job interrupted before its reservation returns to the queue. A job interrupted after reserving transfer stays paused for review.
+- With either GiB setting enabled, restart recovery checks only the current attempt. A job interrupted before its reservation returns to the queue. A direct download interrupted after reserving transfer stays paused for review. A server job can resume polling without requesting another charge.
 - With a daily limit, the adapter waits out the final 30 seconds before the reset so the download request has time to connect. Waiting jobs retry automatically after midnight with a fresh quote.
 
 ### Transfer and privacy settings
@@ -216,13 +236,30 @@ Add optional settings to the service environment. The three limits default to ze
 
 Free space is checked before requesting a download link. The daily budget is a conservative local estimate for this database. Failed resolutions, resumes and manual retries may each consume a full reservation. Transport retries sharing one URL use one reservation. Restoring an old backup can rewind the ledger. Other clients and provider pricing can affect your real balance.
 
-### Sonarr library and RSS
+### Radarr library
+
+Title and year searches work without Radarr access. To enable movie ID searches, add `RADARR_URL` and `RADARR_API_KEY` (or `RADARR_API_KEY_FILE`) to the container environment. Use the base URL including any reverse proxy prefix, without `/api/v3`. Recreate the container, then test the Newznab indexer again with the Movies category (2000).
+
+TwojLimitarr looks up IMDb and TMDB IDs in your Radarr library. Unknown, conflicting or ambiguous IDs return no results. For a matched movie, it searches TwojLimit by title and year. A video filename must match a Radarr title (including the original and alternate titles) and the primary or secondary year. Titles outside the library can still use plain text search.
+
+Only monitored movies without a file qualify. This excludes quality upgrades. Matched releases share one queue entry per TMDB ID until archived. Before spending transfer, the adapter verifies that the movie is still missing, monitored and matches the filename.
+
+With Radarr configured, the adapter also checks generic movie grabs when queued and again before spending transfer. If a movie has since entered the library, the same rules apply. If another job already holds its TMDB ID or Radarr is unreachable, the generic job stops. Movies that still have no library match use the usual file-level duplicate check.
+
+### Sonarr library
 
 Sonarr can search and download without `SONARR_URL` or `SONARR_API_KEY`. Setting both lets TwojLimitarr read that Sonarr library, match TV searches by title or TVDB ID, and check matched episodes before downloading. It rejects those episodes if the series or episode is unmonitored or the episode already has a file, including requests for quality upgrades.
 
 These checks apply only to results matched through the Sonarr library. Generic searches and title searches for shows outside that library do not get them. An unknown TVDB ID needs a title query to fall back to a plain search.
 
-For a feed of newly aired missing episodes, also set `RSS_ENABLED` to `"true"` and `RSS_SINCE` to a fixed start date such as `2025-01-01T00:00:00Z`, then enable RSS for the indexer. Only monitored, missing episodes aired since that date enter the feed, so do not keep moving the date. An admin-authenticated request to `/health` shows whether the feed is working.
+### RSS discovery
+
+Configure either or both libraries. Set `RSS_ENABLED` to `"true"` and `RSS_SINCE` to a fixed start date such as `2025-01-01T00:00:00Z`, then enable RSS for the indexer. The feed skips queued items and includes only monitored, missing titles.
+
+- Sonarr episodes must have aired since the cutoff.
+- Radarr movies must be available in Radarr and added or released since the cutoff. Adding an older movie today makes it eligible. **If RSS is already enabled, connecting Radarr starts movie discovery with the existing cutoff.**
+
+Discovery checks up to ten titles across both libraries every 15 minutes, with at least an hour between checks for the same title. If a library is unreachable, its results disappear until recovery. The other library can continue serving results. Send an admin-authenticated request to `/health` for episode and movie counts and the latest error.
 
 ### Media check with `ffprobe`
 
@@ -250,7 +287,8 @@ Start with `docker compose logs twojlimitarr` (or `docker logs twojlimitarr` for
 | Container does not start | The log names the missing setting or the folder it cannot write. Both folders must belong to the user in `user:`. |
 | Arr app cannot connect | `PUBLIC_URL` must be reachable from the app, and the API key must match. The log records requests with a wrong key. |
 | Search fails | Check the error category and temporarily enable detailed logging if needed. After a rejected login, TwojLimitarr waits 15 minutes before trying again. |
-| Grab is rejected | Check that `DOWNLOADS_ENABLED` is `true` and the file still exists (search again). For results matched through Sonarr, the series and episode must be monitored and the episode must have no file. |
+| Grab is rejected | Check that `DOWNLOADS_ENABLED` is `true` and search again. For library matches, verify that Sonarr or Radarr is reachable, the item is monitored and it has no file. |
+| TwojLimit requires a server download (error 1001) | Review [server downloads](#server-downloads), enable `SERVER_DOWNLOADS_ENABLED` and recreate the container. Check the original attempt in your account before retrying. |
 | Download shows as paused | Check the log for the job ID and reason. A [quoted cost budget wait](#transfer-limits) retries at midnight in Warsaw. For other pauses, fix the cause and retry with the command below. |
 | Import fails | Same downloads folder in both containers, same user, or a Remote Path Mapping. |
 
@@ -270,7 +308,7 @@ SQLite may need temporary files during a migration. If you use an older Compose 
 
 If startup fails with `disk I/O error (6410)`, check that `/tmp` is writable. The example allows up to 64 MiB. Increase it if your database needs more space.
 
-Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.3.1`, then run:
+Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.4.0`, then run:
 
 ```sh
 docker compose pull
@@ -279,9 +317,11 @@ docker compose up -d --wait
 
 `latest` follows tested releases. The `main` tag only updates during private development. To follow releases automatically, use `:latest` and configure your container manager to pull and recreate the container when the image changes.
 
-Versions 0.3.0 and 0.3.1 use schema 4, even with transfer limits disabled. When upgrading from 0.1.1, rotate the admin key to invalidate old result URLs that contained it, update your clients and repeat pending searches. Old tickets no longer work. New result links and tickets expire after one hour. Already queued jobs do not depend on these tickets.
+Versions 0.3.0 through 0.4.0 use schema 4, even with transfer limits disabled. Enabling Radarr also applies the pre-download library check to movies already in the queue. Earlier versions cannot enforce Radarr checks on jobs queued by 0.4.0.
 
-To roll back, stop the container, restore the pre-upgrade copy of `state` and start the previous version. Restoring a backup rewinds recorded spending and removes jobs queued after the backup.
+When upgrading from 0.1.1, rotate the admin key to invalidate old result URLs that contained it, update your clients and repeat pending searches. Old tickets no longer work. New result links and tickets expire after one hour. Already queued jobs do not depend on these tickets.
+
+To roll back, stop the container, restore the pre-upgrade copy of `state` and start the previous version. Older versions do not recognize server requests and could request a download again. Restoring a backup rewinds recorded spending and removes jobs queued after the backup.
 
 ## Capabilities and limits
 

@@ -77,6 +77,21 @@ func (q *Queue) resolve(ctx context.Context, id string, src Source) (string, err
 	if err != nil {
 		return "", fail("TwojLimit could not check selected download")
 	}
+	var server *ServerTransfer
+	var staging serverProvider
+	if quote.Server && q.serverDownloads {
+		staging, server, err = q.prepareServer(ctx, src)
+		if err != nil {
+			return "", err
+		}
+		if server.ID != "" {
+			// A stored copy needs no new charge, but still counts against a local byte cap.
+			if _, err := q.reserveDownload(ctx, id, src.Size, 0, server); err != nil {
+				return "", err
+			}
+			return q.waitForServer(ctx, id, src, server)
+		}
+	}
 	var charge int64
 	if q.limits != (TransferLimits{}) {
 		if quote.Charge == nil || *quote.Charge < 0 {
@@ -101,15 +116,30 @@ func (q *Queue) resolve(ctx context.Context, id string, src Source) (string, err
 
 	var attempt int64
 	var reservationErr error
-	raw, err := q.provider.Download(ctx, quote.Hash, func() error {
-		attempt, reservationErr = q.reserveDownload(ctx, id, src.Size, charge)
+	reserve := func() error {
+		if src.MovieID != 0 || q.unmatchedMovie(src) {
+			if e := q.recheck(ctx, id, &src); e != nil {
+				reservationErr = fail(e.Error())
+				return reservationErr
+			}
+		}
+		attempt, reservationErr = q.reserveDownload(ctx, id, src.Size, charge, server)
 		return reservationErr
-	})
+	}
+	var raw string
+	if staging != nil {
+		err = staging.startServer(ctx, quote.Hash, reserve)
+	} else {
+		raw, err = q.provider.Download(ctx, quote.Hash, reserve)
+	}
 	if reservationErr != nil {
 		return "", reservationErr
 	}
 	if err != nil {
-		if attempt != 0 {
+		if errors.Is(err, errServerRequired) && !q.serverDownloads {
+			return "", fail("TwojLimit requires a server download; enable SERVER_DOWNLOADS_ENABLED")
+		}
+		if attempt != 0 || server != nil && !server.Submitted.IsZero() {
 			return "", fail("transfer charge uncertain; check TwojLimit before retrying")
 		}
 		return "", fail("TwojLimit could not resolve selected download")
@@ -119,23 +149,26 @@ func (q *Queue) resolve(ctx context.Context, id string, src Source) (string, err
 			return "", fail("could not record download acceptance; check TwojLimit before retrying")
 		}
 	}
+	if server != nil {
+		return q.waitForServer(ctx, id, src, server)
+	}
 	return raw, nil
 }
 
 // Reserve only after waiting for the provider and its login. A retry starts
 // with no attempt ID until its own reservation and both ledgers commit.
-func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int64) (int64, error) {
+func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int64, server *ServerTransfer) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if q.limits == (TransferLimits{}) && q.dailyBytes == 0 {
+	if q.limits == (TransferLimits{}) && q.dailyBytes == 0 && server == nil {
 		return 0, nil
 	}
 	s := q.store
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	j, err := s.Job(id)
-	if err != nil || j.Status != "Downloading" || j.Archived {
+	if err != nil || j.Status != "Downloading" || j.Archived || j.Server != nil {
 		return 0, errInterrupted
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -158,11 +191,18 @@ func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int
 	if err := reserveUTC(tx, now, size, q.dailyBytes); err != nil {
 		return 0, err
 	}
-	if q.limits != (TransferLimits{}) {
+	if q.limits != (TransferLimits{}) && (server == nil || server.ID == "") {
 		j.AttemptID, err = reserveTransfer(tx, id, charge, q.limits.Daily, now)
 		if err != nil {
 			return 0, err
 		}
+	}
+	if server != nil {
+		// Record intent before the POST even when no spending limits are configured.
+		server.Submitted = now
+		j.Server = server
+	}
+	if server != nil || j.AttemptID != 0 {
 		if err := writeJob(tx, j); err != nil {
 			return 0, fail("could not record transfer reservation")
 		}
@@ -172,6 +212,12 @@ func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int
 	}
 	// Recheck after a potentially slow commit.
 	if !cutoff.IsZero() && !q.now().Add(apiTimeout).Before(cutoff) {
+		if server != nil {
+			j.Server = nil
+			if err := writeJob(s.db, j); err != nil {
+				return 0, fail("could not defer server download")
+			}
+		}
 		return 0, &dailyPause{until: cutoff.Unix(), rollover: true}
 	}
 	return j.AttemptID, nil

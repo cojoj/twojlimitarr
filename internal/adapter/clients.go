@@ -36,6 +36,9 @@ func apiClient() *http.Client {
 	return &http.Client{Timeout: apiTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("API redirects are not supported") }}
 }
 func requestJSON(ctx context.Context, client *http.Client, method, target string, form url.Values, key string, out any) error {
+	return requestJSONLimit(ctx, client, method, target, form, key, out, 8<<20)
+}
+func requestJSONLimit(ctx context.Context, client *http.Client, method, target string, form url.Values, key string, out any, limit int64) error {
 	var body io.Reader
 	if form != nil {
 		body = strings.NewReader(form.Encode())
@@ -71,8 +74,8 @@ func requestJSON(ctx context.Context, client *http.Client, method, target string
 	if resp.StatusCode != 200 {
 		return &upstreamHTTPError{status: resp.StatusCode}
 	}
-	b, e := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024+1))
-	if e != nil || len(b) > 8*1024*1024 {
+	b, e := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if e != nil || int64(len(b)) > limit {
 		return errors.New("invalid upstream response")
 	}
 	if e = json.Unmarshal(b, out); e != nil {
@@ -300,6 +303,7 @@ func (p *TwojLimit) Check(ctx context.Context, s Source) (FileQuote, error) {
 		Filename string          `json:"filename"`
 		Full     string          `json:"filename_full"`
 		Charge   json.RawMessage `json:"chargeuser"`
+		Server   json.RawMessage `json:"sdownload"`
 	}
 	if json.Unmarshal(result["file"], &f) != nil || truth(f.Error) || f.Hash == "" {
 		p.logFileError("files/check", f.Error)
@@ -313,6 +317,13 @@ func (p *TwojLimit) Check(ctx context.Context, s Source) (FileQuote, error) {
 		return FileQuote{}, errors.New("TwojLimit filename changed; search again")
 	}
 	quote := FileQuote{Hash: f.Hash}
+	switch string(f.Server) {
+	case "1", `"1"`, "true":
+		quote.Server = true
+	case "", "null", "0", `"0"`, "false":
+	default:
+		return FileQuote{}, errors.New("invalid TwojLimit download mode")
+	}
 	// Older responses without a usable quote still work when limits are disabled.
 	if charge, err := strconv.ParseInt(string(f.Charge), 10, 64); err == nil && charge >= 0 {
 		quote.Charge = &charge
@@ -330,6 +341,9 @@ func (p *TwojLimit) Download(ctx context.Context, hash string, reserve func() er
 		URL   string          `json:"url"`
 	}
 	if json.Unmarshal(result["file"], &f) != nil || truth(f.Error) || f.URL == "" {
+		if string(f.Error) == "1001" || string(f.Error) == `"1001"` {
+			return "", errServerRequired
+		}
 		p.logFileError("files/download", f.Error)
 		return "", errors.New("TwojLimit could not generate download")
 	}
@@ -416,7 +430,7 @@ func (s *Sonarr) Candidates(ctx context.Context, since, now time.Time) ([]Candid
 		if !ok || !v.Monitored || v.HasFile || e != nil || aired.Before(since) || aired.After(now) {
 			continue
 		}
-		c := Candidate{Source: Source{SeriesID: v.SeriesID, Season: v.Season, Episode: v.Episode}, TVDB: show.TVDB}
+		c := Candidate{Source: Source{SeriesID: v.SeriesID, Season: v.Season, Episode: v.Episode}, show: show}
 		if !seen[c.Key()] {
 			out = append(out, c)
 			seen[c.Key()] = true

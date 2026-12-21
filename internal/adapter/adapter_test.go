@@ -561,7 +561,7 @@ func TestPathAndURLConfinement(t *testing.T) {
 func TestDiscoveryCutoffPersistenceAndFailure(t *testing.T) {
 	a, p, c := fixture(t)
 	now := time.Now().Truncate(time.Second)
-	c.candidates = []Candidate{{Source: Source{SeriesID: 1, Season: 1, Episode: 2}, TVDB: 100}}
+	c.candidates = []Candidate{{Source: Source{SeriesID: 1, Season: 1, Episode: 2}, show: c.shows[0]}}
 	d := NewDiscovery(a, now.Add(-time.Hour))
 	a.Discovery = d
 	if e := d.Refresh(context.Background(), now); e != nil {
@@ -610,7 +610,7 @@ func TestDiscoveryFairnessAndLimit(t *testing.T) {
 	a, p, c := fixture(t)
 	now := time.Now()
 	for ep := 1; ep <= 21; ep++ {
-		c.candidates = append(c.candidates, Candidate{Source: Source{SeriesID: 1, Season: 1, Episode: ep}, TVDB: 100})
+		c.candidates = append(c.candidates, Candidate{Source: Source{SeriesID: 1, Season: 1, Episode: ep}, show: c.shows[0]})
 	}
 	d := NewDiscovery(a, now.Add(-time.Hour))
 	for i, want := range []int32{10, 20, 21} {
@@ -717,11 +717,12 @@ func TestHTTPBodyLimitsAndSafeErrors(t *testing.T) {
 	}
 }
 func TestConfigDefaultsAndValidation(t *testing.T) {
+	t.Setenv("SERVER_DOWNLOADS_ENABLED", "")
 	for _, k := range []string{"TWOJLIMIT_USERNAME", "TWOJLIMIT_PASSWORD", "SONARR_API_KEY", "ADAPTER_API_KEY"} {
 		t.Setenv(k, strings.Repeat("fixture-", 8))
 		t.Setenv(k+"_FILE", "")
 	}
-	for _, k := range []string{"DOWNLOADS_ENABLED", "RSS_ENABLED", "RSS_SINCE", "LISTEN_ADDR", "PUBLIC_URL", "SONARR_URL", "STATE_PATH", "DOWNLOAD_DIR"} {
+	for _, k := range []string{"DOWNLOADS_ENABLED", "RSS_ENABLED", "RSS_SINCE", "LISTEN_ADDR", "PUBLIC_URL", "SONARR_URL", "RADARR_URL", "RADARR_API_KEY", "RADARR_API_KEY_FILE", "STATE_PATH", "DOWNLOAD_DIR"} {
 		t.Setenv(k, "")
 	}
 	t.Setenv("SONARR_URL", "http://127.0.0.1:8989")
@@ -730,8 +731,16 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 	}
 	t.Setenv("SONARR_API_KEY", "fixture-sonarr-key")
 	c, e := LoadConfig()
-	if e != nil || c.DownloadsEnabled || c.RSSEnabled || c.Listen != "127.0.0.1:8486" {
+	if e != nil || c.DownloadsEnabled || c.ServerDownloadsEnabled || c.RSSEnabled || c.Listen != "127.0.0.1:8486" {
 		t.Fatal(c.Listen, e)
+	}
+	t.Setenv("SERVER_DOWNLOADS_ENABLED", "bad")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("invalid server download flag accepted")
+	}
+	t.Setenv("SERVER_DOWNLOADS_ENABLED", "true")
+	if cfg, err := LoadConfig(); err != nil || !cfg.ServerDownloadsEnabled || cfg.DownloadsEnabled {
+		t.Fatal("unexpected server download settings", err)
 	}
 	t.Setenv("RSS_ENABLED", "true")
 	t.Setenv("RSS_SINCE", "2025-01-01")

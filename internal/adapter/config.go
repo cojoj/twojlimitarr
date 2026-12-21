@@ -13,19 +13,21 @@ import (
 )
 
 type Config struct {
-	Listen, PublicURL, StatePath, DownloadDir, SonarrURL, FFprobe string
-	Username, Password, APIKey, SonarrKey                         string
-	SearchKey, DownloadKey                                        string
-	AllowDownloadDelete, DetailedLogs                             bool
-	MaxFileBytes, DailyBytes, MaxQueue                            int64
-	Retention                                                     time.Duration
-	DownloadsEnabled, RSSEnabled                                  bool
-	RSSSince                                                      time.Time
-	Limits                                                        TransferLimits
+	Listen, PublicURL, StatePath, DownloadDir, FFprobe string
+	Username, Password, APIKey                         string
+	SonarrURL, SonarrKey, RadarrURL, RadarrKey         string
+	SearchKey, DownloadKey                             string
+	AllowDownloadDelete, DetailedLogs                  bool
+	MaxFileBytes, DailyBytes, MaxQueue                 int64
+	Retention                                          time.Duration
+	DownloadsEnabled, RSSEnabled                       bool
+	ServerDownloadsEnabled                             bool
+	RSSSince                                           time.Time
+	Limits                                             TransferLimits
 }
 
 func LoadConfig() (Config, error) {
-	c := Config{Listen: env("LISTEN_ADDR", "127.0.0.1:8486"), PublicURL: env("PUBLIC_URL", "http://127.0.0.1:8486"), StatePath: env("STATE_PATH", "./state/adapter-go.db"), DownloadDir: env("DOWNLOAD_DIR", "./downloads"), SonarrURL: env("SONARR_URL", ""), FFprobe: os.Getenv("FFPROBE_PATH")}
+	c := Config{Listen: env("LISTEN_ADDR", "127.0.0.1:8486"), PublicURL: env("PUBLIC_URL", "http://127.0.0.1:8486"), StatePath: env("STATE_PATH", "./state/adapter-go.db"), DownloadDir: env("DOWNLOAD_DIR", "./downloads"), SonarrURL: os.Getenv("SONARR_URL"), RadarrURL: os.Getenv("RADARR_URL"), FFprobe: os.Getenv("FFPROBE_PATH")}
 	var err error
 	for _, v := range []struct {
 		name string
@@ -36,25 +38,34 @@ func LoadConfig() (Config, error) {
 			return c, err
 		}
 	}
-	if c.SonarrURL != "" || os.Getenv("SONARR_API_KEY") != "" || os.Getenv("SONARR_API_KEY_FILE") != "" {
-		if c.SonarrURL == "" {
-			return c, errors.New("SONARR_URL is required with Sonarr credentials")
-		}
-		c.SonarrKey, err = secret("SONARR_API_KEY")
-		if err != nil {
-			return c, err
-		}
-	}
 	if c.APIKey == "a-key-you-make-up-with-32-or-more-characters" {
 		return c, errors.New("replace the example ADAPTER_API_KEY with a unique random key")
 	}
 	if len(c.APIKey) < 32 {
 		return c, errors.New("ADAPTER_API_KEY must contain at least 32 characters")
 	}
-	if c.APIKey == c.SonarrKey {
-		return c, errors.New("use separate credentials for Sonarr and the adapter")
+	keys := map[string]bool{c.APIKey: true}
+	for _, service := range []struct {
+		name, base string
+		key        *string
+	}{{"SONARR", c.SonarrURL, &c.SonarrKey}, {"RADARR", c.RadarrURL, &c.RadarrKey}} {
+		name := service.name + "_API_KEY"
+		if service.base == "" {
+			if os.Getenv(name) != "" || os.Getenv(name+"_FILE") != "" {
+				return c, fmt.Errorf("%s_URL is required with %s credentials", service.name, service.name)
+			}
+			continue
+		}
+		key, err := secret(name)
+		if err != nil {
+			return c, err
+		}
+		if keys[key] {
+			return c, fmt.Errorf("%s must be distinct from other API keys", name)
+		}
+		keys[key] = true
+		*service.key = key
 	}
-	keys := map[string]bool{c.APIKey: true, c.SonarrKey: true}
 	for _, opt := range []struct {
 		name string
 		dst  *string
@@ -103,6 +114,10 @@ func LoadConfig() (Config, error) {
 	if err != nil {
 		return c, err
 	}
+	c.ServerDownloadsEnabled, err = flag("SERVER_DOWNLOADS_ENABLED")
+	if err != nil {
+		return c, err
+	}
 	c.Limits.Daily, err = transferSetting("DAILY_TRANSFER_LIMIT_GIB")
 	if err != nil {
 		return c, err
@@ -119,20 +134,20 @@ func LoadConfig() (Config, error) {
 		return c, err
 	}
 	if c.RSSEnabled {
-		if c.SonarrURL == "" {
-			return c, errors.New("RSS discovery requires optional Sonarr configuration")
+		if c.SonarrURL == "" && c.RadarrURL == "" {
+			return c, errors.New("RSS discovery requires Sonarr or Radarr configuration")
 		}
 		c.RSSSince, err = time.Parse(time.RFC3339, os.Getenv("RSS_SINCE"))
 		if err != nil {
 			return c, errors.New("RSS_SINCE requires an RFC3339 timestamp with timezone")
 		}
 	}
-	for _, v := range []string{c.PublicURL, c.SonarrURL} {
+	for _, v := range []string{c.PublicURL, c.SonarrURL, c.RadarrURL} {
 		if v == "" {
 			continue
 		}
 		u, e := url.Parse(v)
-		if e != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		if e != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 			return c, errors.New("invalid service URL")
 		}
 	}
@@ -141,6 +156,7 @@ func LoadConfig() (Config, error) {
 	}
 	c.PublicURL = strings.TrimRight(c.PublicURL, "/")
 	c.SonarrURL = strings.TrimRight(c.SonarrURL, "/")
+	c.RadarrURL = strings.TrimRight(c.RadarrURL, "/")
 	c.StatePath, err = filepath.Abs(c.StatePath)
 	if err != nil {
 		return c, err

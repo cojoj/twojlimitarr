@@ -330,12 +330,12 @@ func TestMediaValidationRequiresFiniteDurationAndVideo(t *testing.T) {
 }
 
 func TestMediaProbeDoesNotInheritCredentials(t *testing.T) {
-	for _, key := range []string{"TWOJLIMIT_USERNAME", "TWOJLIMIT_PASSWORD", "ADAPTER_API_KEY", "SONARR_API_KEY"} {
+	for _, key := range []string{"TWOJLIMIT_USERNAME", "TWOJLIMIT_PASSWORD", "ADAPTER_API_KEY", "SONARR_API_KEY", "RADARR_API_KEY"} {
 		t.Setenv(key, "fixture")
 	}
 	bin := filepath.Join(t.TempDir(), "ffprobe-fixture")
 	script := `#!/bin/sh
-test -z "$TWOJLIMIT_USERNAME$TWOJLIMIT_PASSWORD$ADAPTER_API_KEY$SONARR_API_KEY" || exit 1
+test -z "$TWOJLIMIT_USERNAME$TWOJLIMIT_PASSWORD$ADAPTER_API_KEY$SONARR_API_KEY$RADARR_API_KEY" || exit 1
 printf '%s' '{"streams":[{"codec_type":"video"}],"format":{"duration":"10"}}'
 `
 	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
