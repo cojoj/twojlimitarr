@@ -1,8 +1,10 @@
 services:
   twojlimitarr:
-    image: ghcr.io/cojoj/twojlimitarr:0.2.0
+    image: ghcr.io/cojoj/twojlimitarr:0.3.1
     user: "1000:1000"
     read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     pids_limit: 128

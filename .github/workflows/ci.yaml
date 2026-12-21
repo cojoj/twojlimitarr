@@ -95,6 +95,12 @@ jobs:
           curl --fail --silent -H "X-Api-Key: $ADAPTER_API_KEY" 'http://127.0.0.1:8486/api?mode=queue&output=json' | jq -e '.queue.slots | length == 0'
       - name: Reach the service by name from another container
         run: docker run --rm --network "${COMPOSE_PROJECT_NAME}_default" -e LISTEN_ADDR=twojlimitarr:8486 twojlimitarr:install-test --healthcheck
+      - name: Upgrade populated 0.1.1 state on a read-only root filesystem
+        working-directory: ${{ runner.temp }}/twojlimitarr-install-test
+        run: |
+          docker compose down
+          mv state state-fresh
+          python3 "$GITHUB_WORKSPACE/.github/check-migration.py"
       - name: Logs and cleanup
         working-directory: ${{ runner.temp }}/twojlimitarr-install-test
         if: always()
