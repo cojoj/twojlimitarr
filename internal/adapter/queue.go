@@ -200,6 +200,7 @@ func (q *Queue) Process(parent context.Context, id string) {
 		}
 		j.Status = "Downloading"
 		j.RetryAt = 0
+		j.AttemptID = 0
 		j.Started = time.Now()
 		j.Error = ""
 		return nil

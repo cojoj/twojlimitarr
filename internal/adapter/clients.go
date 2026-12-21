@@ -187,6 +187,10 @@ func loginRejected(e error) bool {
 	return errors.Is(e, errRejected)
 }
 func (p *TwojLimit) call(ctx context.Context, endpoint string, v url.Values) (map[string]json.RawMessage, error) {
+	return p.callWithReservation(ctx, endpoint, v, nil)
+}
+
+func (p *TwojLimit) callWithReservation(ctx context.Context, endpoint string, v url.Values, reserve func() error) (map[string]json.RawMessage, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if time.Now().Before(p.blocked) {
@@ -209,6 +213,11 @@ func (p *TwojLimit) call(ctx context.Context, endpoint string, v url.Values) (ma
 	v.Set("authtoken", p.token)
 	v.Set("device", "twojlimitarr")
 	v.Set("version", "704")
+	if reserve != nil {
+		if err := reserve(); err != nil {
+			return nil, err
+		}
+	}
 	return p.post(ctx, endpoint, v)
 }
 func (p *TwojLimit) Search(ctx context.Context, q string) ([]SearchRow, error) {
@@ -309,8 +318,8 @@ func (p *TwojLimit) Check(ctx context.Context, s Source) (FileQuote, error) {
 	return quote, nil
 }
 
-func (p *TwojLimit) Download(ctx context.Context, hash string) (string, error) {
-	result, e := p.call(ctx, "files/download", url.Values{"hash": {hash}, "mode": {"qnap"}})
+func (p *TwojLimit) Download(ctx context.Context, hash string, reserve func() error) (string, error) {
+	result, e := p.callWithReservation(ctx, "files/download", url.Values{"hash": {hash}, "mode": {"qnap"}}, reserve)
 	if e != nil {
 		return "", e
 	}

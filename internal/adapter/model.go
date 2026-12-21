@@ -76,6 +76,7 @@ type Job struct {
 	Validator  string
 	DeleteData bool
 	RetryAt    int64 `json:",omitempty"`
+	AttemptID  int64 `json:",omitempty"`
 }
 type Series struct {
 	ID              int    `json:"id"`
@@ -113,7 +114,8 @@ type Provider interface {
 	Search(context.Context, string) ([]SearchRow, error)
 	Check(context.Context, Source) (FileQuote, error)
 	Balance(context.Context) (int64, error)
-	Download(context.Context, string) (string, error)
+	// Download must call reserve after authentication, immediately before sending.
+	Download(ctx context.Context, hash string, reserve func() error) (string, error)
 }
 type Catalog interface {
 	Series(context.Context) ([]Series, error)

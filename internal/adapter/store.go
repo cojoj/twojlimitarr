@@ -98,12 +98,12 @@ func OpenStore(path string) (*Store, error) {
 	return s, nil
 }
 func (s *Store) recoverDownload(j *Job) error {
-	var accepted int
-	err := s.db.QueryRow("SELECT accepted FROM transfer_attempts WHERE job_id=? ORDER BY id DESC LIMIT 1", j.ID).Scan(&accepted)
-	if err == sql.ErrNoRows {
+	if j.AttemptID == 0 {
 		j.Status = "Queued"
 		return nil
 	}
+	var accepted int
+	err := s.db.QueryRow("SELECT accepted FROM transfer_attempts WHERE id=? AND job_id=?", j.AttemptID, j.ID).Scan(&accepted)
 	if err != nil {
 		return err
 	}
@@ -251,11 +251,19 @@ func (s *Store) Mutate(id string, fn func(*Job) error) error {
 	if e = fn(&j); e != nil {
 		return e
 	}
+	return writeJob(s.db, j)
+}
+
+type sqlWriter interface {
+	Exec(string, ...any) (sql.Result, error)
+}
+
+func writeJob(db sqlWriter, j Job) error {
 	b, e := json.Marshal(j)
 	if e != nil {
 		return e
 	}
-	_, e = s.db.Exec("UPDATE jobs SET status=?,archived=?,data=?,updated=unixepoch() WHERE id=?", j.Status, j.Archived, b, id)
+	_, e = db.Exec("UPDATE jobs SET status=?,archived=?,data=?,updated=unixepoch() WHERE id=?", j.Status, j.Archived, b, j.ID)
 	return e
 }
 func (s *Store) Pending() (map[string]bool, error) {
@@ -365,16 +373,14 @@ func (s *Store) initSecurity(version int) error {
 	return tx.Commit()
 }
 
-// Charge the full advertised size before a potentially billable operation.
-// A failed or interrupted resolution may already have consumed provider credit.
-func (s *Store) reserve(now time.Time, size, limit int64) error {
+func reserveUTC(db sqlWriter, now time.Time, size, limit int64) error {
 	if limit == 0 {
 		return nil
 	}
 	if size <= 0 || size > limit {
 		return fail("daily transfer limit reached")
 	}
-	result, e := s.db.Exec(`INSERT INTO budget VALUES(?,?)
+	result, e := db.Exec(`INSERT INTO budget VALUES(?,?)
  ON CONFLICT(day) DO UPDATE SET used=used+excluded.used WHERE used<=?`,
 		now.UTC().Format(time.DateOnly), size, limit-size)
 	if e != nil {

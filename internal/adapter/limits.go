@@ -63,21 +63,16 @@ func (*dailyPause) Error() string {
 }
 
 func (q *Queue) resolve(ctx context.Context, id string, src Source) (string, error) {
-	if q.limits == (TransferLimits{}) {
-		if err := q.store.reserve(q.now(), src.Size, q.dailyBytes); err != nil {
-			return "", err
-		}
-	}
 	quote, err := q.provider.Check(ctx, src)
 	if err != nil {
 		return "", fail("TwojLimit could not check selected download")
 	}
-	var attempt int64
+	var charge int64
 	if q.limits != (TransferLimits{}) {
 		if quote.Charge == nil || *quote.Charge < 0 {
 			return "", fail("TwojLimit did not provide a valid transfer cost")
 		}
-		charge := *quote.Charge
+		charge = *quote.Charge
 		if q.limits.Daily > 0 && charge > q.limits.Daily {
 			return "", fail("file exceeds the entire daily transfer limit")
 		}
@@ -92,19 +87,17 @@ func (q *Queue) resolve(ctx context.Context, id string, src Source) (string, err
 				return "", fail("download would breach the minimum remaining transfer")
 			}
 		}
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
-		// With the legacy UTC limit, a failed balance check must not consume budget.
-		if err := q.store.reserve(q.now(), src.Size, q.dailyBytes); err != nil {
-			return "", err
-		}
-		attempt, err = q.store.reserveTransfer(id, charge, q.limits.Daily, q.now())
-		if err != nil {
-			return "", err
-		}
 	}
-	raw, err := q.provider.Download(ctx, quote.Hash)
+
+	var attempt int64
+	var reservationErr error
+	raw, err := q.provider.Download(ctx, quote.Hash, func() error {
+		attempt, reservationErr = q.reserveDownload(ctx, id, src.Size, charge)
+		return reservationErr
+	})
+	if reservationErr != nil {
+		return "", reservationErr
+	}
 	if err != nil {
 		if attempt != 0 {
 			return "", fail("transfer charge uncertain; check TwojLimit before retrying")
@@ -119,12 +112,59 @@ func (q *Queue) resolve(ctx context.Context, id string, src Source) (string, err
 	return raw, nil
 }
 
-func (s *Store) reserveTransfer(id string, charge, daily int64, now time.Time) (int64, error) {
+// Reserve only after waiting for the provider and its login. A retry starts
+// with no attempt ID until its own reservation and both ledgers commit.
+func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int64) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if q.limits == (TransferLimits{}) && q.dailyBytes == 0 {
+		return 0, nil
+	}
+	s := q.store
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j, err := s.Job(id)
+	if err != nil || j.Status != "Downloading" || j.Archived {
+		return 0, errInterrupted
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fail("could not reserve transfer budget")
+	}
+	defer tx.Rollback()
+	now := q.now()
+	if err := reserveUTC(tx, now, size, q.dailyBytes); err != nil {
+		return 0, err
+	}
+	if q.limits != (TransferLimits{}) {
+		j.AttemptID, err = reserveTransfer(tx, id, charge, q.limits.Daily, now)
+		if err != nil {
+			return 0, err
+		}
+		if err := writeJob(tx, j); err != nil {
+			return 0, fail("could not record transfer reservation")
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fail("could not commit transfer reservation")
+	}
+	// A disk stall during commit can also straddle midnight. Never send
+	// against yesterday's allowance, even if the old reservation succeeded.
+	today := q.now()
+	if (q.dailyBytes > 0 && now.UTC().Format(time.DateOnly) != today.UTC().Format(time.DateOnly)) ||
+		(q.limits.Daily > 0 && now.In(warsaw).Format(time.DateOnly) != today.In(warsaw).Format(time.DateOnly)) {
+		return 0, fail("transfer day changed during reservation; retry the download")
+	}
+	return j.AttemptID, nil
+}
+
+func reserveTransfer(db sqlWriter, id string, charge, daily int64, now time.Time) (int64, error) {
 	local := now.In(warsaw)
 	day := local.Format(time.DateOnly)
 	// One SQLite statement checks and spends atomically. An unanswered request
 	// still counts, even if the user later deletes the job.
-	result, err := s.db.Exec(`INSERT INTO transfer_attempts(job_id,day,bytes)
+	result, err := db.Exec(`INSERT INTO transfer_attempts(job_id,day,bytes)
 		SELECT ?,?,? WHERE ?=0 OR
 		(SELECT COALESCE(SUM(bytes),0) FROM transfer_attempts WHERE day=?) <= ?`,
 		id, day, charge, daily, day, daily-charge)

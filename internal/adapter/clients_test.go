@@ -85,7 +85,7 @@ func TestTwojLimitAPIContract(t *testing.T) {
 			if e != nil || quote.Charge != nil {
 				t.Fatal("expected a file without a quote", e)
 			}
-			raw, e := p.Download(context.Background(), quote.Hash)
+			raw, e := p.Download(context.Background(), quote.Hash, func() error { return nil })
 			if e != nil || raw != "https://direct.twojlimit.pl/fixture-signed" {
 				t.Fatal(raw, e)
 			}

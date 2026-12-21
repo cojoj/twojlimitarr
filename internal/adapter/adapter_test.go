@@ -44,7 +44,10 @@ func (p *fakeProvider) Check(_ context.Context, s Source) (FileQuote, error) {
 func (p *fakeProvider) Balance(context.Context) (int64, error) {
 	return 100 * gib, nil
 }
-func (p *fakeProvider) Download(context.Context, string) (string, error) {
+func (p *fakeProvider) Download(_ context.Context, _ string, reserve func() error) (string, error) {
+	if err := reserve(); err != nil {
+		return "", err
+	}
 	p.resolves.Add(1)
 	return "https://direct.twojlimit.pl/test-signed-fixture", p.err
 }

@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,155 @@ import (
 	"testing"
 	"time"
 )
+
+func TestDownloadBudgetAfterMidnightLogin(t *testing.T) {
+	a, _ := standalone(t)
+	rows, err := a.Search(t.Context(), url.Values{"q": {"fixture"}})
+	if err != nil || len(rows) < 2 {
+		t.Fatal("missing fixtures", err)
+	}
+	now := time.Date(2026, 12, 21, 23, 59, 59, 0, warsaw)
+	q := a.Queue
+	q.now = func() time.Time { return now }
+	q.limits.Daily = gib
+	p := NewTwojLimit("fixture-user", "fixture-password")
+	p.token, p.expires = "session", time.Now().Add(time.Hour)
+	q.provider = p
+	var downloads int
+	p.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		var body string
+		switch r.URL.Path {
+		case "/api/rest/files/check":
+			if err := r.ParseForm(); err != nil {
+				return nil, err
+			}
+			for _, src := range rows[:2] {
+				if src.URL == r.Form.Get("url") {
+					body = fmt.Sprintf(`{"file":{"filename":%q,"hash":"fixture","chargeuser":%d}}`, src.Filename, gib)
+				}
+			}
+			// Force authentication between the quote and the first paid request.
+			if downloads == 0 {
+				p.expires = time.Time{}
+			}
+		case "/api/rest/login":
+			now = now.Add(2 * time.Second)
+			body = `{"logged":true,"authtoken":"new-session"}`
+		case "/api/rest/files/download":
+			downloads++
+			body = `{"file":{"url":"https://direct.twojlimit.pl/fixture"}}`
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+		return responseFor([]byte(body), 200, nil), nil
+	})
+	for i, src := range rows[:2] {
+		id, err := q.Add(t.Context(), src.ID, false, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		q.Process(t.Context(), id)
+		j := job(t, a, id)
+		if i == 0 && j.Status != "Completed" || i == 1 && (j.Status != "Paused" || j.RetryAt == 0) {
+			t.Errorf("job %d: %s %s", i, j.Status, j.Error)
+		}
+	}
+	if downloads != 1 || now.Day() != 22 {
+		t.Fatalf("%d download requests after midnight with a one-file budget", downloads)
+	}
+}
+
+func TestMidnightDuringBudgetCommit(t *testing.T) {
+	for _, zone := range []*time.Location{warsaw, time.UTC} {
+		t.Run(zone.String(), func(t *testing.T) {
+			a, p, _ := fixture(t)
+			id := addJob(t, a)
+			if err := a.Store.Mutate(id, func(j *Job) error { j.Status = "Downloading"; return nil }); err != nil {
+				t.Fatal(err)
+			}
+			q := a.Queue
+			if zone == warsaw {
+				q.limits.Daily = gib
+			} else {
+				q.dailyBytes = gib
+			}
+			now := time.Date(2026, 12, 21, 23, 59, 59, 0, zone)
+			q.now = func() time.Time {
+				before := now
+				now = now.Add(2 * time.Second)
+				return before
+			}
+			src := source(t, a)
+			if _, err := q.resolve(t.Context(), id, src); err == nil || p.resolves.Load() != 0 {
+				t.Fatal("sent a download using yesterday's reservation")
+			}
+			if _, err := q.resolve(t.Context(), id, src); err != nil || p.resolves.Load() != 1 {
+				t.Fatal("fresh reservation failed", err)
+			}
+		})
+	}
+}
+
+type cancelDuringCheck struct {
+	*fakeProvider
+	cancel context.CancelFunc
+}
+
+func (p cancelDuringCheck) Check(context.Context, Source) (FileQuote, error) {
+	p.cancel()
+	return FileQuote{}, context.Canceled
+}
+
+func TestRetryInterruptedBeforeReservation(t *testing.T) {
+	a, p, _ := fixture(t)
+	id := addJob(t, a)
+	q := a.Queue
+	q.limits.Daily = gib
+	q.client.Transport = roundTrip(func(*http.Request) (*http.Response, error) {
+		return responseFor(nil, http.StatusForbidden, nil), nil
+	})
+	q.Process(t.Context(), id)
+	if job(t, a, id).Status != "Failed" || p.resolves.Load() != 1 {
+		t.Fatal("expected failure after acceptance")
+	}
+	if err := q.Action(id, "resume", false); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	q.provider = cancelDuringCheck{p, cancel}
+	q.Process(ctx, id)
+	if j := job(t, a, id); j.Status != "Queued" || j.Error != "" || p.resolves.Load() != 1 {
+		t.Fatalf("interrupted during retry preflight: %s %s", j.Status, j.Error)
+	}
+}
+
+func TestCombinedReservationRollback(t *testing.T) {
+	a, p, _ := fixture(t)
+	id := addJob(t, a)
+	q := a.Queue
+	now := time.Now()
+	q.now = func() time.Time { return now }
+	q.dailyBytes = int64(len(testData))
+	q.limits.Reserve = gib
+	if _, err := a.Store.db.Exec("CREATE TRIGGER simulate_error BEFORE INSERT ON transfer_attempts BEGIN SELECT RAISE(ABORT,'write failure'); END;"); err != nil {
+		t.Fatal(err)
+	}
+	q.Process(t.Context(), id)
+	if j := job(t, a, id); j.Status != "Failed" || p.resolves.Load() != 0 {
+		t.Fatal("failed write allowed download")
+	}
+	if _, err := a.Store.db.Exec("DROP TRIGGER simulate_error"); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Action(id, "resume", false); err != nil {
+		t.Fatal(err)
+	}
+	q.Process(t.Context(), id)
+	if j := job(t, a, id); j.Status != "Completed" || p.resolves.Load() != 1 {
+		t.Fatalf("UTC budget consumed before request: %s", j.Error)
+	}
+}
 
 func TestTransferSettings(t *testing.T) {
 	for _, key := range []string{"TWOJLIMIT_USERNAME", "TWOJLIMIT_PASSWORD", "ADAPTER_API_KEY"} {
@@ -45,7 +195,7 @@ func TestTransferMigrationFromSchemaThree(t *testing.T) {
 	a, _, _ := fixture(t)
 	link := a.resultLink(source(t, a).ID)
 	now := time.Now()
-	if err := a.Store.reserve(now, 7, 10); err != nil {
+	if err := reserveUTC(a.Store.db, now, 7, 10); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.Store.db.Exec("DROP TABLE transfer_attempts; PRAGMA user_version=3"); err != nil {
@@ -62,10 +212,10 @@ func TestTransferMigrationFromSchemaThree(t *testing.T) {
 	if _, err := a.referenceURL(link); err != nil {
 		t.Fatal("lost signed link on upgrade", err)
 	}
-	if s.reserve(now, 4, 10) == nil || s.reserve(now, 3, 10) != nil {
+	if reserveUTC(s.db, now, 4, 10) == nil || reserveUTC(s.db, now, 3, 10) != nil {
 		t.Fatal("lost existing UTC budget on upgrade")
 	}
-	if _, err := s.reserveTransfer("new-job", 1, 1, now); err != nil {
+	if _, err := reserveTransfer(s.db, "new-job", 1, 1, now); err != nil {
 		t.Fatal("new budget unavailable after upgrade", err)
 	}
 }
@@ -274,7 +424,7 @@ func TestConcurrentReservations(t *testing.T) {
 	for i := range 10 {
 		t.Run(fmt.Sprint(i), func(t *testing.T) {
 			t.Parallel()
-			_, err := a.Store.reserveTransfer(t.Name(), 1, 4, now)
+			_, err := reserveTransfer(a.Store.db, t.Name(), 1, 4, now)
 			var pause *dailyPause
 			if err == nil {
 				allowed.Add(1)

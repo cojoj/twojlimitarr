@@ -195,6 +195,8 @@ Choose one daily limit. `DAILY_TRANSFER_LIMIT_GIB` uses quoted charges and Warsa
 - If a file exceeds the entire daily limit, would use the reserve, or cannot be priced reliably, it stays paused. Check the queue message or logs, fix the cause and [retry manually](#troubleshooting).
 - With either limit enabled, the adapter records each quote in the state database before requesting a download. The daily total survives restarts and job deletion. Spending outside this adapter or while both limits were off is excluded.
 - An interrupted or unsuccessful request may already have consumed transfer. Its quote still counts. Check your TwojLimit account before retrying. A new download request gets a fresh quote. Retrying the same direct link uses the original reservation.
+- With either GiB setting enabled, restart recovery checks only the current attempt. A job interrupted before its reservation returns to the queue. A job interrupted after reserving transfer stays paused for review.
+- If midnight passes while saving a daily reservation, the adapter stops before sending the request. Retry to use the new day's budget.
 
 ### Transfer and privacy settings
 
@@ -204,7 +206,7 @@ Add optional settings to the service environment. The three limits default to ze
 | --- | --- |
 | `MAX_FILE_BYTES` | Reject larger advertised files. |
 | `MAX_QUEUE_SIZE` | Limit active jobs, including paused and failed jobs. Duplicate grabs reuse the existing job. |
-| `DAILY_TRANSFER_BYTES` | Reserve the full advertised size before each provider resolution. The ledger survives restarts and resets at midnight UTC. |
+| `DAILY_TRANSFER_BYTES` | Reserve the full advertised size after the file check and login, just before requesting the download link. The ledger survives restarts and resets at midnight UTC. |
 | `RETENTION_DAYS` | Defaults to 30. Hourly cleanup removes stale, unreferenced sources, archived jobs and expired discovery records. Set to 0 to disable cleanup. |
 | `DETAILED_LOGS` | Defaults to false. Enable temporarily to include filenames and redacted provider messages. |
 | `ALLOW_DOWNLOAD_DELETE` | Defaults to false. Allows the download key to remove job files when requested. Admins already have this permission. |
