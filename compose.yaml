@@ -2,10 +2,16 @@ services:
   twojlimitarr:
     image: ghcr.io/cojoj/twojlimitarr:0.1.1
     user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
     environment:
       TWOJLIMIT_USERNAME:
       TWOJLIMIT_PASSWORD:
       ADAPTER_API_KEY:
+      SEARCH_API_KEY:
+      DOWNLOAD_API_KEY:
       PUBLIC_URL: http://127.0.0.1:8486
       DOWNLOADS_ENABLED: "false"
     volumes:

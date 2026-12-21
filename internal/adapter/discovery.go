@@ -22,7 +22,7 @@ func (e *discoveryError) Error() string {
 	if errors.As(e.cause, &status) {
 		reason = status.Error()
 	} else {
-		// Only fixed messages may reach logs or the unauthenticated health endpoint.
+		// Only fixed messages may reach logs or the admin health response.
 		switch e.cause.Error() {
 		case "invalid upstream request", "upstream request failed", "upstream request canceled", "upstream connection refused", "upstream request timed out", "upstream DNS lookup failed", "invalid upstream response", "invalid upstream JSON", "TwojLimit rejected request", "TwojLimit authentication cooldown", "TwojLimit authentication failed", "invalid TwojLimit search response", "invalid TwojLimit search rows":
 			reason = e.cause.Error()

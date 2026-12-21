@@ -29,19 +29,23 @@ var errTransport = errors.New("download transport failed")
 var rangePattern = regexp.MustCompile(`^bytes ([0-9]+)-([0-9]+)/([0-9]+)$`)
 
 type Queue struct {
-	store     *Store
-	provider  Provider
-	catalog   Catalog
-	directory string
-	enabled   bool
-	root      *os.Root
-	client    *http.Client
-	validate  func(context.Context, string) error
-	freeSpace func() (uint64, error)
-	processMu sync.Mutex
-	actionMu  sync.Mutex
-	activeID  string
-	cancel    context.CancelFunc
+	store        *Store
+	provider     Provider
+	catalog      Catalog
+	directory    string
+	enabled      bool
+	maxFileBytes int64
+	dailyBytes   int64
+	maxQueue     int64
+	detailedLogs bool
+	root         *os.Root
+	client       *http.Client
+	validate     func(context.Context, string) error
+	freeSpace    func() (uint64, error)
+	processMu    sync.Mutex
+	actionMu     sync.Mutex
+	activeID     string
+	cancel       context.CancelFunc
 }
 
 func NewQueue(s *Store, p Provider, c Catalog, dir, ffprobe string, enabled bool) (*Queue, error) {
@@ -58,7 +62,26 @@ func NewQueue(s *Store, p Provider, c Catalog, dir, ffprobe string, enabled bool
 	}
 	q := &Queue{store: s, provider: p, catalog: c, directory: dir, enabled: enabled, root: root, client: downloadClient()}
 	if ffprobe != "" {
-		q.validate = func(ctx context.Context, path string) error { return validateMedia(ctx, ffprobe, path) }
+		q.validate = func(ctx context.Context, path string) error {
+			relative, err := filepath.Rel(dir, path)
+			if err != nil {
+				return err
+			}
+			file, err := root.Open(relative)
+			if err != nil {
+				return err
+			}
+			defer file.Close()
+			info, err := file.Stat()
+			if err != nil || !info.Mode().IsRegular() {
+				return fail("invalid probe input")
+			}
+			ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "/proc/self/exe", "--probe", ffprobe, "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,mpegts,mpeg,asf,mp3,flac,wav,ogg,aac,aiff", "-show_entries", "stream=codec_type:format=duration", "-of", "json", "/proc/self/fd/3")
+			cmd.ExtraFiles = []*os.File{file}
+			return validateMedia(cmd, path)
+		}
 	}
 	q.freeSpace = func() (uint64, error) {
 		var stat unix.Statfs_t
@@ -128,7 +151,10 @@ func (q *Queue) Add(ctx context.Context, id string, paused bool, category string
 	if !safeName(s.Filename) || s.Size <= 0 {
 		return "", errors.New("invalid download file")
 	}
-	return q.store.Add(s, paused, category)
+	if q.maxFileBytes > 0 && s.Size > q.maxFileBytes {
+		return "", errors.New("download exceeds file limit")
+	}
+	return q.store.add(s, paused, category, q.maxQueue)
 }
 func (q *Queue) Run(ctx context.Context) {
 	for {
@@ -195,11 +221,11 @@ func (q *Queue) Process(parent context.Context, id string) {
 		if e != nil {
 			j.Status = "Failed"
 			j.Error = safeDownloadError(e)
-			log.Printf("job %s failed and stays paused until retried: %s (%v)", id, j.Error, e)
+			log.Printf("job %s failed and stays paused until retried: %s", id, j.Error)
 		} else {
 			j.Status = "Completed"
 			j.Downloaded = j.Size
-			log.Printf("job %s completed: %s, %d bytes in %s", id, j.Name, j.Size, j.Finished.Sub(j.Started).Round(time.Second))
+			log.Printf("job %s completed in %s", id, j.Finished.Sub(j.Started).Round(time.Second))
 		}
 		return nil
 	})
@@ -289,11 +315,27 @@ func (q *Queue) process(ctx context.Context, id string) error {
 		}
 		return q.root.Rename(part, target)
 	}
-	log.Printf("job %s downloading: %s", id, s.Filename)
+	if q.maxFileBytes > 0 && s.Size > q.maxFileBytes {
+		return fail("download exceeds file limit")
+	}
+	if _, e = q.preflight(j, s, part); e != nil {
+		return e
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if e = q.store.reserve(time.Now(), s.Size, q.dailyBytes); e != nil {
+		return e
+	}
+	if q.detailedLogs {
+		log.Printf("job %s downloading: %s", id, printable(s.Filename, 240))
+	} else {
+		log.Printf("job %s downloading", id)
+	}
 	raw, e := q.provider.Resolve(ctx, s)
 	if e != nil {
-		// Provider errors are fixed messages; the signed URL never appears in them.
-		log.Printf("job %s: TwojLimit did not provide a download: %v", id, e)
+		// Never log provider error text here.
+		log.Printf("job %s: TwojLimit did not provide a download", id)
 		return fail("TwojLimit could not resolve selected download")
 	}
 	if e = ValidateDownloadURL(raw); e != nil {
@@ -329,27 +371,39 @@ func (q *Queue) process(ctx context.Context, id string) error {
 	}
 	return q.root.Rename(part, target)
 }
-func (q *Queue) transfer(ctx context.Context, id string, s Source, raw, part string) error {
-	j, e := q.store.Job(id)
-	if e != nil {
-		return e
-	}
+func (q *Queue) preflight(j Job, s Source, part string) (int64, error) {
 	var offset int64
-	if info, e := q.root.Stat(part); e == nil {
+	if info, e := q.root.Lstat(part); e == nil {
+		if !info.Mode().IsRegular() {
+			return 0, fail("partial download is not a regular file")
+		}
 		offset = info.Size()
+	} else if !errors.Is(e, os.ErrNotExist) {
+		return 0, fail("cannot inspect partial download")
 	}
-	if offset > s.Size {
-		return fail("partial file exceeds advertised size")
+	if offset > s.Size || s.Size <= 0 {
+		return 0, fail("partial file exceeds advertised size")
 	}
 	if j.Validator == "" {
 		offset = 0
 	}
 	free, e := q.freeSpace()
 	if e != nil {
-		return fail("could not check free download space")
+		return 0, fail("could not check free download space")
 	}
 	if free < uint64(s.Size-offset)+1<<30 {
-		return fail("insufficient free download space")
+		return 0, fail("insufficient free download space")
+	}
+	return offset, nil
+}
+func (q *Queue) transfer(ctx context.Context, id string, s Source, raw, part string) error {
+	j, e := q.store.Job(id)
+	if e != nil {
+		return e
+	}
+	offset, e := q.preflight(j, s, part)
+	if e != nil {
+		return e
 	}
 	req, e := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
 	if e != nil {
@@ -458,6 +512,9 @@ func (q *Queue) transfer(ctx context.Context, id string, s Source, raw, part str
 	return nil
 }
 func (q *Queue) Action(id, action string, deleteData bool) error {
+	if !q.enabled {
+		return ErrDisabled
+	}
 	q.actionMu.Lock()
 	defer q.actionMu.Unlock()
 	e := q.store.Mutate(id, func(j *Job) error {
@@ -475,9 +532,6 @@ func (q *Queue) Action(id, action string, deleteData bool) error {
 			}
 			j.Status = "Paused"
 		case "resume", "retry":
-			if !q.enabled {
-				return ErrDisabled
-			}
 			if j.Status != "Paused" && j.Status != "Failed" {
 				return errors.New("job cannot be resumed")
 			}
@@ -502,18 +556,15 @@ func (q *Queue) Action(id, action string, deleteData bool) error {
 	return nil
 }
 
-type boundedBuffer struct{ bytes.Buffer }
+type boundedBuffer struct{ buf bytes.Buffer }
 
 func (b *boundedBuffer) Write(p []byte) (int, error) {
-	if b.Len()+len(p) > 1024*1024 {
+	if b.buf.Len()+len(p) > 1024*1024 {
 		return 0, errors.New("media probe output too large")
 	}
-	return b.Buffer.Write(p)
+	return b.buf.Write(p)
 }
-func validateMedia(ctx context.Context, bin, path string) error {
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "-v", "error", "-protocol_whitelist", "file,pipe", "-format_whitelist", "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,mpegts,mpeg,asf,mp3,flac,wav,ogg,aac,aiff", "-show_entries", "stream=codec_type:format=duration", "-of", "json", path)
+func validateMedia(cmd *exec.Cmd, path string) error {
 	var out boundedBuffer
 	cmd.Env = []string{}
 	cmd.Stdout = &out
@@ -529,7 +580,7 @@ func validateMedia(ctx context.Context, bin, path string) error {
 			Duration string `json:"duration"`
 		} `json:"format"`
 	}
-	if json.Unmarshal(out.Bytes(), &info) != nil {
+	if json.Unmarshal(out.buf.Bytes(), &info) != nil {
 		return fail("downloaded file failed media validation")
 	}
 	duration, e := strconv.ParseFloat(info.Format.Duration, 64)

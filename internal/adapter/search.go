@@ -22,12 +22,17 @@ type App struct {
 	Catalog   Catalog
 	Queue     *Queue
 	Discovery *Discovery
+	requests  chan struct{}
+	failures  failureLimiter
+	searches  minuteLimit
 	searchMu  sync.Mutex
 	cache     map[string]cachedSearch
 }
 
 func NewApp(c Config, s *Store, p Provider, cat Catalog, q *Queue) *App {
-	return &App{Config: c, Store: s, Provider: p, Catalog: cat, Queue: q, cache: map[string]cachedSearch{}}
+	q.maxFileBytes, q.dailyBytes, q.maxQueue = c.MaxFileBytes, c.DailyBytes, c.MaxQueue
+	q.detailedLogs = c.DetailedLogs
+	return &App{requests: make(chan struct{}, 32), Config: c, Store: s, Provider: p, Catalog: cat, Queue: q, cache: map[string]cachedSearch{}}
 }
 func number(p url.Values, key string) (int, error) {
 	if p.Get(key) == "" {
@@ -110,6 +115,9 @@ func (a *App) search(ctx context.Context, key, query string, accept func(*Source
 	now := time.Now()
 	if cached, ok := a.cache[key]; ok && now.Before(cached.Until) {
 		return append([]Source{}, cached.Rows...), nil
+	}
+	if !a.searches.allow(now, 60) {
+		return nil, errors.New("search rate limit reached")
 	}
 	results, err := a.Provider.Search(ctx, query)
 	if err != nil {

@@ -53,13 +53,9 @@ jobs:
   package:
     needs: [prepare, checks]
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      packages: write
     env:
       VERSION: ${{ inputs.version }}
       IMAGE: ${{ needs.prepare.outputs.image }}
-      GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v7
@@ -80,25 +76,73 @@ jobs:
           name: installation
           path: dist/
           retention-days: 7
+      - name: Build release image
+        id: image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          tags: ${{ env.IMAGE }}
+          build-args: |
+            VERSION=${{ env.VERSION }}
+            REVISION=${{ github.sha }}
+            SOURCE=${{ github.server_url }}/${{ github.repository }}
+          provenance: mode=min
+          outputs: type=oci,dest=/tmp/twojlimitarr.oci.tar
+      - name: Save tested image for publishing or inspection
+        uses: actions/upload-artifact@v7
+        with:
+          name: image-oci
+          path: /tmp/twojlimitarr.oci.tar
+          retention-days: 7
+
+  publish:
+    needs: [prepare, package]
+    if: inputs.publish && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    env:
+      VERSION: ${{ inputs.version }}
+      IMAGE: ${{ needs.prepare.outputs.image }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v4
+      - uses: actions/download-artifact@v8
+        with:
+          name: installation
+          path: dist/
+      - uses: actions/download-artifact@v8
+        with:
+          name: image-oci
+          path: /tmp/release/
+      - name: Prepare OCI copy tool
+        run: |
+          if ! command -v skopeo; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends skopeo
+          fi
       - name: Log in to GHCR
-        if: inputs.publish
         uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
       - uses: actions/setup-go@v7
-        if: inputs.publish
         with:
           go-version-file: go.mod
       - name: Check release visibility
-        if: inputs.publish
         uses: ./.github/actions/check-release-visibility
         with:
           audience: ${{ inputs.audience }}
           token: ${{ github.token }}
       - name: Require a new release version
-        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           go run ./cmd/releasecheck
@@ -118,27 +162,13 @@ jobs:
                   assert re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag), "Unexpected release tag"
                   assert version > tuple(map(int, tag[1:].split("."))), "Version must be newer than every published release"
           PYTHON
-      - name: Build release image
+      - name: Push the exact prepared image
         id: image
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          tags: ${{ env.IMAGE }}
-          build-args: |
-            VERSION=${{ env.VERSION }}
-            REVISION=${{ github.sha }}
-            SOURCE=${{ github.server_url }}/${{ github.repository }}
-          outputs: ${{ inputs.publish && 'type=registry' || 'type=oci,dest=/tmp/twojlimitarr.oci.tar' }}
-      - name: Save unpublished image
-        if: ${{ !inputs.publish }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: image-oci
-          path: /tmp/twojlimitarr.oci.tar
-          retention-days: 7
+        run: |
+          set -euo pipefail
+          skopeo copy --all --preserve-digests --digestfile "$RUNNER_TEMP/digest" "oci-archive:/tmp/release/twojlimitarr.oci.tar" "docker://$IMAGE"
+          echo "digest=$(cat "$RUNNER_TEMP/digest")" >> "$GITHUB_OUTPUT"
       - name: Verify the pushed image
-        if: inputs.publish
         env:
           API_KEY: fixture-release-key-0123456789abcdef
           DIGEST: ${{ steps.image.outputs.digest }}
@@ -146,6 +176,7 @@ jobs:
           set -euo pipefail
           [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "Invalid image digest." >&2; exit 1; }
           image="${IMAGE%:*}@$DIGEST"
+          bash .github/verify-image.sh "$image"
           docker run --rm "$image" --version 2>&1 | awk -v version="$VERSION" '$NF == version { found=1 } END { exit !found }'
           trap 'docker rm -f release-smoke >/dev/null 2>&1 || true' EXIT
           docker run -d --name release-smoke --read-only \
@@ -158,18 +189,18 @@ jobs:
             sleep 2
           done
           docker exec release-smoke /usr/local/bin/twojlimitarr --healthcheck
-          curl --fail --silent http://127.0.0.1:18486/health | jq -e --arg version "$VERSION" '.status == "ok" and .version == $version and .downloads_enabled == false and .discovery.enabled == false'
+          curl --fail --silent http://127.0.0.1:18486/health | jq -e '. == {"status":"ok"}'
+          curl --fail --silent -H "X-Api-Key: $API_KEY" http://127.0.0.1:18486/health | jq -e --arg version "$VERSION" '.status == "ok" and .version == $version and .downloads_enabled == false and .discovery.enabled == false'
           test "$(curl --silent -o /dev/null -w '%{http_code}' 'http://127.0.0.1:18486/api?mode=queue')" = 401
           curl --fail --silent -H "X-Api-Key: $API_KEY" 'http://127.0.0.1:18486/api?mode=queue&output=json' | jq -e '.queue.slots | length == 0'
       - name: Confirm visibility before release
-        if: inputs.publish
         uses: ./.github/actions/check-release-visibility
         with:
           audience: ${{ inputs.audience }}
           token: ${{ github.token }}
       - name: Create release and promote latest
-        if: inputs.publish
         env:
+          GH_TOKEN: ${{ github.token }}
           DIGEST: ${{ steps.image.outputs.digest }}
         run: |
           set -euo pipefail
@@ -181,7 +212,6 @@ jobs:
           test "$tagged" = "$DIGEST"
           echo "Release: v$VERSION; image: \`$IMAGE\`; latest: \`$image@$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
       - name: Confirm final visibility
-        if: inputs.publish
         uses: ./.github/actions/check-release-visibility
         with:
           audience: ${{ inputs.audience }}

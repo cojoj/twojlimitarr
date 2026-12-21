@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -306,7 +307,9 @@ func TestStandaloneDedupCategoryPersistenceAndLegacyState(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Mutate(id, func(j *Job) error { j.Category = ""; return nil })
-	s.db.Exec("PRAGMA user_version=1")
+	if _, err = s.db.Exec("ALTER TABLE sources DROP COLUMN seen; ALTER TABLE jobs DROP COLUMN updated; PRAGMA user_version=1"); err != nil {
+		t.Fatal(err)
+	}
 	s.Close()
 	s, err = OpenStore(dbPath)
 	if err != nil {
@@ -319,7 +322,7 @@ func TestStandaloneDedupCategoryPersistenceAndLegacyState(t *testing.T) {
 	}
 	var version int
 	s.db.QueryRow("PRAGMA user_version").Scan(&version)
-	if version != 2 {
+	if version != 3 {
 		t.Fatal("schema version not upgraded")
 	}
 }
@@ -327,7 +330,7 @@ func TestStandaloneDedupCategoryPersistenceAndLegacyState(t *testing.T) {
 func TestStandaloneLocalAddURLAndCategoryOverride(t *testing.T) {
 	a, _ := standalone(t)
 	rows, _ := a.Search(context.Background(), url.Values{"q": {"Fixture"}, "cat": {"7000"}})
-	u := a.Config.PublicURL + "/newznab/api?" + url.Values{"t": {"get"}, "id": {rows[0].ID}, "apikey": {a.Config.APIKey}}.Encode()
+	u := a.resultLink(rows[0].ID)
 	server := httptest.NewServer(a)
 	defer server.Close()
 	p := url.Values{"mode": {"addurl"}, "name": {u}, "cat": {"other"}, "priority": {"-2"}}
@@ -340,7 +343,7 @@ func TestStandaloneLocalAddURLAndCategoryOverride(t *testing.T) {
 	if !response.Status || len(response.IDs) != 1 || job(t, a, response.IDs[0]).DownloadCategory() != "other" {
 		t.Fatalf("addurl: %s", b)
 	}
-	for _, raw := range []string{"https://evil.test/x", "http://127.0.0.1/private", strings.Replace(u, "/newznab/api", "/other", 1), strings.Replace(u, a.Config.APIKey, "wrong", 1)} {
+	for _, raw := range []string{"https://evil.test/x", "http://127.0.0.1/private", strings.Replace(u, "/newznab/api", "/other", 1), strings.Replace(u, "sig=", "sig=wrong", 1)} {
 		if _, err := a.referenceURL(raw); err == nil {
 			t.Fatal("unsafe URL accepted")
 		}
@@ -358,7 +361,7 @@ func TestSABEmptyPostUsesQueryParameters(t *testing.T) {
 	if err != nil || len(rows) != 1 {
 		t.Fatal(rows, err)
 	}
-	ref := a.Config.PublicURL + "/newznab/api?" + url.Values{"t": {"get"}, "id": {rows[0].ID}, "apikey": {a.Config.APIKey}}.Encode()
+	ref := a.resultLink(rows[0].ID)
 	params := url.Values{"mode": {"addurl"}, "name": {ref}, "cat": {"books"}, "priority": {"-2"}, "apikey": {a.Config.APIKey}}
 	request := func(body io.Reader) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(http.MethodPost, "/api?"+params.Encode(), body)
@@ -503,7 +506,7 @@ func TestAudioProbeRequiresAudioAndPositiveDuration(t *testing.T) {
 		if err := os.WriteFile(bin, []byte(body), 0700); err != nil {
 			t.Fatal(err)
 		}
-		if err := validateMedia(context.Background(), bin, "fixture.flac.part"); (err == nil) != tc.ok {
+		if err := validateMedia(exec.CommandContext(context.Background(), bin), "fixture.flac.part"); (err == nil) != tc.ok {
 			t.Fatal(tc, err)
 		}
 	}

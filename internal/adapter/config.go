@@ -15,6 +15,10 @@ import (
 type Config struct {
 	Listen, PublicURL, StatePath, DownloadDir, SonarrURL, FFprobe string
 	Username, Password, APIKey, SonarrKey                         string
+	SearchKey, DownloadKey                                        string
+	AllowDownloadDelete, DetailedLogs                             bool
+	MaxFileBytes, DailyBytes, MaxQueue                            int64
+	Retention                                                     time.Duration
 	DownloadsEnabled, RSSEnabled                                  bool
 	RSSSince                                                      time.Time
 }
@@ -46,6 +50,54 @@ func LoadConfig() (Config, error) {
 	if len(c.APIKey) < 32 {
 		return c, errors.New("ADAPTER_API_KEY must contain at least 32 characters")
 	}
+	if c.APIKey == c.SonarrKey {
+		return c, errors.New("use separate credentials for Sonarr and the adapter")
+	}
+	keys := map[string]bool{c.APIKey: true, c.SonarrKey: true}
+	for _, opt := range []struct {
+		name string
+		dst  *string
+	}{
+		{"SEARCH_API_KEY", &c.SearchKey}, {"DOWNLOAD_API_KEY", &c.DownloadKey},
+	} {
+		if os.Getenv(opt.name) == "" && os.Getenv(opt.name+"_FILE") == "" {
+			continue
+		}
+		key, e := secret(opt.name)
+		if e != nil {
+			return c, e
+		}
+		if len(key) < 32 || keys[key] || key == "a-key-you-make-up-with-32-or-more-characters" {
+			return c, fmt.Errorf("%s must be a distinct random key of at least 32 characters", opt.name)
+		}
+		keys[key] = true
+		*opt.dst = key
+	}
+	if c.AllowDownloadDelete, err = flag("ALLOW_DOWNLOAD_DELETE"); err != nil {
+		return c, err
+	}
+	if c.DetailedLogs, err = flag("DETAILED_LOGS"); err != nil {
+		return c, err
+	}
+	days := int64(30)
+	for _, opt := range []struct {
+		name string
+		dst  *int64
+	}{
+		{"MAX_FILE_BYTES", &c.MaxFileBytes}, {"DAILY_TRANSFER_BYTES", &c.DailyBytes}, {"MAX_QUEUE_SIZE", &c.MaxQueue}, {"RETENTION_DAYS", &days},
+	} {
+		if raw := os.Getenv(opt.name); raw != "" {
+			n, e := strconv.ParseInt(raw, 10, 64)
+			if e != nil || n < 0 {
+				return c, fmt.Errorf("%s must be a nonnegative integer", opt.name)
+			}
+			*opt.dst = n
+		}
+	}
+	if days > 36500 {
+		return c, errors.New("RETENTION_DAYS exceeds 36500")
+	}
+	c.Retention = time.Duration(days) * 24 * time.Hour
 	c.DownloadsEnabled, err = flag("DOWNLOADS_ENABLED")
 	if err != nil {
 		return c, err
