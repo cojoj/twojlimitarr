@@ -1,0 +1,137 @@
+package adapter
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+	"unicode"
+
+	"golang.org/x/text/unicode/norm"
+)
+
+var Version = "dev"
+
+var ErrDisabled = errors.New("downloads are disabled")
+var episodePattern = regexp.MustCompile(`(?i)^(.*?)\bS([0-9]{1,3})E([0-9]{1,4})([ ._-])`)
+var multiEpisode = regexp.MustCompile(`(?i)S[0-9]+E[0-9]+(?:[ ._-]*E[0-9]+|[ ._]*-[ ._]*[0-9]+)`)
+var sourceIDPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
+var jobIDPattern = regexp.MustCompile(`^SABnzbd_nzo_[a-f0-9]{32}$`)
+
+type Source struct {
+	ID        string    `json:"id"`
+	Category  int       `json:"category,omitempty"`
+	Filename  string    `json:"filename"`
+	Size      int64     `json:"size"`
+	URL       string    `json:"url"`
+	SeriesID  int       `json:"series_id"`
+	Season    int       `json:"season"`
+	Episode   int       `json:"episode"`
+	Host      string    `json:"host"`
+	Published time.Time `json:"published"`
+}
+
+func (s Source) FileKey() string {
+	return fmt.Sprintf("file:%x", sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d", s.URL, s.Filename, s.Size))))
+}
+func (s Source) Key() string {
+	if s.SeriesID > 0 {
+		return fmt.Sprintf("%d:%d:%d", s.SeriesID, s.Season, s.Episode)
+	}
+	return s.FileKey()
+}
+func (s Source) CategoryID() int {
+	if s.Category != 0 {
+		return s.Category
+	}
+	if s.SeriesID > 0 {
+		return 5040
+	}
+	return classify(s.Filename)
+}
+func (j Job) DownloadCategory() string {
+	if j.Category == "" {
+		return "tv"
+	}
+	return j.Category
+}
+
+type Job struct {
+	Category   string `json:",omitempty"`
+	ID         string
+	SourceID   string
+	EpisodeKey string
+	Name       string
+	Size       int64
+	Downloaded int64
+	Status     string
+	Created    time.Time
+	Started    time.Time
+	Finished   time.Time
+	Error      string
+	Archived   bool
+	Validator  string
+	DeleteData bool
+}
+type Series struct {
+	ID              int    `json:"id"`
+	TVDB            int    `json:"tvdbId"`
+	Title           string `json:"title"`
+	Monitored       bool   `json:"monitored"`
+	AlternateTitles []struct {
+		Title string `json:"title"`
+	} `json:"alternateTitles"`
+}
+
+func (s Series) Titles() []string {
+	a := []string{s.Title}
+	for _, v := range s.AlternateTitles {
+		a = append(a, v.Title)
+	}
+	return a
+}
+
+type Candidate struct {
+	Source
+	TVDB int
+}
+type SearchRow struct {
+	Filename string
+	Size     int64
+	URL      string
+	Host     string
+}
+type Provider interface {
+	Search(context.Context, string) ([]SearchRow, error)
+	Resolve(context.Context, Source) (string, error)
+}
+type Catalog interface {
+	Series(context.Context) ([]Series, error)
+	Missing(context.Context, Source) (bool, error)
+	Candidates(context.Context, time.Time, time.Time) ([]Candidate, error)
+}
+
+func normalize(s string) string {
+	s = strings.NewReplacer("ł", "l", "Ł", "L").Replace(s)
+	var b strings.Builder
+	for _, r := range norm.NFKD.String(strings.ToLower(s)) {
+		if !unicode.Is(unicode.Mn, r) && ((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+func safeName(s string) bool {
+	if len(s) == 0 || len(s) > 240 || strings.TrimSpace(s) != s || strings.HasPrefix(s, ".") || strings.ContainsAny(s, "/\\:\x00\r\n") {
+		return false
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}

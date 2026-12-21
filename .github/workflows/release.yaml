@@ -1,0 +1,188 @@
+name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: New version, without a v prefix
+        required: true
+        default: 0.1.1
+        type: string
+      audience:
+        description: Required repository and package visibility (never changes settings)
+        type: choice
+        options:
+          - private
+          - public
+        default: private
+        required: true
+      publish:
+        description: Publish a release and update latest after checks
+        default: false
+        type: boolean
+permissions:
+  contents: read
+concurrency:
+  group: release
+  cancel-in-progress: false
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+    steps:
+      - id: meta
+        env:
+          VERSION: ${{ inputs.version }}
+          REPOSITORY: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          if [[ "$PUBLISH" == true && "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo "Publish releases from the default branch." >&2
+            exit 1
+          fi
+          pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          [[ "$VERSION" =~ $pattern ]] || { echo "Version must be MAJOR.MINOR.PATCH." >&2; exit 1; }
+          echo "image=ghcr.io/${REPOSITORY,,}:$VERSION" >> "$GITHUB_OUTPUT"
+  checks:
+    needs: prepare
+    uses: ./.github/workflows/ci.yaml
+    with:
+      version: ${{ inputs.version }}
+  package:
+    needs: [prepare, checks]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    env:
+      VERSION: ${{ inputs.version }}
+      IMAGE: ${{ needs.prepare.outputs.image }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v4
+      - name: Prepare installation assets
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          sed "s|^    image: .*|    image: $IMAGE|" compose.yaml > dist/compose.yaml
+          grep -qxF "    image: $IMAGE" dist/compose.yaml
+          cp LICENSE THIRD_PARTY_NOTICES.md dist/
+          (cd dist && sha256sum -- compose.yaml THIRD_PARTY_NOTICES.md LICENSE > SHA256SUMS)
+      - name: Save prepared release assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: installation
+          path: dist/
+          retention-days: 7
+      - name: Log in to GHCR
+        if: inputs.publish
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: actions/setup-go@v7
+        if: inputs.publish
+        with:
+          go-version-file: go.mod
+      - name: Check release visibility
+        if: inputs.publish
+        uses: ./.github/actions/check-release-visibility
+        with:
+          audience: ${{ inputs.audience }}
+          token: ${{ github.token }}
+      - name: Require a new release version
+        if: inputs.publish
+        run: |
+          set -euo pipefail
+          go run ./cmd/releasecheck
+          gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          python3 - <<'PYTHON'
+          import json, os, re
+          version = tuple(map(int, os.environ["VERSION"].split(".")))
+          with open(os.environ["RUNNER_TEMP"] + "/releases.json") as source:
+              pages = json.load(source)
+          assert isinstance(pages, list) and pages, "Incomplete release list"
+          for page in pages:
+              assert isinstance(page, list), "Invalid release list"
+              for release in page:
+                  if release["draft"] or release["prerelease"]:
+                      continue
+                  tag = release["tag_name"]
+                  assert re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag), "Unexpected release tag"
+                  assert version > tuple(map(int, tag[1:].split("."))), "Version must be newer than every published release"
+          PYTHON
+      - name: Build release image
+        id: image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          tags: ${{ env.IMAGE }}
+          build-args: |
+            VERSION=${{ env.VERSION }}
+            REVISION=${{ github.sha }}
+            SOURCE=${{ github.server_url }}/${{ github.repository }}
+          outputs: ${{ inputs.publish && 'type=registry' || 'type=oci,dest=/tmp/twojlimitarr.oci.tar' }}
+      - name: Save unpublished image
+        if: ${{ !inputs.publish }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: image-oci
+          path: /tmp/twojlimitarr.oci.tar
+          retention-days: 7
+      - name: Verify the pushed image
+        if: inputs.publish
+        env:
+          API_KEY: fixture-release-key-0123456789abcdef
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "Invalid image digest." >&2; exit 1; }
+          image="${IMAGE%:*}@$DIGEST"
+          docker run --rm "$image" --version 2>&1 | awk -v version="$VERSION" '$NF == version { found=1 } END { exit !found }'
+          trap 'docker rm -f release-smoke >/dev/null 2>&1 || true' EXIT
+          docker run -d --name release-smoke --read-only \
+            --tmpfs /state:uid=1000,gid=1000 --tmpfs /downloads:uid=1000,gid=1000 \
+            -e TWOJLIMIT_USERNAME=fixture-user -e TWOJLIMIT_PASSWORD=fixture-password \
+            -e ADAPTER_API_KEY="$API_KEY" \
+            -e PUBLIC_URL=http://127.0.0.1:18486 -p 127.0.0.1:18486:8486 "$image"
+          for _ in {1..30}; do
+            if docker exec release-smoke /usr/local/bin/twojlimitarr --healthcheck; then break; fi
+            sleep 2
+          done
+          docker exec release-smoke /usr/local/bin/twojlimitarr --healthcheck
+          curl --fail --silent http://127.0.0.1:18486/health | jq -e --arg version "$VERSION" '.status == "ok" and .version == $version and .downloads_enabled == false and .discovery.enabled == false'
+          test "$(curl --silent -o /dev/null -w '%{http_code}' 'http://127.0.0.1:18486/api?mode=queue')" = 401
+          curl --fail --silent -H "X-Api-Key: $API_KEY" 'http://127.0.0.1:18486/api?mode=queue&output=json' | jq -e '.queue.slots | length == 0'
+      - name: Confirm visibility before release
+        if: inputs.publish
+        uses: ./.github/actions/check-release-visibility
+        with:
+          audience: ${{ inputs.audience }}
+          token: ${{ github.token }}
+      - name: Create release and promote latest
+        if: inputs.publish
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "Invalid image digest." >&2; exit 1; }
+          gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" --latest --title "TwojLimitarr $VERSION" --notes "Image: $IMAGE. Digest: $DIGEST. Download compose.yaml, set your values, and follow the README."
+          image="${IMAGE%:*}"
+          docker buildx imagetools create --tag "$image:latest" "$image@$DIGEST"
+          tagged=$(docker buildx imagetools inspect "$image:latest" --format '{{json .Manifest}}' | jq -er .digest)
+          test "$tagged" = "$DIGEST"
+          echo "Release: v$VERSION; image: \`$IMAGE\`; latest: \`$image@$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: Confirm final visibility
+        if: inputs.publish
+        uses: ./.github/actions/check-release-visibility
+        with:
+          audience: ${{ inputs.audience }}
+          token: ${{ github.token }}

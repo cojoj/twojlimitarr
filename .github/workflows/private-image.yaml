@@ -1,0 +1,122 @@
+name: Private image
+on:
+  push:
+    branches:
+      - '**'
+      - '!dependabot/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  checks:
+    if: github.event.repository.private
+    uses: ./.github/workflows/ci.yaml
+    with:
+      version: sha-${{ github.sha }}
+  package:
+    needs: checks
+    if: github.event.repository.private
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && 'private-image-rolling-tag' || format('private-image-{0}', github.sha) }}
+      cancel-in-progress: false
+    env:
+      VERSION: sha-${{ github.sha }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v4
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Push only to a private package
+        run: |
+          set -euo pipefail
+          package="${GH_REPO,,}"
+          image="ghcr.io/$package:$VERSION"
+          case "$(gh api "repos/$GH_REPO" --jq '"\(.private) \(.owner.type)"')" in
+            'true User') owner="users/${GH_REPO%%/*}" ;;
+            'true Organization') owner="orgs/${GH_REPO%%/*}" ;;
+            *)
+              echo 'Private images are built only from a private repository.' >&2
+              exit 1
+              ;;
+          esac
+          package_visibility() {
+            local status
+            status=$(curl --silent --max-time 30 --output "$RUNNER_TEMP/package.json" --write-out '%{http_code}' \
+              -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' \
+              "$GITHUB_API_URL/$owner/packages/container/${package#*/}") || status=unreachable
+            case "$status" in
+              200) jq -ser --arg name "${package#*/}" 'select(length == 1) | .[0] | select(type == "object" and .name == $name and .package_type == "container") | .visibility | select(type == "string")' "$RUNNER_TEMP/package.json" && return ;;
+              404) jq -se 'length == 1 and (.[0] | type == "object" and (.message | type == "string"))' "$RUNNER_TEMP/package.json" >/dev/null && echo absent && return ;;
+            esac
+            echo "GitHub did not give a usable answer about the package (HTTP $status). $1" >&2
+            return 1
+          }
+          require_no_anonymous_access() {
+            local status code
+            status=$(curl --silent --max-time 30 --output "$RUNNER_TEMP/anonymous.json" --write-out '%{http_code}' "https://ghcr.io/token?service=ghcr.io&scope=repository:$package:pull") || status=unreachable
+            case "$status" in
+              401) code=UNAUTHORIZED ;;
+              403) code=DENIED ;;
+              *) code=unexpected ;;
+            esac
+            if [[ "$code" == unexpected ]] || ! jq -se --arg code "$code" 'length == 1 and (.[0] | type == "object" and (.errors | type == "array" and length > 0 and all(.code == $code)))' "$RUNNER_TEMP/anonymous.json" >/dev/null; then
+              echo "The registry did not refuse anonymous access to $package (HTTP $status). $1" >&2
+              exit 1
+            fi
+          }
+          before=$(package_visibility 'Nothing was pushed.')
+          if [[ "$before" != absent && "$before" != private ]]; then
+            echo "Package $package has visibility $before. Nothing was pushed." >&2
+            exit 1
+          fi
+          require_no_anonymous_access 'Nothing was pushed.'
+          docker buildx build --push --platform linux/amd64,linux/arm64 --tag "$image" \
+            --build-arg VERSION="$VERSION" --build-arg REVISION="$GITHUB_SHA" --build-arg SOURCE="$GITHUB_SERVER_URL/$GH_REPO" \
+            --metadata-file "$RUNNER_TEMP/image.json" .
+          pushed='The image was pushed: check the package visibility now.'
+          after=$(package_visibility "$pushed")
+          if [[ "$after" != private ]]; then
+            echo "Package $package has visibility $after. $pushed" >&2
+            exit 1
+          fi
+          require_no_anonymous_access "$pushed"
+          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[a-f0-9]{64}$"))' "$RUNNER_TEMP/image.json")
+          docker run --rm "ghcr.io/$package@$digest" --version 2>&1 | grep -F "$VERSION"
+          echo "ghcr.io/$package@$digest"
+          echo "Image: \`ghcr.io/$package@$digest\` (tag \`$VERSION\`)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Move the rolling tag to the tested image
+        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        env:
+          BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GH_REPO,,}"
+          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[a-f0-9]{64}$"))' "$RUNNER_TEMP/image.json")
+          head=$(gh api "repos/$GH_REPO/git/ref/heads/$BRANCH" --jq .object.sha)
+          if [[ ! "$head" =~ ^[a-f0-9]{40}$ ]]; then
+            echo "GitHub did not report the head of $BRANCH." >&2
+            exit 1
+          fi
+          if [[ "$head" != "$GITHUB_SHA" ]]; then
+            echo "::notice::$BRANCH is now at $head, so the rolling tag is left to that commit."
+            exit 0
+          fi
+          docker buildx imagetools create --tag "$image:main" "$image@$digest"
+          tagged=$(docker buildx imagetools inspect "$image:main" --format '{{json .Manifest}}' | jq -er .digest)
+          if [[ "$tagged" != "$digest" ]]; then
+            echo "The rolling tag points at $tagged instead of $digest." >&2
+            exit 1
+          fi
+          echo "Rolling tag: \`$image:main\` is \`$digest\`" >> "$GITHUB_STEP_SUMMARY"

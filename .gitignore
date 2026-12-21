@@ -1,0 +1,13 @@
+/bin/
+/state/
+/downloads/
+/coverage.out
+*.db
+*.db-shm
+*.db-wal
+*.db.lock
+.env
+.env.*
+/secrets/
+*.log
+.DS_Store

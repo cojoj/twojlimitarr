@@ -1,0 +1,95 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"sync"
+	"syscall"
+	"time"
+
+	"twojlimitarr/internal/adapter"
+)
+
+func main() {
+	if err := run(); err != nil {
+		log.Print(err)
+		os.Exit(1)
+	}
+}
+func run() error {
+	if len(os.Args) == 2 && os.Args[1] == "--healthcheck" {
+		return healthCheck()
+	}
+	if len(os.Args) == 2 && os.Args[1] == "--version" {
+		log.Print(adapter.Version)
+		return nil
+	}
+	syscall.Umask(0077)
+	c, e := adapter.LoadConfig()
+	if e != nil {
+		return e
+	}
+	validation := "off"
+	if c.FFprobe != "" {
+		if _, e = exec.LookPath(c.FFprobe); e != nil {
+			return errors.New("FFPROBE_PATH does not point to a working ffprobe")
+		}
+		validation = "ffprobe"
+	}
+	s, e := adapter.OpenStore(c.StatePath)
+	if e != nil {
+		return fmt.Errorf("could not open state database: %w", e)
+	}
+	defer s.Close()
+	provider := adapter.NewTwojLimit(c.Username, c.Password)
+	var catalog adapter.Catalog
+	if c.SonarrURL != "" {
+		catalog = adapter.NewSonarr(c.SonarrURL, c.SonarrKey)
+	}
+	q, e := adapter.NewQueue(s, provider, catalog, c.DownloadDir, c.FFprobe, c.DownloadsEnabled)
+	if e != nil {
+		return fmt.Errorf("could not open download directory: %w", e)
+	}
+	defer q.Close()
+	a := adapter.NewApp(c, s, provider, catalog, q)
+	listener, e := net.Listen("tcp", c.Listen)
+	if e != nil {
+		return fmt.Errorf("could not bind LISTEN_ADDR: %w", e)
+	}
+	defer listener.Close()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	var workers sync.WaitGroup
+	workers.Add(1)
+	go func() { defer workers.Done(); q.Run(ctx) }()
+	if c.RSSEnabled {
+		a.Discovery = adapter.NewDiscovery(a, c.RSSSince)
+		workers.Add(1)
+		go func() { defer workers.Done(); a.Discovery.Run(ctx) }()
+	}
+	server := &http.Server{Handler: a, BaseContext: func(net.Listener) context.Context { return ctx }, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 150 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 * 1024}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		<-ctx.Done()
+		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = server.Shutdown(shutdown)
+	}()
+	log.Printf("TwojLimitarr %s listening on %s; downloads=%t media-validation=%s sonarr=%t RSS=%t", adapter.Version, c.Listen, c.DownloadsEnabled, validation, c.SonarrURL != "", c.RSSEnabled)
+	e = server.Serve(listener)
+	stop()
+	<-done
+	workers.Wait()
+	if e != nil && e != http.ErrServerClosed {
+		return fmt.Errorf("HTTP server stopped unexpectedly: %w", e)
+	}
+	return nil
+}

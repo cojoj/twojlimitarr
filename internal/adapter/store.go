@@ -1,0 +1,289 @@
+package adapter
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/sys/unix"
+	_ "modernc.org/sqlite"
+)
+
+type Store struct {
+	db         *sql.DB
+	mu         sync.Mutex
+	lockFile   *os.File
+	closeOnce  sync.Once
+	closeError error
+}
+
+func OpenStore(path string) (*Store, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return nil, err
+	}
+	lockFile, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err = unix.Flock(int(lockFile.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		lockFile.Close()
+		return nil, errors.New("another adapter owns this state database")
+	}
+	keepLock := false
+	defer func() {
+		if !keepLock {
+			lockFile.Close()
+		}
+	}()
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	f.Close()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	fail := func(e error) (*Store, error) { db.Close(); return nil, e }
+	var app, version, count int
+	if err = db.QueryRow("PRAGMA application_id").Scan(&app); err != nil {
+		return fail(err)
+	}
+	if err = db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return fail(err)
+	}
+	if err = db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table'").Scan(&count); err != nil {
+		return fail(err)
+	}
+	if (count > 0 && app != 1414285127) || version > 2 {
+		return fail(errors.New("state database belongs to another application or schema; use a new Go state path"))
+	}
+	_, err = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA application_id=1414285127; PRAGMA user_version=2;
+ CREATE TABLE IF NOT EXISTS sources(id TEXT PRIMARY KEY,data TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,episode_key TEXT NOT NULL,status TEXT NOT NULL,archived INTEGER NOT NULL,data TEXT NOT NULL);
+ CREATE UNIQUE INDEX IF NOT EXISTS one_episode ON jobs(episode_key) WHERE archived=0;
+ CREATE TABLE IF NOT EXISTS releases(id TEXT PRIMARY KEY,first_seen INTEGER NOT NULL);
+ CREATE TABLE IF NOT EXISTS checks(episode_key TEXT PRIMARY KEY,checked INTEGER NOT NULL);`)
+	if err != nil {
+		return fail(err)
+	}
+	s := &Store{db: db, lockFile: lockFile}
+	jobs, err := s.Jobs()
+	if err != nil {
+		return fail(err)
+	}
+	for _, j := range jobs {
+		if j.Status == "Downloading" {
+			if err = s.Mutate(j.ID, func(j *Job) error { j.Status = "Queued"; return nil }); err != nil {
+				return fail(err)
+			}
+		}
+	}
+	keepLock = true
+	return s, nil
+}
+func (s *Store) Close() error {
+	s.closeOnce.Do(func() { s.closeError = s.db.Close(); _ = s.lockFile.Close() })
+	return s.closeError
+}
+func (s *Store) SaveSource(v Source) (Source, error) {
+	v.ID = ""
+	v.Published = time.Time{}
+	b, e := json.Marshal(v)
+	if e != nil {
+		return v, e
+	}
+	h := sha256.Sum256(b)
+	v.ID = hex.EncodeToString(h[:])
+	b, _ = json.Marshal(v)
+	_, e = s.db.Exec("INSERT INTO sources(id,data) VALUES(?,?) ON CONFLICT(id) DO NOTHING", v.ID, b)
+	return v, e
+}
+func (s *Store) Source(id string) (Source, error) {
+	var v Source
+	var b []byte
+	if !sourceIDPattern.MatchString(id) {
+		return v, errors.New("invalid release identifier")
+	}
+	e := s.db.QueryRow("SELECT data FROM sources WHERE id=?", id).Scan(&b)
+	if e != nil {
+		return v, errors.New("release is unknown; search again")
+	}
+	e = json.Unmarshal(b, &v)
+	return v, e
+}
+func (s *Store) Job(id string) (Job, error) {
+	var j Job
+	var b []byte
+	if !jobIDPattern.MatchString(id) {
+		return j, errors.New("invalid job identifier")
+	}
+	if e := s.db.QueryRow("SELECT data FROM jobs WHERE id=?", id).Scan(&b); e != nil {
+		return j, errors.New("unknown job")
+	}
+	e := json.Unmarshal(b, &j)
+	return j, e
+}
+func (s *Store) Jobs() ([]Job, error) {
+	rows, e := s.db.Query("SELECT data FROM jobs ORDER BY rowid")
+	if e != nil {
+		return nil, e
+	}
+	defer rows.Close()
+	out := []Job{}
+	for rows.Next() {
+		var b []byte
+		var j Job
+		if e = rows.Scan(&b); e != nil {
+			return nil, e
+		}
+		if e = json.Unmarshal(b, &j); e != nil {
+			return nil, e
+		}
+		out = append(out, j)
+	}
+	return out, rows.Err()
+}
+func (s *Store) Add(v Source, paused bool, category string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cat := category
+	if cat == "" {
+		cat = categoryDirectory(v.CategoryID())
+	}
+	if !validDownloadCategory(cat) {
+		return "", errors.New("unsupported download category")
+	}
+	jobs, err := s.Jobs()
+	if err != nil {
+		return "", err
+	}
+	for _, job := range jobs {
+		if job.Archived {
+			continue
+		}
+		previous, err := s.Source(job.SourceID)
+		if err != nil {
+			return "", err
+		}
+		if previous.FileKey() == v.FileKey() {
+			return job.ID, nil
+		}
+	}
+	var id string
+	e := s.db.QueryRow("SELECT id FROM jobs WHERE episode_key=? AND archived=0", v.Key()).Scan(&id)
+	if e == nil {
+		return id, nil
+	}
+	if e != sql.ErrNoRows {
+		return "", e
+	}
+	b := make([]byte, 16)
+	if _, e = rand.Read(b); e != nil {
+		return "", e
+	}
+	id = "SABnzbd_nzo_" + hex.EncodeToString(b)
+	status := "Queued"
+	if paused {
+		status = "Paused"
+	}
+	j := Job{Category: cat, ID: id, SourceID: v.ID, EpisodeKey: v.Key(), Name: strings.TrimSuffix(v.Filename, filepath.Ext(v.Filename)), Size: v.Size, Status: status, Created: time.Now()}
+	data, _ := json.Marshal(j)
+	if _, e = s.db.Exec("INSERT INTO jobs VALUES(?,?,?,?,?)", id, v.Key(), status, 0, data); e != nil {
+		return "", e
+	}
+	log.Printf("job %s %s in %s: %s", id, strings.ToLower(status), cat, v.Filename)
+	return id, nil
+}
+func (s *Store) Mutate(id string, fn func(*Job) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j, e := s.Job(id)
+	if e != nil {
+		return e
+	}
+	if e = fn(&j); e != nil {
+		return e
+	}
+	b, e := json.Marshal(j)
+	if e != nil {
+		return e
+	}
+	_, e = s.db.Exec("UPDATE jobs SET status=?,archived=?,data=? WHERE id=?", j.Status, j.Archived, b, id)
+	return e
+}
+func (s *Store) Pending() (map[string]bool, error) {
+	jobs, e := s.Jobs()
+	out := map[string]bool{}
+	for _, j := range jobs {
+		if !j.Archived {
+			out[j.EpisodeKey] = true
+		}
+	}
+	return out, e
+}
+func (s *Store) Checks() (map[string]time.Time, error) {
+	r, e := s.db.Query("SELECT episode_key,checked FROM checks")
+	if e != nil {
+		return nil, e
+	}
+	defer r.Close()
+	out := map[string]time.Time{}
+	for r.Next() {
+		var key string
+		var n int64
+		if e = r.Scan(&key, &n); e != nil {
+			return nil, e
+		}
+		out[key] = time.Unix(n, 0)
+	}
+	return out, r.Err()
+}
+func (s *Store) Record(key string, sources []Source, now time.Time) error {
+	tx, e := s.db.Begin()
+	if e != nil {
+		return e
+	}
+	defer tx.Rollback()
+	for _, v := range sources {
+		if _, e = tx.Exec("INSERT INTO releases VALUES(?,?) ON CONFLICT(id) DO NOTHING", v.ID, now.Unix()); e != nil {
+			return e
+		}
+	}
+	if _, e = tx.Exec("INSERT INTO checks VALUES(?,?) ON CONFLICT(episode_key) DO UPDATE SET checked=excluded.checked", key, now.Unix()); e != nil {
+		return e
+	}
+	return tx.Commit()
+}
+func (s *Store) Releases() ([]Source, error) {
+	r, e := s.db.Query("SELECT s.data,r.first_seen FROM releases r JOIN sources s ON r.id=s.id ORDER BY r.first_seen DESC,r.id")
+	if e != nil {
+		return nil, e
+	}
+	defer r.Close()
+	out := []Source{}
+	for r.Next() {
+		var b []byte
+		var n int64
+		var v Source
+		if e = r.Scan(&b, &n); e != nil {
+			return nil, e
+		}
+		if e = json.Unmarshal(b, &v); e != nil {
+			return nil, e
+		}
+		v.Published = time.Unix(n, 0)
+		out = append(out, v)
+	}
+	return out, r.Err()
+}

@@ -1,0 +1,308 @@
+package adapter
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Accept signed references issued before the project rename. New references use twojlimitarr.
+const legacyReferenceType = "twojlimit-adapter"
+
+const nzbNS = "http://www.newzbin.com/DTD/2003/nzb"
+const newznabNS = "http://www.newznab.com/DTD/2010/feeds/attributes/"
+
+type meta struct {
+	Type string `xml:"type,attr"`
+	Text string `xml:",chardata"`
+}
+type ticket struct {
+	XMLName   xml.Name     `xml:"nzb"`
+	Namespace string       `xml:"xmlns,attr"`
+	Meta      []meta       `xml:"head>meta"`
+	Files     []ticketFile `xml:"file"`
+}
+type ticketFile struct {
+	Poster   string    `xml:"poster,attr"`
+	Date     string    `xml:"date,attr"`
+	Subject  string    `xml:"subject,attr"`
+	Groups   []string  `xml:"groups>group"`
+	Segments []segment `xml:"segments>segment"`
+}
+type segment struct {
+	Bytes  int    `xml:"bytes,attr"`
+	Number int    `xml:"number,attr"`
+	Text   string `xml:",chardata"`
+}
+type signedReference struct {
+	ID        string `json:"id"`
+	Signature string `json:"signature"`
+}
+
+func (a *App) signature(id string) string {
+	h := hmac.New(sha256.New, []byte(a.Config.APIKey))
+	h.Write([]byte(id))
+	return hex.EncodeToString(h.Sum(nil))
+}
+func (a *App) Ticket(id string) ([]byte, error) {
+	if _, e := a.Store.Source(id); e != nil {
+		return nil, e
+	}
+	b, _ := json.Marshal(signedReference{id, a.signature(id)})
+	v := ticket{Namespace: nzbNS, Meta: []meta{{"twojlimitarr", string(b)}}, Files: []ticketFile{{Poster: "twojlimitarr", Date: "0", Subject: "TwojLimitarr reference", Groups: []string{"alt.binaries.twojlimitarr"}, Segments: []segment{{1, 1, "reference@twojlimitarr.invalid"}}}}}
+	b, e := xml.Marshal(v)
+	return append([]byte(xml.Header), b...), e
+}
+func (a *App) ReadTicket(b []byte) (string, error) {
+	bad := errors.New("not a valid TwojLimitarr reference")
+	if len(b) > 1024*1024 || bytes.Contains(bytes.ToUpper(b), []byte("<!DOCTYPE")) || bytes.Contains(bytes.ToUpper(b), []byte("<!ENTITY")) {
+		return "", bad
+	}
+	var v ticket
+	if xml.Unmarshal(b, &v) != nil || v.XMLName.Space != nzbNS {
+		return "", bad
+	}
+	var data signedReference
+	count := 0
+	for _, m := range v.Meta {
+		if m.Type == "twojlimitarr" || m.Type == legacyReferenceType {
+			count++
+			if json.Unmarshal([]byte(m.Text), &data) != nil {
+				return "", bad
+			}
+		}
+	}
+	if count != 1 || !sourceIDPattern.MatchString(data.ID) || !hmac.Equal([]byte(a.signature(data.ID)), []byte(data.Signature)) {
+		return "", bad
+	}
+	if _, e := a.Store.Source(data.ID); e != nil {
+		return "", bad
+	}
+	return data.ID, nil
+}
+
+type rss struct {
+	XMLName xml.Name `xml:"rss"`
+	Version string   `xml:"version,attr"`
+	NS      string   `xml:"xmlns:newznab,attr"`
+	Channel channel  `xml:"channel"`
+}
+type channel struct {
+	Title    string   `xml:"title"`
+	Response response `xml:"newznab:response"`
+	Items    []item   `xml:"item"`
+}
+type response struct {
+	Offset int `xml:"offset,attr"`
+	Total  int `xml:"total,attr"`
+}
+type item struct {
+	Title     string      `xml:"title"`
+	Date      string      `xml:"pubDate"`
+	GUID      guid        `xml:"guid"`
+	Link      string      `xml:"link"`
+	Enclosure enclosure   `xml:"enclosure"`
+	Attrs     []attribute `xml:"newznab:attr"`
+}
+type guid struct {
+	Permanent bool   `xml:"isPermaLink,attr"`
+	Value     string `xml:",chardata"`
+}
+type enclosure struct {
+	URL    string `xml:"url,attr"`
+	Length int64  `xml:"length,attr"`
+	Type   string `xml:"type,attr"`
+}
+type attribute struct {
+	Name  string `xml:"name,attr"`
+	Value string `xml:"value,attr"`
+}
+
+func (a *App) Feed(rows []Source, offset, limit int, placeholder bool, testCategory int) ([]byte, error) {
+	r := rss{Version: "2.0", NS: newznabNS, Channel: channel{Title: "TwojLimitarr", Response: response{offset, len(rows)}}}
+	if placeholder && offset == 0 {
+		rows = []Source{{Category: testCategory, ID: "test-not-downloadable", Filename: "TwojLimitarr connection test - no matching releases", Size: 1}}
+		r.Channel.Response.Total = 1
+	}
+	end := min(len(rows), offset+limit)
+	for i := offset; i < end; i++ {
+		v := rows[i]
+		date := v.Published
+		if date.IsZero() {
+			date = time.Now()
+		}
+		link := a.Config.PublicURL + "/newznab/api?" + url.Values{"t": {"get"}, "id": {v.ID}, "apikey": {a.Config.APIKey}}.Encode()
+		r.Channel.Items = append(r.Channel.Items, item{Title: v.Filename, Date: date.UTC().Format("Mon, 02 Jan 2006 15:04:05 GMT"), GUID: guid{Value: v.ID}, Link: link, Enclosure: enclosure{link, v.Size, "application/x-nzb"}, Attrs: []attribute{{"category", strconv.Itoa(v.CategoryID())}, {"size", strconv.FormatInt(v.Size, 10)}}})
+	}
+	b, e := xml.Marshal(r)
+	return append([]byte(xml.Header), b...), e
+}
+func mb(n int64) string { return strconv.FormatFloat(float64(n)/1048576, 'f', 6, 64) }
+
+func matchesDownloadCategory(category string, p url.Values) bool {
+	filter := p.Get("cat")
+	if filter == "" {
+		filter = p.Get("category")
+	}
+	if filter == "" || filter == "*" {
+		return true
+	}
+	for _, value := range strings.Split(filter, ",") {
+		if value == category {
+			return true
+		}
+	}
+	return false
+}
+
+// Resolve our own references locally. Never fetch arbitrary addurl targets or forward API keys.
+func (a *App) referenceURL(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	base, baseErr := url.Parse(a.Config.PublicURL)
+	if err != nil || baseErr != nil || u.Scheme != base.Scheme || u.Host != base.Host || u.Path != base.Path+"/newznab/api" || u.User != nil || u.Fragment != "" {
+		return "", errors.New("only local reference URLs are supported")
+	}
+	p, err := url.ParseQuery(u.RawQuery)
+	if err != nil || p.Get("t") != "get" || p.Get("apikey") != a.Config.APIKey {
+		return "", errors.New("only local reference URLs are supported")
+	}
+	if _, err = a.Store.Source(p.Get("id")); err != nil {
+		return "", err
+	}
+	return p.Get("id"), nil
+}
+
+func (a *App) Sab(ctx context.Context, p url.Values, upload []byte) (any, error) {
+	mode, action := p.Get("mode"), p.Get("name")
+	switch mode {
+	case "version":
+		return map[string]any{"version": "4.3.0", "adapter_version": Version}, nil
+	case "get_config":
+		cats := []any{map[string]string{"name": "*", "dir": ""}}
+		for _, c := range categories {
+			cats = append(cats, map[string]string{"name": c.Directory, "dir": c.Directory})
+		}
+		return map[string]any{"config": map[string]any{"misc": map[string]any{"complete_dir": a.Queue.directory, "history_retention": "0", "history_retention_option": "all", "enable_tv_sorting": false, "enable_movie_sorting": false, "enable_date_sorting": false}, "categories": cats, "sorters": []any{}}}, nil
+	case "fullstatus":
+		return map[string]any{"status": map[string]any{"complete_dir": a.Queue.directory, "version": "4.3.0"}}, nil
+	case "get_cats":
+		names := []string{"*"}
+		for _, c := range categories {
+			names = append(names, c.Directory)
+		}
+		return map[string]any{"categories": names}, nil
+	case "addfile", "addurl":
+		cat := p.Get("cat")
+		if cat != "" && cat != "*" && !validDownloadCategory(cat) {
+			return nil, errors.New("unsupported download category")
+		}
+		var id string
+		var e error
+		if mode == "addfile" {
+			id, e = a.ReadTicket(upload)
+		} else {
+			id, e = a.referenceURL(p.Get("name"))
+		}
+		if e != nil {
+			return nil, e
+		}
+		if cat == "*" {
+			cat = ""
+		}
+		id, e = a.Queue.Add(ctx, id, p.Get("priority") == "-2", cat)
+		if e != nil {
+			return nil, e
+		}
+		return map[string]any{"status": true, "nzo_ids": []string{id}}, nil
+	case "retry":
+		if e := a.Queue.Action(p.Get("value"), "retry", false); e != nil {
+			return nil, e
+		}
+		return map[string]any{"status": true, "nzo_id": p.Get("value")}, nil
+	case "queue", "history":
+		if action != "" {
+			if action != "delete" && action != "pause" && action != "resume" {
+				return nil, errors.New("unsupported queue action")
+			}
+			for _, id := range strings.Split(p.Get("value"), ",") {
+				if e := a.Queue.Action(id, action, p.Get("del_files") == "1"); e != nil {
+					return nil, e
+				}
+			}
+			return map[string]any{"status": true}, nil
+		}
+		jobs, e := a.Store.Jobs()
+		if e != nil {
+			return nil, errors.New("could not read jobs")
+		}
+		slots := []any{}
+		for _, j := range jobs {
+			if j.Archived || !matchesDownloadCategory(j.DownloadCategory(), p) {
+				continue
+			}
+			active := j.Status == "Queued" || j.Status == "Downloading" || j.Status == "Paused" || j.Status == "Failed"
+			if (mode == "queue") != active {
+				continue
+			}
+			v := map[string]any{"nzo_id": j.ID, "status": j.Status, "cat": j.DownloadCategory(), "category": j.DownloadCategory()}
+			if j.Status == "Failed" {
+				v["status"] = "Paused"
+				v["error"] = j.Error
+				v["fail_message"] = j.Error
+			}
+			if mode == "queue" {
+				v["filename"] = j.Name
+				v["mb"] = mb(j.Size)
+				v["mbleft"] = mb(max(int64(0), j.Size-j.Downloaded))
+				v["percentage"] = fmt.Sprint(int(float64(j.Downloaded) / float64(j.Size) * 100))
+				v["timeleft"] = "0:00:00"
+				v["priority"] = "Normal"
+			} else {
+				folder, e := a.Queue.Folder(j.ID)
+				if e != nil {
+					return nil, e
+				}
+				v["name"] = j.Name
+				v["nzb_name"] = j.Name + ".nzb"
+				v["bytes"] = j.Size
+				v["storage"] = folder
+				v["fail_message"] = j.Error
+				v["completed"] = j.Finished.Unix()
+				v["download_time"] = int64(max(time.Duration(0), j.Finished.Sub(j.Started)).Seconds())
+			}
+			slots = append(slots, v)
+		}
+		start, e := number(p, "start")
+		if e != nil {
+			return nil, e
+		}
+		limit, e := number(p, "limit")
+		if e != nil {
+			return nil, e
+		}
+		total := len(slots)
+		start = min(start, total)
+		end := total
+		if limit > 0 {
+			end = min(total, start+limit)
+		}
+		status := "Idle"
+		if mode == "queue" && total > 0 {
+			status = "Downloading"
+		}
+		free, _ := a.Queue.freeSpace()
+		return map[string]any{mode: map[string]any{"slots": slots[start:end], "paused": false, "status": status, "noofslots": total, "speed": "0", "diskspace1": fmt.Sprint(float64(free) / (1 << 30))}}, nil
+	default:
+		return nil, errors.New("unsupported SABnzbd operation")
+	}
+}

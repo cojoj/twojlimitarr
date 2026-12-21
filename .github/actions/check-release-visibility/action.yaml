@@ -1,0 +1,53 @@
+name: Check release visibility
+description: Require the repository and existing GHCR package to match the selected release audience.
+inputs:
+  token:
+    description: Workflow token with repository and package read access
+    required: true
+  audience:
+    description: Expected visibility of both the repository and package
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        GH_REPO: ${{ github.repository }}
+        AUDIENCE: ${{ inputs.audience }}
+      run: |
+        set -euo pipefail
+        case "$AUDIENCE" in
+          private|public) ;;
+          *) echo 'Unknown release audience.' >&2; exit 1 ;;
+        esac
+        package=$(printf %s "$GH_REPO" | tr "[:upper:]" "[:lower:]")
+        repo=$(gh api "repos/$GH_REPO")
+        jq -e --arg audience "$AUDIENCE" '.visibility == $audience' <<<"$repo" >/dev/null || {
+          echo "Repository visibility must be $AUDIENCE." >&2
+          exit 1
+        }
+        case "$(jq -r '.owner.type' <<<"$repo")" in
+          User) owner="users/${GH_REPO%%/*}" ;;
+          Organization) owner="orgs/${GH_REPO%%/*}" ;;
+          *) echo 'Unknown repository owner type.' >&2; exit 1 ;;
+        esac
+        gh api "$owner/packages/container/${package#*/}" |
+          jq -se --arg name "${package#*/}" --arg audience "$AUDIENCE" 'length == 1 and (.[0] | .name == $name and .package_type == "container" and .visibility == $audience)' >/dev/null || {
+            echo "An existing $AUDIENCE package is required." >&2
+            exit 1
+          }
+        response=$(curl --silent --show-error --max-time 30 --write-out '\n%{http_code}' "https://ghcr.io/token?service=ghcr.io&scope=repository:$package:pull")
+        status=${response##*$'\n'}
+        body=${response%$'\n'*}
+        case "$AUDIENCE:$status" in
+          public:200)
+            jq -se 'length == 1 and (.[0].token | type == "string" and length > 0)' <<<"$body" >/dev/null
+            ;;
+          private:401|private:403)
+            code=UNAUTHORIZED
+            if [[ "$status" == 403 ]]; then code=DENIED; fi
+            jq -se --arg code "$code" 'length == 1 and (.[0].errors | type == "array" and length > 0 and all(.code == $code))' <<<"$body" >/dev/null
+            ;;
+          *) echo "Unexpected anonymous registry response for $AUDIENCE (HTTP $status)." >&2; exit 1 ;;
+        esac

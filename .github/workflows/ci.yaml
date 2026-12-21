@@ -1,0 +1,91 @@
+name: Checks
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        default: dev
+permissions:
+  contents: read
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: test -z "$(gofmt -l cmd internal)"
+      - run: go test -race ./...
+      - run: go vet ./...
+      - run: go mod verify
+      - run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/twojlimitarr-amd64 ./cmd/twojlimitarr
+      - run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /tmp/twojlimitarr-arm64 ./cmd/twojlimitarr
+  compose:
+    runs-on: ubuntu-latest
+    env:
+      COMPOSE_PROJECT_NAME: twojlimitarr-install-test
+      VERSION: ${{ inputs.version || 'dev' }}
+      TWOJLIMIT_USERNAME: fixture-user
+      TWOJLIMIT_PASSWORD: fixture-password
+      ADAPTER_API_KEY: fixture-adapter-key-0123456789abcdef
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Configure the documented installation with synthetic credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          awk '/^```yaml$/ && !seen { block = 1; seen = 1; next } /^```$/ { block = 0 } block' README.md | diff - compose.yaml
+          root="$RUNNER_TEMP/twojlimitarr-install-test"
+          mkdir -p "$root/state" "$root/downloads"
+          cp compose.yaml "$root/"
+          cat > "$root/compose.override.yaml" <<YAML
+          services:
+            twojlimitarr:
+              image: twojlimitarr:install-test
+              user: "$(id -u):$(id -g)"
+          YAML
+          cd "$root"
+          docker compose config --quiet
+      - run: docker build --build-arg VERSION="$VERSION" -t twojlimitarr:install-test .
+      - name: Start and verify search-only defaults
+        working-directory: ${{ runner.temp }}/twojlimitarr-install-test
+        run: |
+          docker compose up -d --wait --wait-timeout 120
+          docker compose exec -T twojlimitarr /usr/local/bin/twojlimitarr --healthcheck
+          docker compose exec -T twojlimitarr /usr/local/bin/twojlimitarr --version 2>&1 | grep -F "$VERSION"
+          curl --fail --silent http://127.0.0.1:8486/health | jq -e '.status == "ok" and .downloads_enabled == false and .discovery.enabled == false'
+          test "$(curl --silent -o /dev/null -w '%{http_code}' 'http://127.0.0.1:8486/api?mode=queue')" = 401
+          curl --fail --silent -H "X-Api-Key: $ADAPTER_API_KEY" 'http://127.0.0.1:8486/api?mode=queue&output=json' | jq -e '.queue.slots | length == 0'
+          test -s "$RUNNER_TEMP/twojlimitarr-install-test/state/adapter-go.db"
+          docker compose logs twojlimitarr | grep -F 'media-validation=off'
+      - name: Restart and restore an idle state backup
+        working-directory: ${{ runner.temp }}/twojlimitarr-install-test
+        run: |
+          set -eu
+          root="$RUNNER_TEMP/twojlimitarr-install-test"
+          docker compose restart twojlimitarr
+          docker compose up -d --wait --wait-timeout 120
+          docker compose exec -T twojlimitarr /usr/local/bin/twojlimitarr --healthcheck
+          docker compose stop twojlimitarr
+          tar -C "$root" -czf "$root/backup.tar.gz" state
+          mv "$root/state" "$root/state-before-restore"
+          tar -C "$root" -xzf "$root/backup.tar.gz"
+          docker compose up -d --wait --wait-timeout 120
+          test -s "$root/state/adapter-go.db"
+          curl --fail --silent -H "X-Api-Key: $ADAPTER_API_KEY" 'http://127.0.0.1:8486/api?mode=queue&output=json' | jq -e '.queue.slots | length == 0'
+      - name: Reach the service by name from another container
+        run: docker run --rm --network "${COMPOSE_PROJECT_NAME}_default" -e LISTEN_ADDR=twojlimitarr:8486 twojlimitarr:install-test --healthcheck
+      - name: Logs and cleanup
+        working-directory: ${{ runner.temp }}/twojlimitarr-install-test
+        if: always()
+        run: |
+          docker compose logs --tail=100
+          docker compose down

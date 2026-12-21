@@ -1,0 +1,385 @@
+package adapter
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"maps"
+	"net"
+	"net/http"
+	"net/url"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	"unicode"
+)
+
+var errRejected = errors.New("TwojLimit rejected request")
+
+type upstreamHTTPError struct{ status int }
+
+func (e *upstreamHTTPError) Error() string {
+	return fmt.Sprintf("upstream returned HTTP %d", e.status)
+}
+
+func apiClient() *http.Client {
+	return &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("API redirects are not supported") }}
+}
+func requestJSON(ctx context.Context, client *http.Client, method, target string, form url.Values, key string, out any) error {
+	var body io.Reader
+	if form != nil {
+		body = strings.NewReader(form.Encode())
+	}
+	req, e := http.NewRequestWithContext(ctx, method, target, body)
+	if e != nil {
+		return errors.New("invalid upstream request")
+	}
+	req.Header.Set("User-Agent", "TwojLimitarr/"+Version)
+	if form != nil {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	if key != "" {
+		req.Header.Set("X-Api-Key", key)
+	}
+	resp, e := client.Do(req)
+	if e != nil {
+		var dns *net.DNSError
+		var network net.Error
+		switch {
+		case errors.Is(e, context.Canceled):
+			return errors.New("upstream request canceled")
+		case errors.Is(e, syscall.ECONNREFUSED):
+			return errors.New("upstream connection refused")
+		case errors.As(e, &network) && network.Timeout():
+			return errors.New("upstream request timed out")
+		case errors.As(e, &dns):
+			return errors.New("upstream DNS lookup failed")
+		}
+		return errors.New("upstream request failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return &upstreamHTTPError{status: resp.StatusCode}
+	}
+	b, e := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024+1))
+	if e != nil || len(b) > 8*1024*1024 {
+		return errors.New("invalid upstream response")
+	}
+	if e = json.Unmarshal(b, out); e != nil {
+		return errors.New("invalid upstream JSON")
+	}
+	return nil
+}
+
+const loginCooldown = 15 * time.Minute
+
+type TwojLimit struct {
+	username, password, base, token string
+	expires, blocked                time.Time
+	client                          *http.Client
+	mu                              sync.Mutex
+}
+
+func NewTwojLimit(username, password string) *TwojLimit {
+	return &TwojLimit{username: username, password: password, base: "https://www.twojlimit.pl/api/rest/", client: apiClient()}
+}
+func truth(v json.RawMessage) bool {
+	return len(v) > 0 && !bytes.Equal(v, []byte("null")) && !bytes.Equal(v, []byte("false")) && !bytes.Equal(v, []byte("0")) && !bytes.Equal(v, []byte(`"0"`)) && !bytes.Equal(v, []byte(`""`))
+}
+func (p *TwojLimit) post(ctx context.Context, endpoint string, v url.Values) (map[string]json.RawMessage, error) {
+	var out map[string]json.RawMessage
+	e := requestJSON(ctx, p.client, http.MethodPost, p.base+endpoint, v, "", &out)
+	if e != nil {
+		return nil, e
+	}
+	if truth(out["error"]) {
+		log.Printf("TwojLimit %s rejected the request: %s", endpoint, p.redact(out["error"]))
+		return nil, errRejected
+	}
+	return out, nil
+}
+
+var linkPattern = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*(?::|%3a)(?:/|%2f){2}\S+`)
+
+// Provider messages are logged for diagnosis. Links and anything echoing the account are removed first.
+// The provider's format is undocumented, so this is best effort.
+func (p *TwojLimit) redact(raw json.RawMessage) string {
+	s := string(raw)
+	var value any
+	if json.Unmarshal(raw, &value) == nil {
+		s = flatten(value)
+	}
+	// Control characters go first, or one placed inside a credential would hide it from the match below.
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsPrint(r) {
+			return r
+		}
+		return -1
+	}, s)
+	s = linkPattern.ReplaceAllString(s, "[link]")
+	for _, secret := range []string{p.password, p.token, p.username} {
+		if secret == "" {
+			continue
+		}
+		escaped, _ := json.Marshal(secret)
+		for _, form := range []string{secret, url.QueryEscape(secret), url.PathEscape(secret), strings.Trim(string(escaped), `"`)} {
+			s = regexp.MustCompile("(?i)"+regexp.QuoteMeta(form)).ReplaceAllString(s, "[redacted]")
+		}
+	}
+	return printable(s, 200)
+}
+
+// flatten renders a JSON value as plain text, so no escape sequence can hide a link or credential.
+func flatten(value any) string {
+	switch v := value.(type) {
+	case string:
+		return v
+	case []any:
+		parts := make([]string, len(v))
+		for i, item := range v {
+			parts[i] = flatten(item)
+		}
+		return strings.Join(parts, ", ")
+	case map[string]any:
+		parts := make([]string, 0, len(v))
+		for _, key := range slices.Sorted(maps.Keys(v)) {
+			parts = append(parts, key+": "+flatten(v[key]))
+		}
+		return strings.Join(parts, ", ")
+	}
+	return fmt.Sprint(value)
+}
+
+// printable keeps untrusted text on one bounded log line.
+func printable(s string, limit int) string {
+	var b strings.Builder
+	for _, r := range s {
+		if b.Len() >= limit {
+			b.WriteString("...")
+			break
+		}
+		if unicode.IsPrint(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// Only an answer that refuses the credentials justifies the login cooldown.
+func loginRejected(e error) bool {
+	var status *upstreamHTTPError
+	if errors.As(e, &status) {
+		return status.status == 401 || status.status == 403 || status.status == 429
+	}
+	return errors.Is(e, errRejected)
+}
+func (p *TwojLimit) call(ctx context.Context, endpoint string, v url.Values) (map[string]json.RawMessage, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if time.Now().Before(p.blocked) {
+		return nil, errors.New("TwojLimit authentication cooldown")
+	}
+	if p.token == "" || time.Now().After(p.expires) {
+		result, e := p.post(ctx, "login", url.Values{"login": {p.username}, "password": {p.password}, "device": {"twojlimitarr"}, "version": {"704"}})
+		if e != nil && !loginRejected(e) {
+			// Outages and cancelled requests say nothing about the credentials; the next call may log in again.
+			return nil, e
+		}
+		if e != nil || !truth(result["logged"]) || json.Unmarshal(result["authtoken"], &p.token) != nil || p.token == "" {
+			p.token = ""
+			p.blocked = time.Now().Add(loginCooldown)
+			log.Printf("TwojLimit login rejected; provider calls paused for %s", loginCooldown)
+			return nil, errors.New("TwojLimit authentication failed")
+		}
+		p.expires = time.Now().Add(20 * time.Minute)
+	}
+	v.Set("authtoken", p.token)
+	v.Set("device", "twojlimitarr")
+	v.Set("version", "704")
+	return p.post(ctx, endpoint, v)
+}
+func (p *TwojLimit) Search(ctx context.Context, q string) ([]SearchRow, error) {
+	result, e := p.call(ctx, "search", url.Values{"keyword": {q}, "display": {"100"}, "mode": {"qnap"}})
+	if e != nil {
+		return nil, e
+	}
+	var search struct {
+		Rows json.RawMessage `json:"search_result"`
+	}
+	if json.Unmarshal(result["search"], &search) != nil {
+		return nil, errors.New("invalid TwojLimit search response")
+	}
+	rows := []map[string]json.RawMessage{}
+	if string(search.Rows) == "null" || len(search.Rows) == 0 {
+		return []SearchRow{}, nil
+	}
+	if search.Rows[0] == '{' {
+		var m map[string]map[string]json.RawMessage
+		if json.Unmarshal(search.Rows, &m) != nil {
+			return nil, errors.New("invalid TwojLimit search rows")
+		}
+		for _, v := range m {
+			rows = append(rows, v)
+		}
+	} else if json.Unmarshal(search.Rows, &rows) != nil {
+		return nil, errors.New("invalid TwojLimit search rows")
+	}
+	out := []SearchRow{}
+	for i, r := range rows {
+		if i >= 100 {
+			break
+		}
+		var v SearchRow
+		var encoded string
+		if json.Unmarshal(r["filename_long"], &v.Filename) != nil || json.Unmarshal(r["url_encoded"], &encoded) != nil {
+			continue
+		}
+		var n json.Number
+		if json.Unmarshal(r["filesize_bytes"], &n) != nil {
+			continue
+		}
+		v.Size, e = n.Int64()
+		if e != nil {
+			continue
+		}
+		v.URL, e = url.PathUnescape(encoded)
+		if e != nil {
+			continue
+		}
+		_ = json.Unmarshal(r["hosting"], &v.Host)
+		out = append(out, v)
+	}
+	return out, nil
+}
+func (p *TwojLimit) Resolve(ctx context.Context, s Source) (string, error) {
+	result, e := p.call(ctx, "files/check", url.Values{"url": {s.URL}})
+	if e != nil {
+		return "", e
+	}
+	var f struct {
+		Error    json.RawMessage `json:"error"`
+		Hash     string          `json:"hash"`
+		Filename string          `json:"filename"`
+		Full     string          `json:"filename_full"`
+		URL      string          `json:"url"`
+	}
+	if json.Unmarshal(result["file"], &f) != nil || truth(f.Error) || f.Hash == "" {
+		p.logFileError("files/check", f.Error)
+		return "", errors.New("TwojLimit file is unavailable")
+	}
+	name := f.Full
+	if name == "" {
+		name = f.Filename
+	}
+	if name != s.Filename {
+		return "", errors.New("TwojLimit filename changed; search again")
+	}
+	result, e = p.call(ctx, "files/download", url.Values{"hash": {f.Hash}, "mode": {"qnap"}})
+	if e != nil {
+		return "", e
+	}
+	f.URL = ""
+	f.Error = nil
+	if json.Unmarshal(result["file"], &f) != nil || truth(f.Error) || f.URL == "" {
+		p.logFileError("files/download", f.Error)
+		return "", errors.New("TwojLimit could not generate download")
+	}
+	return f.URL, nil
+}
+func (p *TwojLimit) logFileError(endpoint string, raw json.RawMessage) {
+	if !truth(raw) {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	log.Printf("TwojLimit %s refused the file: %s", endpoint, p.redact(raw))
+}
+
+type Sonarr struct {
+	base, key string
+	client    *http.Client
+}
+
+func NewSonarr(base, key string) *Sonarr {
+	return &Sonarr{base: strings.TrimRight(base, "/"), key: key, client: apiClient()}
+}
+func (s *Sonarr) get(ctx context.Context, path string, out any) error {
+	return requestJSON(ctx, s.client, http.MethodGet, s.base+"/api/v3/"+path, nil, s.key, out)
+}
+func (s *Sonarr) Series(ctx context.Context) ([]Series, error) {
+	var out []Series
+	e := s.get(ctx, "series", &out)
+	return out, e
+}
+
+type episode struct {
+	SeriesID  int    `json:"seriesId"`
+	Season    int    `json:"seasonNumber"`
+	Episode   int    `json:"episodeNumber"`
+	Monitored bool   `json:"monitored"`
+	HasFile   bool   `json:"hasFile"`
+	AirDate   string `json:"airDateUtc"`
+}
+
+func (s *Sonarr) Missing(ctx context.Context, src Source) (bool, error) {
+	var show Series
+	if e := s.get(ctx, "series/"+strconv.Itoa(src.SeriesID), &show); e != nil {
+		return false, e
+	}
+	if !show.Monitored {
+		return false, nil
+	}
+	var eps []episode
+	if e := s.get(ctx, "episode?seriesId="+strconv.Itoa(src.SeriesID), &eps); e != nil {
+		return false, e
+	}
+	count := 0
+	missing := false
+	for _, v := range eps {
+		if v.Season == src.Season && v.Episode == src.Episode {
+			count++
+			missing = v.Monitored && !v.HasFile
+		}
+	}
+	return count == 1 && missing, nil
+}
+func (s *Sonarr) Candidates(ctx context.Context, since, now time.Time) ([]Candidate, error) {
+	shows, e := s.Series(ctx)
+	if e != nil {
+		return nil, e
+	}
+	lookup := map[int]Series{}
+	for _, v := range shows {
+		if v.Monitored {
+			lookup[v.ID] = v
+		}
+	}
+	q := url.Values{"start": {since.Format(time.RFC3339)}, "end": {now.Format(time.RFC3339)}, "includeUnmonitored": {"false"}}
+	var eps []episode
+	if e = s.get(ctx, "calendar?"+q.Encode(), &eps); e != nil {
+		return nil, e
+	}
+	out := []Candidate{}
+	seen := map[string]bool{}
+	for _, v := range eps {
+		show, ok := lookup[v.SeriesID]
+		aired, e := time.Parse(time.RFC3339, v.AirDate)
+		if !ok || !v.Monitored || v.HasFile || e != nil || aired.Before(since) || aired.After(now) {
+			continue
+		}
+		c := Candidate{Source: Source{SeriesID: v.SeriesID, Season: v.Season, Episode: v.Episode}, TVDB: show.TVDB}
+		if !seen[c.Key()] {
+			out = append(out, c)
+			seen[c.Key()] = true
+		}
+	}
+	return out, nil
+}

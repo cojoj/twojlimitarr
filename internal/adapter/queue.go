@@ -1,0 +1,550 @@
+package adapter
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"math"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+var errInterrupted = errors.New("job interrupted")
+var errTransport = errors.New("download transport failed")
+var rangePattern = regexp.MustCompile(`^bytes ([0-9]+)-([0-9]+)/([0-9]+)$`)
+
+type Queue struct {
+	store     *Store
+	provider  Provider
+	catalog   Catalog
+	directory string
+	enabled   bool
+	root      *os.Root
+	client    *http.Client
+	validate  func(context.Context, string) error
+	freeSpace func() (uint64, error)
+	processMu sync.Mutex
+	actionMu  sync.Mutex
+	activeID  string
+	cancel    context.CancelFunc
+}
+
+func NewQueue(s *Store, p Provider, c Catalog, dir, ffprobe string, enabled bool) (*Queue, error) {
+	dir, e := filepath.Abs(dir)
+	if e != nil {
+		return nil, e
+	}
+	if e = os.MkdirAll(dir, 0700); e != nil {
+		return nil, e
+	}
+	root, e := os.OpenRoot(dir)
+	if e != nil {
+		return nil, e
+	}
+	q := &Queue{store: s, provider: p, catalog: c, directory: dir, enabled: enabled, root: root, client: downloadClient()}
+	if ffprobe != "" {
+		q.validate = func(ctx context.Context, path string) error { return validateMedia(ctx, ffprobe, path) }
+	}
+	q.freeSpace = func() (uint64, error) {
+		var stat unix.Statfs_t
+		e := unix.Statfs(dir, &stat)
+		return stat.Bavail * uint64(stat.Bsize), e
+	}
+	return q, nil
+}
+func (q *Queue) Close() error { q.client.CloseIdleConnections(); return q.root.Close() }
+func (q *Queue) eligible(ctx context.Context, src Source) error {
+	if src.SeriesID == 0 {
+		return nil
+	}
+	if q.catalog == nil {
+		return errors.New("Sonarr eligibility check failed")
+	}
+	ok, err := q.catalog.Missing(ctx, src)
+	if err != nil {
+		return errors.New("Sonarr eligibility check failed")
+	}
+	if !ok {
+		return errors.New("episode is unmonitored or already exists in Sonarr")
+	}
+	return nil
+}
+
+// Media probing is optional; without it a download is accepted on the transfer checks alone.
+func (q *Queue) validateFile(ctx context.Context, src Source, path string) error {
+	if q.validate != nil && (videoFile(src.Filename) || audioFile(src.Filename)) {
+		return q.validate(ctx, path)
+	}
+	return nil
+}
+
+func (q *Queue) removeFiles(id string) error {
+	folder, err := q.Folder(id)
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(q.directory, folder)
+	if err != nil {
+		return err
+	}
+	return q.root.RemoveAll(rel)
+}
+func (q *Queue) Folder(id string) (string, error) {
+	j, err := q.store.Job(id)
+	if err != nil {
+		return "", err
+	}
+	if !validDownloadCategory(j.DownloadCategory()) {
+		return "", errors.New("unsupported download category")
+	}
+	return filepath.Join(q.directory, j.DownloadCategory(), id), nil
+}
+func (q *Queue) Add(ctx context.Context, id string, paused bool, category string) (string, error) {
+	if !q.enabled {
+		return "", ErrDisabled
+	}
+	s, e := q.store.Source(id)
+	if e != nil {
+		return "", e
+	}
+	if e := q.eligible(ctx, s); e != nil {
+		return "", e
+	}
+	if !safeName(s.Filename) || s.Size <= 0 {
+		return "", errors.New("invalid download file")
+	}
+	return q.store.Add(s, paused, category)
+}
+func (q *Queue) Run(ctx context.Context) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		if q.enabled {
+			jobs, e := q.store.Jobs()
+			if e == nil {
+				for _, j := range jobs {
+					if !j.Archived && j.Status == "Queued" {
+						q.Process(ctx, j.ID)
+						break
+					}
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
+	}
+}
+func (q *Queue) Process(parent context.Context, id string) {
+	q.processMu.Lock()
+	defer q.processMu.Unlock()
+	if !q.enabled || parent.Err() != nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	q.actionMu.Lock()
+	e := q.store.Mutate(id, func(j *Job) error {
+		if j.Status != "Queued" || j.Archived {
+			return errInterrupted
+		}
+		j.Status = "Downloading"
+		j.Started = time.Now()
+		j.Error = ""
+		return nil
+	})
+	if e != nil {
+		q.actionMu.Unlock()
+		return
+	}
+	q.activeID = id
+	q.cancel = cancel
+	q.actionMu.Unlock()
+	e = q.process(ctx, id)
+	q.actionMu.Lock()
+	defer q.actionMu.Unlock()
+	q.activeID = ""
+	q.cancel = nil
+	_ = q.store.Mutate(id, func(j *Job) error {
+		if j.Status != "Downloading" {
+			return nil
+		}
+		if ctx.Err() != nil {
+			j.Status = "Queued"
+			return nil
+		}
+		j.Finished = time.Now()
+		if e != nil {
+			j.Status = "Failed"
+			j.Error = safeDownloadError(e)
+			log.Printf("job %s failed and stays paused until retried: %s (%v)", id, j.Error, e)
+		} else {
+			j.Status = "Completed"
+			j.Downloaded = j.Size
+			log.Printf("job %s completed: %s, %d bytes in %s", id, j.Name, j.Size, j.Finished.Sub(j.Started).Round(time.Second))
+		}
+		return nil
+	})
+	j, err := q.store.Job(id)
+	if err == nil && j.Status == "Deleted" && j.DeleteData {
+		_ = q.removeFiles(id)
+	}
+}
+func safeDownloadError(e error) string {
+	if errors.Is(e, errTransport) {
+		return "download transport failed after three attempts"
+	}
+	var v *downloadError
+	if errors.As(e, &v) {
+		return v.message
+	}
+	return "download failed"
+}
+
+// transportReason names a transport failure for the log with fixed text only.
+// Raw client errors can quote the signed download URL or a redirect target.
+func transportReason(e error) string {
+	for _, known := range []error{errUnsafeURL, errDownloadAddress, errDownloadDNS, errNonPublic, errDownloadConnect, errRedirects} {
+		if errors.Is(e, known) {
+			return known.Error()
+		}
+	}
+	var network net.Error
+	switch {
+	case errors.Is(e, context.Canceled):
+		return "canceled"
+	case errors.Is(e, context.DeadlineExceeded) || (errors.As(e, &network) && network.Timeout()):
+		return "timed out or stalled"
+	case errors.Is(e, syscall.ECONNRESET):
+		return "connection reset"
+	case errors.Is(e, syscall.ECONNREFUSED):
+		return "connection refused"
+	case errors.Is(e, io.EOF) || errors.Is(e, io.ErrUnexpectedEOF):
+		return "connection closed early"
+	}
+	return "transport error"
+}
+
+type downloadError struct{ message string }
+
+func (e *downloadError) Error() string { return e.message }
+func fail(s string) error              { return &downloadError{s} }
+func (q *Queue) process(ctx context.Context, id string) error {
+	j, e := q.store.Job(id)
+	if e != nil {
+		return e
+	}
+	s, e := q.store.Source(j.SourceID)
+	if e != nil {
+		return e
+	}
+	if err := q.eligible(ctx, s); err != nil {
+		return fail(err.Error())
+	}
+	if !safeName(s.Filename) {
+		return fail("invalid media filename")
+	}
+	if !validDownloadCategory(j.DownloadCategory()) {
+		return fail("unsupported download category")
+	}
+	folder := filepath.Join(j.DownloadCategory(), id)
+	if e = q.root.MkdirAll(folder, 0700); e != nil {
+		return e
+	}
+	target := filepath.Join(folder, s.Filename)
+	part := target + ".part"
+	if info, e := q.root.Lstat(target); e == nil {
+		if !info.Mode().IsRegular() || info.Size() != s.Size {
+			return fail("existing target is not the expected media file")
+		}
+		return q.validateFile(ctx, s, filepath.Join(q.directory, target))
+	}
+	if info, e := q.root.Lstat(part); e == nil && !info.Mode().IsRegular() {
+		return fail("partial download is not a regular file")
+	}
+	if info, e := q.root.Stat(part); e == nil && info.Size() == s.Size {
+		if e = q.validateFile(ctx, s, filepath.Join(q.directory, part)); e != nil {
+			return e
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return q.root.Rename(part, target)
+	}
+	log.Printf("job %s downloading: %s", id, s.Filename)
+	raw, e := q.provider.Resolve(ctx, s)
+	if e != nil {
+		// Provider errors are fixed messages; the signed URL never appears in them.
+		log.Printf("job %s: TwojLimit did not provide a download: %v", id, e)
+		return fail("TwojLimit could not resolve selected download")
+	}
+	if e = ValidateDownloadURL(raw); e != nil {
+		return fail("unsafe download URL")
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		e = q.transfer(ctx, id, s, raw, part)
+		if e == nil {
+			break
+		}
+		if !errors.Is(e, errTransport) {
+			return e
+		}
+		if attempt < 2 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Duration(1<<attempt) * time.Second):
+			}
+		}
+	}
+	if e != nil {
+		return e
+	}
+	if e = q.validateFile(ctx, s, filepath.Join(q.directory, part)); e != nil {
+		return e
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return q.root.Rename(part, target)
+}
+func (q *Queue) transfer(ctx context.Context, id string, s Source, raw, part string) error {
+	j, e := q.store.Job(id)
+	if e != nil {
+		return e
+	}
+	var offset int64
+	if info, e := q.root.Stat(part); e == nil {
+		offset = info.Size()
+	}
+	if offset > s.Size {
+		return fail("partial file exceeds advertised size")
+	}
+	if j.Validator == "" {
+		offset = 0
+	}
+	free, e := q.freeSpace()
+	if e != nil {
+		return fail("could not check free download space")
+	}
+	if free < uint64(s.Size-offset)+1<<30 {
+		return fail("insufficient free download space")
+	}
+	req, e := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
+	if e != nil {
+		return fail("invalid download request")
+	}
+	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Set("User-Agent", "TwojLimitarr/"+Version)
+	if offset > 0 {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+		req.Header.Set("If-Range", j.Validator)
+	}
+	resp, e := q.client.Do(req)
+	if e != nil {
+		log.Printf("job %s: transfer attempt failed: %s", id, transportReason(e))
+		return errTransport
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == 200 {
+		offset = 0
+	} else if resp.StatusCode == 206 && offset > 0 {
+		m := rangePattern.FindStringSubmatch(resp.Header.Get("Content-Range"))
+		if len(m) != 4 {
+			return fail("invalid resumed download range")
+		}
+		start, _ := strconv.ParseInt(m[1], 10, 64)
+		end, _ := strconv.ParseInt(m[2], 10, 64)
+		total, _ := strconv.ParseInt(m[3], 10, 64)
+		if start != offset || end != s.Size-1 || total != s.Size {
+			return fail("invalid resumed download range")
+		}
+	} else {
+		log.Printf("job %s: download server answered HTTP %d", id, resp.StatusCode)
+		return fail("unexpected download response")
+	}
+	if encoding := resp.Header.Get("Content-Encoding"); encoding != "" && encoding != "identity" {
+		return fail("unexpected encoded download")
+	}
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(ct, "html") || ((videoFile(s.Filename) || audioFile(s.Filename)) && (strings.Contains(ct, "text/") || strings.Contains(ct, "json"))) || (strings.Contains(ct, "json") && !strings.HasSuffix(strings.ToLower(s.Filename), ".json")) {
+		return fail("download returned a page instead of media")
+	}
+	if resp.ContentLength >= 0 && resp.ContentLength != s.Size-offset {
+		return fail("download size differs from search result")
+	}
+	validator := resp.Header.Get("ETag")
+	if validator == "" || strings.HasPrefix(validator, "W/") {
+		validator = resp.Header.Get("Last-Modified")
+	}
+	if offset > 0 && validator != j.Validator {
+		return fail("file changed during resumed download")
+	}
+	if e = q.store.Mutate(id, func(j *Job) error { j.Validator = validator; j.Downloaded = offset; return nil }); e != nil {
+		return e
+	}
+	flags := os.O_CREATE | os.O_WRONLY
+	if offset > 0 {
+		flags |= os.O_APPEND
+	} else {
+		flags |= os.O_TRUNC
+	}
+	f, e := q.root.OpenFile(part, flags, 0600)
+	if e != nil {
+		return e
+	}
+	defer f.Close()
+	buffer := make([]byte, 256*1024)
+	last := time.Now()
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		n, readErr := resp.Body.Read(buffer)
+		if n > 0 {
+			if offset+int64(n) > s.Size {
+				return fail("download exceeded advertised size")
+			}
+			written, e := f.Write(buffer[:n])
+			if e != nil || written != n {
+				return fail("could not write download")
+			}
+			offset += int64(n)
+			if time.Since(last) >= time.Second {
+				if e = q.store.Mutate(id, func(j *Job) error { j.Downloaded = offset; return nil }); e != nil {
+					return e
+				}
+				last = time.Now()
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			log.Printf("job %s: transfer interrupted at %d of %d bytes: %s", id, offset, s.Size, transportReason(readErr))
+			return errTransport
+		}
+	}
+	if e = f.Sync(); e != nil {
+		return e
+	}
+	if e = q.store.Mutate(id, func(j *Job) error { j.Downloaded = offset; return nil }); e != nil {
+		return e
+	}
+	if offset != s.Size {
+		return errTransport
+	}
+	return nil
+}
+func (q *Queue) Action(id, action string, deleteData bool) error {
+	q.actionMu.Lock()
+	defer q.actionMu.Unlock()
+	e := q.store.Mutate(id, func(j *Job) error {
+		if j.Archived {
+			return errors.New("job is archived")
+		}
+		switch action {
+		case "delete":
+			j.Status = "Deleted"
+			j.Archived = true
+			j.DeleteData = deleteData
+		case "pause":
+			if j.Status != "Queued" && j.Status != "Downloading" && j.Status != "Paused" {
+				return errors.New("job cannot be paused")
+			}
+			j.Status = "Paused"
+		case "resume", "retry":
+			if !q.enabled {
+				return ErrDisabled
+			}
+			if j.Status != "Paused" && j.Status != "Failed" {
+				return errors.New("job cannot be resumed")
+			}
+			j.Status = "Queued"
+			j.Error = ""
+		default:
+			return errors.New("unsupported job action")
+		}
+		return nil
+	})
+	if e != nil {
+		return e
+	}
+	log.Printf("job %s: %s", id, action)
+	if q.activeID == id {
+		if action == "delete" || action == "pause" {
+			q.cancel()
+		}
+	} else if action == "delete" && deleteData {
+		return q.removeFiles(id)
+	}
+	return nil
+}
+
+type boundedBuffer struct{ bytes.Buffer }
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	if b.Len()+len(p) > 1024*1024 {
+		return 0, errors.New("media probe output too large")
+	}
+	return b.Buffer.Write(p)
+}
+func validateMedia(ctx context.Context, bin, path string) error {
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "-v", "error", "-protocol_whitelist", "file,pipe", "-format_whitelist", "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,mpegts,mpeg,asf,mp3,flac,wav,ogg,aac,aiff", "-show_entries", "stream=codec_type:format=duration", "-of", "json", path)
+	var out boundedBuffer
+	cmd.Env = []string{}
+	cmd.Stdout = &out
+	cmd.Stderr = io.Discard
+	if cmd.Run() != nil {
+		return fail("downloaded file failed media validation")
+	}
+	var info struct {
+		Streams []struct {
+			Type string `json:"codec_type"`
+		} `json:"streams"`
+		Format struct {
+			Duration string `json:"duration"`
+		} `json:"format"`
+	}
+	if json.Unmarshal(out.Bytes(), &info) != nil {
+		return fail("downloaded file failed media validation")
+	}
+	duration, e := strconv.ParseFloat(info.Format.Duration, 64)
+	video := false
+	want := "video"
+	if audioFile(strings.TrimSuffix(path, ".part")) {
+		want = "audio"
+	}
+	for _, s := range info.Streams {
+		if s.Type == want {
+			video = true
+		}
+	}
+	if e != nil || duration <= 0 || math.IsNaN(duration) || math.IsInf(duration, 0) || !video {
+		return fail("downloaded file failed media validation")
+	}
+	return nil
+}
