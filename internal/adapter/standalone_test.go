@@ -399,12 +399,17 @@ func TestStandaloneConfigurationWithoutArr(t *testing.T) {
 		t.Setenv(key, strings.Repeat("fixture-", 8))
 		t.Setenv(key+"_FILE", "")
 	}
-	for _, key := range []string{"SONARR_URL", "SONARR_API_KEY", "SONARR_API_KEY_FILE", "RADARR_URL", "RADARR_API_KEY", "RADARR_API_KEY_FILE", "RSS_ENABLED", "RSS_SINCE", "DOWNLOADS_ENABLED", "PUBLIC_URL", "LISTEN_ADDR"} {
+	for _, key := range []string{"TMDB_ACCESS_TOKEN", "TMDB_ACCESS_TOKEN_FILE", "SONARR_URL", "SONARR_API_KEY", "SONARR_API_KEY_FILE", "RADARR_URL", "RADARR_API_KEY", "RADARR_API_KEY_FILE", "RSS_ENABLED", "RSS_SINCE", "DOWNLOADS_ENABLED", "PUBLIC_URL", "LISTEN_ADDR"} {
 		t.Setenv(key, "")
 	}
 	if c, err := LoadConfig(); err != nil || c.SonarrURL != "" || c.SonarrKey != "" {
 		t.Fatal("standalone requires Sonarr", err)
 	}
+	t.Setenv("TMDB_ACCESS_TOKEN", "fixture-token")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("TMDB token accepted without Sonarr")
+	}
+	t.Setenv("TMDB_ACCESS_TOKEN", "")
 	t.Setenv("RSS_ENABLED", "true")
 	t.Setenv("RSS_SINCE", "2025-01-01T00:00:00Z")
 	if _, err := LoadConfig(); err == nil {
@@ -418,6 +423,19 @@ func TestStandaloneConfigurationWithoutArr(t *testing.T) {
 	t.Setenv("SONARR_API_KEY", "fixture-key")
 	if _, err := LoadConfig(); err != nil {
 		t.Fatal(err)
+	}
+	t.Setenv("TMDB_ACCESS_TOKEN", "fixture-key")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("Sonarr key reused for TMDB")
+	}
+	path := filepath.Join(t.TempDir(), "tmdb-token")
+	if err := os.WriteFile(path, []byte("fixture-token\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMDB_ACCESS_TOKEN_FILE", path)
+	t.Setenv("TMDB_ACCESS_TOKEN", "")
+	if c, err := LoadConfig(); err != nil || c.TMDBToken != "fixture-token" {
+		t.Fatal("TMDB token file ignored", err)
 	}
 }
 
@@ -488,7 +506,7 @@ func TestMediaValidationIsOptional(t *testing.T) {
 		t.Setenv(key, strings.Repeat("fixture-", 8))
 		t.Setenv(key+"_FILE", "")
 	}
-	for _, key := range []string{"SONARR_URL", "SONARR_API_KEY", "SONARR_API_KEY_FILE", "RADARR_URL", "RADARR_API_KEY", "RADARR_API_KEY_FILE", "RSS_ENABLED", "DOWNLOADS_ENABLED", "PUBLIC_URL", "LISTEN_ADDR"} {
+	for _, key := range []string{"TMDB_ACCESS_TOKEN", "TMDB_ACCESS_TOKEN_FILE", "SONARR_URL", "SONARR_API_KEY", "SONARR_API_KEY_FILE", "RADARR_URL", "RADARR_API_KEY", "RADARR_API_KEY_FILE", "RSS_ENABLED", "DOWNLOADS_ENABLED", "PUBLIC_URL", "LISTEN_ADDR"} {
 		t.Setenv(key, "")
 	}
 	if c, err := LoadConfig(); err != nil || c.FFprobe != "" {

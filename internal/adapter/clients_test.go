@@ -219,8 +219,6 @@ func TestSonarrMonitoringAndCalendarBoundaries(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/v3/series":
 			json.NewEncoder(w).Encode([]Series{{ID: 1, TVDB: 100, Title: "Fixture", Monitored: monitored}})
-		case "/api/v3/series/1":
-			json.NewEncoder(w).Encode(Series{ID: 1, Monitored: monitored})
 		case "/api/v3/episode":
 			eps := []episode{{SeriesID: 1, Season: 1, Episode: 2, Monitored: true, HasFile: exists}}
 			if duplicate {
@@ -243,32 +241,30 @@ func TestSonarrMonitoringAndCalendarBoundaries(t *testing.T) {
 	}))
 	defer srv.Close()
 	s := NewSonarr(srv.URL, "fixture-sonarr-key")
-	src := Source{SeriesID: 1, Season: 1, Episode: 2}
-	ok, e := s.Missing(context.Background(), src)
-	if e != nil || !ok {
-		t.Fatal(ok, e)
+	src := Source{SeriesID: 1, Season: 1, Episode: 2, Filename: "Fixture.S01E02.mkv"}
+	q := Queue{catalog: s}
+	if err := q.eligible(t.Context(), src); err != nil {
+		t.Fatal(err)
 	}
 	exists = true
-	ok, e = s.Missing(context.Background(), src)
-	if e != nil || ok {
-		t.Fatal(ok, e)
+	if err := q.eligible(t.Context(), src); err == nil {
+		t.Fatal("existing episode accepted")
 	}
 	exists = false
 	duplicate = true
-	ok, _ = s.Missing(context.Background(), src)
-	if ok {
+	if err := q.eligible(t.Context(), src); err == nil {
 		t.Fatal("ambiguous episode accepted")
 	}
-	candidates, e := s.Candidates(context.Background(), since, now)
+	candidates, _, e := s.Candidates(context.Background(), since, now)
 	if e != nil || len(candidates) != 2 || candidates[0].Episode != 2 || candidates[1].Episode != 3 {
 		t.Fatal(candidates, e)
 	}
 	monitored = false
-	ok, _ = s.Missing(context.Background(), src)
-	if ok {
+	duplicate = false
+	if err := q.eligible(t.Context(), src); err == nil {
 		t.Fatal("unmonitored series accepted")
 	}
-	candidates, e = s.Candidates(context.Background(), since, now)
+	candidates, _, e = s.Candidates(context.Background(), since, now)
 	if e != nil || len(candidates) != 0 {
 		t.Fatal(candidates, e)
 	}

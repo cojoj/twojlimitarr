@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 type cachedSearch struct {
@@ -21,6 +24,7 @@ type App struct {
 	Provider  Provider
 	Catalog   Catalog
 	radarr    *Radarr
+	tvTitles  *tvTranslations
 	Queue     *Queue
 	Discovery *Discovery
 	requests  chan struct{}
@@ -40,6 +44,10 @@ func NewApp(c Config, s *Store, p Provider, cat Catalog, q *Queue) *App {
 		a.radarr = NewRadarr(c.RadarrURL, c.RadarrKey)
 	}
 	q.radarr = a.radarr
+	if c.TMDBToken != "" {
+		a.tvTitles = newTVTranslations(c.TMDBToken)
+	}
+	q.tvTitles = a.tvTitles
 	return a
 }
 func number(p url.Values, key string) (int, error) {
@@ -56,69 +64,142 @@ func (a *App) searchTV(ctx context.Context, p url.Values) ([]Source, error) {
 	title := strings.TrimSpace(p.Get("q"))
 	tvdb := p.Get("tvdbid")
 	season, _ := number(p, "season")
+	if p.Get("season") == "" {
+		season = anySeason
+	}
 	ep, _ := number(p, "ep")
 	if m := episodePattern.FindStringSubmatch(title + "."); m != nil {
 		title = strings.TrimRight(m[1], " ._-")
-		season, _ = strconv.Atoi(m[2])
-		ep, _ = strconv.Atoi(m[3])
+		s, _ := strconv.Atoi(m[2])
+		e, _ := strconv.Atoi(m[3])
+		if season != anySeason && season != s || ep > 0 && ep != e {
+			return nil, nil
+		}
+		season, ep = s, e
 	}
 	shows, e := a.Catalog.Series(ctx)
 	if e != nil {
 		return nil, e
 	}
+	normalized := normalize(title)
+	index := indexTV(shows, a.tvTitles)
+	owner := index.owner(normalized, season)
 	matches := []Series{}
 	for _, s := range shows {
 		match := tvdb != "" && strconv.Itoa(s.TVDB) == tvdb
 		if tvdb == "" {
-			for _, t := range s.Titles() {
-				if normalize(title) != "" && normalize(t) == normalize(title) {
-					match = true
-				}
-			}
+			match = owner > 0 && s.ID == owner
 		}
 		if match {
 			matches = append(matches, s)
 		}
 	}
-	if len(matches) == 0 && strings.TrimSpace(p.Get("q")) != "" {
+	if len(matches) == 0 && len(index[normalized]) == 0 && strings.TrimSpace(p.Get("q")) != "" {
 		// A show outside the Sonarr library still gets a plain title search; the client judges the results.
 		return a.searchGeneral(ctx, p)
 	}
 	if len(matches) != 1 {
 		return []Source{}, nil
 	}
-	return a.searchEpisodes(ctx, matches[0], season, ep)
+	return a.searchEpisodes(ctx, index, matches[0], season, ep, title)
 }
 
-func (a *App) searchEpisodes(ctx context.Context, show Series, season, ep int) ([]Source, error) {
-	query := strings.NewReplacer("(", "", ")", "").Replace(show.Title)
-	if season > 0 {
-		query += " S" + pad(season)
+func (a *App) searchEpisodes(ctx context.Context, index tvIndex, show Series, season, ep int, requested string) ([]Source, error) {
+	suffix := ""
+	if season != anySeason {
+		suffix += " S" + pad(season)
 	}
 	if ep > 0 {
-		query += "E" + pad(ep)
+		suffix += "E" + pad(ep)
 	}
-	aliases := map[string]bool{}
-	for _, title := range show.Titles() {
-		aliases[normalize(title)] = true
+	if show.ID <= 0 {
+		return nil, nil
 	}
-	return a.search(ctx, "tv:"+strconv.Itoa(show.ID)+":"+query, query, func(src *Source) bool {
-		if !videoFile(src.Filename) || multiEpisode.MatchString(src.Filename) {
-			return false
+	names := index.enrich(ctx, show, a.tvTitles)
+	var queries []string
+	for _, title := range show.titles(season, names) {
+		if index.owner(normalize(title), season) == show.ID {
+			queries = append(queries, stripParens.Replace(title))
 		}
-		match := episodePattern.FindStringSubmatch(src.Filename)
-		if match == nil || !aliases[normalize(match[1])] {
-			return false
-		}
-		seasonNumber, _ := strconv.Atoi(match[2])
-		episodeNumber, _ := strconv.Atoi(match[3])
-		if season > 0 && season != seasonNumber || ep > 0 && ep != episodeNumber {
+	}
+	key := normalize(requested)
+	known := index.owner(key, season) == show.ID
+	if known && key != normalize(show.Title) {
+		queries = append([]string{stripParens.Replace(requested)}, queries...)
+	}
+	rows, err := a.searchTitles(ctx, "tv:"+strconv.Itoa(show.ID)+":", queries, suffix, func(src *Source) bool {
+		id, seasonNumber, episodeNumber := index.episode(src.Filename)
+		if id != show.ID || season != anySeason && season != seasonNumber || ep > 0 && ep != episodeNumber {
 			return false
 		}
 		src.SeriesID, src.Season, src.Episode = show.ID, seasonNumber, episodeNumber
 		return true
 	})
+	// Scope the caller's alias after merging so other title searches can
+	// still use the same cached provider response.
+	if known && season == anySeason {
+		rows = slices.DeleteFunc(rows, func(src Source) bool { return index.owner(key, src.Season) != show.ID })
+	}
+	return rows, err
 }
+
+var stripParens = strings.NewReplacer("(", "", ")", "")
+var foldPolish = strings.NewReplacer("ą", "a", "ć", "c", "ę", "e", "ł", "l", "ń", "n", "ó", "o", "ś", "s", "ź", "z", "ż", "z",
+	"Ą", "A", "Ć", "C", "Ę", "E", "Ł", "L", "Ń", "N", "Ó", "O", "Ś", "S", "Ź", "Z", "Ż", "Z")
+
+// Prefer distinct titles over spelling variants.
+func titleQueries(titles []string, suffix string) []string {
+	var queries []string
+	seen := map[string]bool{}
+	for _, plain := range []bool{false, true} {
+		for _, title := range titles {
+			title = norm.NFC.String(strings.TrimSpace(title))
+			if plain {
+				title = foldPolish.Replace(title)
+			}
+			key := strings.ToLower(title)
+			if seen[key] || len(title)+len(suffix) > 500 || strings.ContainsAny(title, "\x00\r\n") || normalize(title) == "" {
+				continue
+			}
+			seen[key] = true
+			queries = append(queries, title+suffix)
+			if len(queries) == 4 {
+				return queries
+			}
+		}
+	}
+	return queries
+}
+
+func (a *App) searchTitles(ctx context.Context, prefix string, titles []string, suffix string, accept func(*Source) bool) ([]Source, error) {
+	var rows []Source
+	files := map[string]bool{}
+	for _, query := range titleQueries(titles, suffix) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		batch, err := a.search(ctx, prefix+query, query, accept)
+		if err != nil {
+			// Stop on provider failure without discarding earlier matches.
+			if len(rows) == 0 || errors.Is(err, errSaveResults) {
+				return nil, err
+			}
+			break
+		}
+		for _, src := range batch {
+			if key := src.FileKey(); !files[key] {
+				files[key] = true
+				rows = append(rows, src)
+				if len(rows) == 100 {
+					return rows, nil
+				}
+			}
+		}
+	}
+	return rows, ctx.Err()
+}
+
+var errSaveResults = errors.New("could not save search results")
 
 func validSourceURL(raw string) bool {
 	u, err := url.Parse(raw)
@@ -161,7 +242,7 @@ func (a *App) search(ctx context.Context, key, query string, accept func(*Source
 		}
 		src, err = a.Store.SaveSource(src)
 		if err != nil {
-			return nil, errors.New("could not save search results")
+			return nil, errSaveResults
 		}
 		if !seen[src.ID] {
 			rows = append(rows, src)

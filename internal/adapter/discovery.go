@@ -35,6 +35,7 @@ type Discovery struct {
 	mu                   sync.Mutex
 	refreshMu            sync.Mutex
 	eligible             map[string]*movie // nil for Sonarr episodes
+	tv                   tvIndex
 	movieCount           int
 	ready                bool
 	started, lastSuccess time.Time
@@ -58,13 +59,15 @@ func (d *Discovery) Refresh(ctx context.Context, now time.Time) (err error) {
 	}()
 	var catalogErr error
 	var candidates []Candidate
+	var index tvIndex
 	healthy := false
 	if d.app.Catalog != nil {
-		episodes, e := d.app.Catalog.Candidates(ctx, d.since, now)
+		episodes, shows, e := d.app.Catalog.Candidates(ctx, d.since, now)
 		if e != nil {
 			catalogErr = &discoveryError{stage: "sonarr catalog", cause: e}
 		} else {
 			healthy = true
+			index = indexTV(shows, d.app.tvTitles)
 			candidates = append(candidates, episodes...)
 		}
 	}
@@ -116,7 +119,7 @@ func (d *Discovery) Refresh(ctx context.Context, now time.Time) (err error) {
 			stage = "movie search"
 			rows, e = d.app.searchMovie(ctx, v.movie, v.movie.Title, v.movie.Year)
 		} else {
-			rows, e = d.app.searchEpisodes(ctx, v.show, v.Season, v.Episode)
+			rows, e = d.app.searchEpisodes(ctx, index, v.show, v.Season, v.Episode, "")
 		}
 		if e != nil {
 			if err = d.app.Store.Record(v.Key(), nil, now); err != nil {
@@ -128,7 +131,35 @@ func (d *Discovery) Refresh(ctx context.Context, now time.Time) (err error) {
 			return &discoveryError{stage: "state record releases", cause: err}
 		}
 	}
+	// A restart clears the in-memory TMDB cache while persisted releases
+	// can still be in the provider search cooldown.
+	if d.app.tvTitles != nil && len(index) > 0 && len(checked) > 0 {
+		stored, e := d.app.Store.Releases()
+		if e != nil {
+			return &discoveryError{stage: "state releases", cause: e}
+		}
+		needed := map[int]bool{}
+		for _, src := range stored {
+			if _, ok := eligible[src.Key()]; ok && src.SeriesID > 0 && !pending[src.Key()] && !index.matches(src) {
+				needed[src.SeriesID] = true
+			}
+		}
+		// Slow metadata lookups must not hold up the whole feed on restart.
+		restore, cancel := context.WithTimeout(ctx, 15*time.Second)
+		for _, v := range candidates {
+			if len(needed) == 0 || restore.Err() != nil {
+				break
+			}
+			if !needed[v.SeriesID] {
+				continue
+			}
+			index.enrich(restore, v.show, d.app.tvTitles)
+			delete(needed, v.SeriesID)
+		}
+		cancel()
+	}
 	d.mu.Lock()
+	d.tv = index
 	d.eligible = eligible
 	d.movieCount = movieCount
 	d.ready = true
@@ -158,7 +189,7 @@ func (d *Discovery) Releases() ([]Source, error) {
 	out := []Source{}
 	for _, s := range rows {
 		m, ok := d.eligible[s.Key()]
-		if !ok || pending[s.Key()] || (m != nil && !m.matchesSource(s)) {
+		if !ok || pending[s.Key()] || (m != nil && !m.matchesSource(s)) || (m == nil && !d.tv.matches(s)) {
 			continue
 		}
 		out = append(out, s)
