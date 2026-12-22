@@ -26,7 +26,7 @@ Copy [compose.yaml](compose.yaml) into an empty directory. The example assumes t
 ```yaml
 services:
   twojlimitarr:
-    image: ghcr.io/cojoj/twojlimitarr:0.7.0
+    image: ghcr.io/cojoj/twojlimitarr:0.8.0
     user: "1000:1000"
     read_only: true
     tmpfs:
@@ -119,7 +119,7 @@ docker run -d \
   -v "$PWD/downloads:/downloads" \
   -p 127.0.0.1:8486:8486 \
   --restart unless-stopped \
-  ghcr.io/cojoj/twojlimitarr:0.7.0
+  ghcr.io/cojoj/twojlimitarr:0.8.0
 ```
 
 ## Parameters
@@ -165,6 +165,16 @@ Two rules keep this working:
 
 - Use this download client only with this indexer, and this indexer only with this download client. The result TwojLimitarr hands out is a signed reference, not a Usenet NZB: an ordinary SABnzbd cannot use it, and TwojLimitarr cannot use ordinary NZB files.
 - A failed download shows as **paused**, not failed, so the Arr app does not grab a replacement and spend more of your transfer. See [Troubleshooting](#troubleshooting).
+
+### Download speed and time remaining
+
+The SABnzbd queue reports the local download rate and estimated time remaining automatically. The adapter measures bytes written over roughly the last ten seconds. Each download attempt starts a fresh speed measurement. If the server provided no usable ETag or Last-Modified header, the estimate counts the full file because the download must restart. If the server ignores a resume request, progress also restarts at zero.
+
+Each queued job's estimate includes the active transfer, earlier queued work and the one-second wait between jobs, even across category filters and pages. Failed jobs and manual pauses are excluded. Once a daily limit resets, jobs due for automatic retry count toward later estimates, even while their status still shows paused. Estimates assume the current speed holds and exclude time spent waiting for TwojLimit to prepare files, validating media or importing into a library.
+
+The queue shows zero speed and `0:00:00` when no estimate is available, including the first second of a transfer, server-side preparation, retry delays and ten seconds without a write. A stalled job stays in the queue. The existing network timeout and retry rules still apply.
+
+For API clients, `/api?mode=queue&output=json` returns a display string in `queue.speed`, KiB per second in `queue.kbpersec`, and durations in `queue.timeleft` and each slot's `timeleft`. Durations use `H:MM:SS` or `D:HH:MM:SS` for a day or more.
 
 ## Optional settings
 
@@ -383,7 +393,7 @@ SQLite may need temporary files during a migration. If you use an older Compose 
 
 If startup fails with `disk I/O error (6410)`, check that `/tmp` is writable. The example allows up to 64 MiB. Increase it if your database needs more space.
 
-Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.7.0`, then run:
+Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.8.0`, then run:
 
 ```sh
 docker compose pull

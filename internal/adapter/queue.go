@@ -24,6 +24,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const queuePollInterval = time.Second
+
 var errInterrupted = errors.New("job interrupted")
 var errTransport = errors.New("download transport failed")
 var errSonarrCheck = errors.New("Sonarr eligibility check failed")
@@ -52,6 +54,7 @@ type Queue struct {
 	validate        func(context.Context, string) error
 	freeSpace       func() (uint64, error)
 	processMu       sync.Mutex
+	meter           transferMeter
 	actionMu        sync.Mutex
 	activeID        string
 	cancel          context.CancelFunc
@@ -277,7 +280,7 @@ func (q *Queue) Run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(time.Second):
+		case <-time.After(queuePollInterval):
 		}
 	}
 }
@@ -592,6 +595,15 @@ func (q *Queue) transfer(ctx context.Context, id string, s Source, raw, part str
 		return e
 	}
 	defer f.Close()
+	q.meter.start(id, offset)
+	saved := offset
+	defer func() {
+		// Keep the last partial second visible after a pause or transport retry.
+		if offset != saved {
+			_ = q.store.Mutate(id, func(j *Job) error { j.Downloaded = offset; return nil })
+		}
+		q.meter.stop()
+	}()
 	buffer := make([]byte, 256*1024)
 	last := time.Now()
 	for {
@@ -600,7 +612,7 @@ func (q *Queue) transfer(ctx context.Context, id string, s Source, raw, part str
 		}
 		n, readErr := resp.Body.Read(buffer)
 		if n > 0 {
-			if offset+int64(n) > s.Size {
+			if int64(n) > s.Size-offset {
 				return fail("download exceeded advertised size")
 			}
 			written, e := f.Write(buffer[:n])
@@ -608,10 +620,12 @@ func (q *Queue) transfer(ctx context.Context, id string, s Source, raw, part str
 				return fail("could not write download")
 			}
 			offset += int64(n)
+			q.meter.record(offset)
 			if time.Since(last) >= time.Second {
 				if e = q.store.Mutate(id, func(j *Job) error { j.Downloaded = offset; return nil }); e != nil {
 					return e
 				}
+				saved = offset
 				last = time.Now()
 			}
 		}
@@ -629,6 +643,7 @@ func (q *Queue) transfer(ctx context.Context, id string, s Source, raw, part str
 	if e = q.store.Mutate(id, func(j *Job) error { j.Downloaded = offset; return nil }); e != nil {
 		return e
 	}
+	saved = offset
 	if offset != s.Size {
 		return errTransport
 	}
@@ -652,6 +667,10 @@ func (q *Queue) Action(id, action string, deleteData bool) error {
 		case "pause":
 			if j.Status != "Queued" && j.Status != "Downloading" && j.Status != "Paused" {
 				return errors.New("job cannot be paused")
+			}
+			// Publish the last write with the pause, before the reader shuts down.
+			if active, offset, _ := q.meter.snapshot(); active == id {
+				j.Downloaded = offset
 			}
 			j.Status = "Paused"
 			j.RetryAt = 0
