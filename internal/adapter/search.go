@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/url"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -39,6 +38,7 @@ func NewApp(c Config, s *Store, p Provider, cat Catalog, q *Queue) *App {
 	q.detailedLogs = c.DetailedLogs
 	q.limits = c.Limits
 	q.serverDownloads = c.ServerDownloadsEnabled
+	q.hostFallback = c.HostFallbackEnabled
 	a := &App{requests: make(chan struct{}, 32), Config: c, Store: s, Provider: p, Catalog: cat, Queue: q, cache: map[string]cachedSearch{}}
 	if c.RadarrURL != "" {
 		a.radarr = NewRadarr(c.RadarrURL, c.RadarrKey)
@@ -127,20 +127,16 @@ func (a *App) searchEpisodes(ctx context.Context, index tvIndex, show Series, se
 	if known && key != normalize(show.Title) {
 		queries = append([]string{stripParens.Replace(requested)}, queries...)
 	}
-	rows, err := a.searchTitles(ctx, "tv:"+strconv.Itoa(show.ID)+":", queries, suffix, func(src *Source) bool {
+	return a.searchTitles(ctx, "tv:"+strconv.Itoa(show.ID)+":", queries, suffix, func(src *Source) bool {
 		id, seasonNumber, episodeNumber := index.episode(src.Filename)
 		if id != show.ID || season != anySeason && season != seasonNumber || ep > 0 && ep != episodeNumber {
 			return false
 		}
 		src.SeriesID, src.Season, src.Episode = show.ID, seasonNumber, episodeNumber
 		return true
+	}, func(src Source) bool {
+		return !known || season != anySeason || index.owner(key, src.Season) == show.ID
 	})
-	// Scope the caller's alias after merging so other title searches can
-	// still use the same cached provider response.
-	if known && season == anySeason {
-		rows = slices.DeleteFunc(rows, func(src Source) bool { return index.owner(key, src.Season) != show.ID })
-	}
-	return rows, err
 }
 
 var stripParens = strings.NewReplacer("(", "", ")", "")
@@ -171,7 +167,7 @@ func titleQueries(titles []string, suffix string) []string {
 	return queries
 }
 
-func (a *App) searchTitles(ctx context.Context, prefix string, titles []string, suffix string, accept func(*Source) bool) ([]Source, error) {
+func (a *App) searchTitles(ctx context.Context, prefix string, titles []string, suffix string, accept func(*Source) bool, include func(Source) bool) ([]Source, error) {
 	var rows []Source
 	files := map[string]bool{}
 	for _, query := range titleQueries(titles, suffix) {
@@ -187,16 +183,24 @@ func (a *App) searchTitles(ctx context.Context, prefix string, titles []string, 
 			break
 		}
 		for _, src := range batch {
+			// A caller's season-scoped alias must not narrow the shared cache
+			// or let ineligible results consume the ranking and pagination limit.
+			if include != nil && !include(src) {
+				continue
+			}
 			if key := src.FileKey(); !files[key] {
 				files[key] = true
 				rows = append(rows, src)
-				if len(rows) == 100 {
+				if len(rows) == 100 && len(a.Config.PreferredHosts) == 0 && !a.Config.HostFallbackEnabled {
 					return rows, nil
 				}
 			}
 		}
 	}
-	return rows, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return a.hostResults(rows)
 }
 
 var errSaveResults = errors.New("could not save search results")

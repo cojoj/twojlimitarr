@@ -123,10 +123,10 @@ func TestMidnightDuringBudgetCommit(t *testing.T) {
 				return before
 			}
 			src := source(t, a)
-			if _, err := q.resolve(t.Context(), id, src); err == nil || p.resolves.Load() != 0 {
+			if _, err := q.resolve(t.Context(), id, &src, false); err == nil || p.resolves.Load() != 0 {
 				t.Fatal("sent a download using yesterday's reservation")
 			}
-			if _, err := q.resolve(t.Context(), id, src); err != nil || p.resolves.Load() != 1 {
+			if _, err := q.resolve(t.Context(), id, &src, false); err != nil || p.resolves.Load() != 1 {
 				t.Fatal("fresh reservation failed", err)
 			}
 		})
@@ -164,6 +164,138 @@ func TestRetryInterruptedBeforeReservation(t *testing.T) {
 	q.Process(ctx, id)
 	if j := job(t, a, id); j.Status != "Queued" || j.Error != "" || p.resolves.Load() != 1 {
 		t.Fatalf("interrupted during retry preflight: %s %s", j.Status, j.Error)
+	}
+}
+
+func TestInterruptedDirectUpgrade(t *testing.T) {
+	for _, tc := range []struct {
+		name, status          string
+		started, server, hold bool
+	}{
+		{"shutdown after submission", "Queued", true, false, true},
+		{"crash during download", "Downloading", true, false, true},
+		{"never started", "Queued", false, false, false},
+		{"submitted server job", "Downloading", true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, p, _ := fixture(t)
+			id := addJob(t, a)
+			// v0.5.0 could submit a direct request without recording an attempt.
+			if err := a.Store.Mutate(id, func(j *Job) error {
+				j.Status = tc.status
+				if tc.started {
+					j.Started = time.Now().Add(-time.Minute)
+				}
+				if tc.server {
+					j.Server = &ServerTransfer{ID: "42", Submitted: j.Started}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.Store.db.Exec("ALTER TABLE releases DROP COLUMN last_seen; PRAGMA user_version=4"); err != nil {
+				t.Fatal(err)
+			}
+			reopenStore(t, a)
+			reopenStore(t, a)
+			j := job(t, a, id)
+			if tc.server {
+				if j.Status != "Queued" || j.Server == nil || j.Server.ID != "42" {
+					t.Fatal("lost server polling state", j)
+				}
+				return
+			}
+			if tc.hold {
+				a.Queue.Process(t.Context(), id)
+				if j.Status != "Failed" || !strings.Contains(j.Error, "check TwojLimit") || p.resolves.Load() != 0 {
+					t.Fatal("interrupted direct request was not held for review", j.Status, j.Error, p.resolves.Load())
+				}
+				if err := a.Queue.Action(id, "retry", false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			a.Queue.Process(t.Context(), id)
+			if j := job(t, a, id); j.Status != "Completed" || p.resolves.Load() != 1 {
+				t.Fatal("safe direct request did not complete", j.Status, p.resolves.Load())
+			}
+		})
+	}
+}
+
+func TestDirectRestartAfterFallback(t *testing.T) {
+	for _, mode := range []string{"unlimited", "UTC", "GiB"} {
+		for _, stage := range []string{"preflight", "submission", "accepted"} {
+			t.Run(mode+"/"+stage, func(t *testing.T) {
+				a, p, _ := fixture(t)
+				p.rows = hostRows(testName)
+				a = hostApp(a)
+				id := addJob(t, a)
+				q := a.Queue
+				switch mode {
+				case "UTC":
+					q.dailyBytes = gib
+				case "GiB":
+					q.limits.Daily = gib
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				api := NewTwojLimit("fixture-user", "fixture-password")
+				api.token, api.expires = "session", time.Now().Add(time.Hour)
+				q.provider = api
+				posts := 0
+				api.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+					switch r.URL.Path {
+					case "/api/rest/files/check":
+						if stage == "preflight" && ctx.Err() == nil {
+							cancel()
+							return nil, context.Canceled
+						}
+						if stage != "preflight" && r.FormValue("url") == p.rows[3].URL {
+							return responseFor([]byte(`{"file":{"error":"gone"}}`), 200, nil), nil
+						}
+						body := fmt.Sprintf(`{"file":{"hash":"fixture","filename":%q,"chargeuser":17}}`, testName)
+						return responseFor([]byte(body), 200, nil), nil
+					case "/api/rest/files/download":
+						posts++
+						if stage == "submission" {
+							cancel()
+							return nil, context.Canceled
+						}
+						return responseFor([]byte(`{"file":{"url":"https://direct.twojlimit.pl/fixture"}}`), 200, nil), nil
+					default:
+						t.Fatal(r.URL.Path)
+						return nil, nil
+					}
+				})
+				if stage == "accepted" {
+					q.client.Transport = roundTrip(func(*http.Request) (*http.Response, error) {
+						cancel()
+						return nil, context.Canceled
+					})
+				}
+				q.Process(ctx, id)
+				if ctx.Err() == nil {
+					t.Fatal("interruption was not reached")
+				}
+				// Exercise startup recovery too, as if the process exited before cleanup.
+				if err := a.Store.Mutate(id, func(j *Job) error { j.Status = "Downloading"; j.Error = ""; return nil }); err != nil {
+					t.Fatal(err)
+				}
+				reopenStore(t, a)
+				q.Process(t.Context(), id)
+				j := job(t, a, id)
+				if posts != 1 {
+					t.Fatalf("got %d paid requests across restart", posts)
+				}
+				if stage == "preflight" {
+					if j.Status != "Completed" {
+						t.Fatal("unsubmitted job did not recover", j.Status, j.Error)
+					}
+				} else if j.Status != "Failed" || !strings.Contains(j.Error, "check TwojLimit") {
+					t.Fatal("submitted job was not held for review", j.Status, j.Error)
+				}
+			})
+		}
 	}
 }
 
@@ -229,7 +361,7 @@ func TestTransferMigrationFromSchemaThree(t *testing.T) {
 	if err := reserveUTC(a.Store.db, now, 7, 10); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.Store.db.Exec("DROP TABLE transfer_attempts; PRAGMA user_version=3"); err != nil {
+	if _, err := a.Store.db.Exec("DROP TABLE transfer_attempts; ALTER TABLE releases DROP COLUMN last_seen; PRAGMA user_version=3"); err != nil {
 		t.Fatal(err)
 	}
 	path := strings.TrimSuffix(a.Store.lockFile.Name(), ".lock")

@@ -123,7 +123,7 @@ func (f serverFile) ready() (bool, error) {
 	return false, nil
 }
 
-func (q *Queue) waitForServer(ctx context.Context, id string, src Source, server *ServerTransfer) (string, error) {
+func (q *Queue) waitForServer(ctx context.Context, id string, src *Source, server *ServerTransfer) (string, error) {
 	p, ok := q.provider.(serverProvider)
 	if !ok || !q.serverDownloads {
 		return "", fail("server download requires SERVER_DOWNLOADS_ENABLED")
@@ -150,7 +150,7 @@ func (q *Queue) waitForServer(ctx context.Context, id string, src Source, server
 			continue
 		}
 		failures = 0
-		file, err := matchServerFile(files, src, server.ID)
+		file, err := matchServerFile(files, *src, server.ID)
 		if err != nil {
 			return "", err
 		}
@@ -173,7 +173,7 @@ func (q *Queue) waitForServer(ctx context.Context, id string, src Source, server
 		if !ready {
 			continue
 		}
-		if err := q.recheck(ctx, id, &src); err != nil {
+		if err := q.recheck(ctx, id, src); err != nil {
 			return "", fail(err.Error())
 		}
 		return file.URL, nil

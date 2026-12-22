@@ -109,6 +109,20 @@ func fixture(t *testing.T) (*App, *fakeProvider, *fakeCatalog) {
 	a := NewApp(Config{APIKey: strings.Repeat("test-key-", 8), PublicURL: "http://adapter.test:8486", DownloadsEnabled: true}, s, p, c, q)
 	return a, p, c
 }
+func reopenStore(t *testing.T, a *App) {
+	t.Helper()
+	path := strings.TrimSuffix(a.Store.lockFile.Name(), ".lock")
+	if err := a.Store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	a.Store, a.Queue.store = store, store
+}
+
 func source(t *testing.T, a *App) Source {
 	t.Helper()
 	v, e := a.Search(context.Background(), url.Values{"tvdbid": {"100"}, "season": {"1"}, "ep": {"2"}})
@@ -719,6 +733,8 @@ func TestHTTPBodyLimitsAndSafeErrors(t *testing.T) {
 	}
 }
 func TestConfigDefaultsAndValidation(t *testing.T) {
+	t.Setenv("PREFERRED_HOSTS", "")
+	t.Setenv("HOST_FALLBACK_ENABLED", "")
 	t.Setenv("SERVER_DOWNLOADS_ENABLED", "")
 	for _, k := range []string{"TWOJLIMIT_USERNAME", "TWOJLIMIT_PASSWORD", "SONARR_API_KEY", "ADAPTER_API_KEY"} {
 		t.Setenv(k, strings.Repeat("fixture-", 8))
@@ -733,8 +749,21 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 	}
 	t.Setenv("SONARR_API_KEY", "fixture-sonarr-key")
 	c, e := LoadConfig()
-	if e != nil || c.DownloadsEnabled || c.ServerDownloadsEnabled || c.RSSEnabled || c.Listen != "127.0.0.1:8486" {
+	if e != nil || c.DownloadsEnabled || c.ServerDownloadsEnabled || c.HostFallbackEnabled || len(c.PreferredHosts) != 0 || c.RSSEnabled || c.Listen != "127.0.0.1:8486" {
 		t.Fatal(c.Listen, e)
+	}
+	t.Setenv("PREFERRED_HOSTS", "https://first.test")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("invalid host accepted")
+	}
+	t.Setenv("PREFERRED_HOSTS", "First.test, second")
+	t.Setenv("HOST_FALLBACK_ENABLED", "bad")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("invalid fallback flag accepted")
+	}
+	t.Setenv("HOST_FALLBACK_ENABLED", "true")
+	if cfg, err := LoadConfig(); err != nil || !cfg.HostFallbackEnabled || strings.Join(cfg.PreferredHosts, ",") != "first.test,second" || cfg.DownloadsEnabled {
+		t.Fatal("unexpected host settings", err)
 	}
 	t.Setenv("SERVER_DOWNLOADS_ENABLED", "bad")
 	if _, err := LoadConfig(); err == nil {

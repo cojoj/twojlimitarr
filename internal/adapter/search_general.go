@@ -83,7 +83,7 @@ func (a *App) searchGeneral(ctx context.Context, p url.Values) ([]Source, error)
 		query += " " + p.Get("year")
 	}
 	key := "general:" + p.Get("t") + ":" + p.Get("season") + ":" + p.Get("ep") + ":" + query
-	return a.search(ctx, key, query, func(src *Source) bool {
+	rows, err := a.search(ctx, key, query, func(src *Source) bool {
 		if p.Get("t") != "tvsearch" || (p.Get("season") == "" && p.Get("ep") == "") {
 			return true
 		}
@@ -97,4 +97,8 @@ func (a *App) searchGeneral(ctx context.Context, p url.Values) ([]Source, error)
 		wantEP, _ := number(p, "ep")
 		return (p.Get("season") == "" || season == wantSeason) && (p.Get("ep") == "" || ep == wantEP)
 	})
+	if err != nil {
+		return nil, err
+	}
+	return a.hostResults(rows)
 }

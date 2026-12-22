@@ -1,0 +1,183 @@
+package adapter
+
+import (
+	"context"
+	"errors"
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
+)
+
+const maxMirrors = 2
+
+type mirror struct {
+	URL  string `json:"url"`
+	Host string `json:"host,omitempty"`
+}
+
+var hostName = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$`)
+
+func parsePreferredHosts(raw string) ([]string, error) {
+	var hosts []string
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	for entry := range strings.SplitSeq(raw, ",") {
+		host := strings.ToLower(strings.TrimSpace(entry))
+		if len(host) > 253 || !hostName.MatchString(host) {
+			return nil, errors.New("PREFERRED_HOSTS must contain comma-separated host names")
+		}
+		if !slices.Contains(hosts, host) {
+			hosts = append(hosts, host)
+		}
+	}
+	return hosts, nil
+}
+
+func (m mirror) domain() string {
+	u, err := url.Parse(m.URL)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+}
+
+func (m mirror) rank(hosts []string) int {
+	domain := m.domain()
+	rank, longest := len(hosts), 0
+	for i, host := range hosts {
+		// An explicitly configured subdomain takes precedence over its parent.
+		if len(host) > longest && (domain == host || strings.HasSuffix(domain, "."+host)) {
+			rank, longest = i, len(host)
+		} else if rank == len(hosts) && strings.EqualFold(strings.TrimSpace(m.Host), host) {
+			rank = i
+		}
+	}
+	return rank
+}
+
+func (s Source) primary() mirror { return mirror{s.URL, s.Host} }
+
+func (s Source) sharesFile(other Source) bool {
+	if s.Filename != other.Filename || s.Size != other.Size {
+		return false
+	}
+	contains := func(raw string) bool {
+		return other.URL == raw || slices.ContainsFunc(other.Mirrors, func(m mirror) bool { return m.URL == raw })
+	}
+	return contains(s.URL) || slices.ContainsFunc(s.Mirrors, func(m mirror) bool { return contains(m.URL) })
+}
+
+func (s *Source) addMirror(m mirror, hosts []string) {
+	if len(s.Mirrors) >= maxMirrors {
+		return
+	}
+	domain, label := m.domain(), strings.TrimSpace(m.Host)
+	rank := m.rank(hosts)
+	sameHost := func(v mirror) bool {
+		otherDomain := v.domain()
+		if strings.TrimPrefix(otherDomain, "www.") == strings.TrimPrefix(domain, "www.") {
+			return domain == otherDomain || !slices.Contains(hosts, domain) || !slices.Contains(hosts, otherDomain)
+		}
+		if other := v.rank(hosts); rank < len(hosts) && other < len(hosts) {
+			return rank == other
+		}
+		return label != "" && strings.EqualFold(strings.TrimSpace(v.Host), label)
+	}
+	if !sameHost(s.primary()) && !slices.ContainsFunc(s.Mirrors, sameHost) {
+		s.Mirrors = append(s.Mirrors, m)
+	}
+}
+
+func (a *App) rankHosts(rows []Source) {
+	var ranks map[string]int
+	if hosts := a.Config.PreferredHosts; len(hosts) > 0 {
+		ranks = make(map[string]int, len(rows))
+		for _, s := range rows {
+			ranks[s.ID] = s.primary().rank(hosts)
+		}
+	} else if len(rows) == 0 || rows[0].Published.IsZero() {
+		return
+	}
+	slices.SortStableFunc(rows, func(x, y Source) int {
+		if order := y.Published.Compare(x.Published); order != 0 {
+			return order
+		}
+		return ranks[x.ID] - ranks[y.ID]
+	})
+}
+
+type releaseKey struct {
+	name, imdb                                     string
+	size                                           int64
+	category, series, season, episode, movie, tmdb int
+}
+
+func (s Source) releaseKey() releaseKey {
+	return releaseKey{s.Filename, s.IMDB, s.Size, s.CategoryID(), s.SeriesID, s.Season, s.Episode, s.MovieID, s.TMDB}
+}
+
+// Group only within one search, after merging library title variants. Cached
+// rows and previously issued download links keep their original identities.
+func (a *App) hostResults(rows []Source) ([]Source, error) {
+	a.rankHosts(rows)
+	if !a.Config.HostFallbackEnabled {
+		return rows[:min(len(rows), 100)], nil
+	}
+	groups := make(map[releaseKey]int)
+	out := make([]Source, 0, min(len(rows), 100))
+	for _, s := range rows {
+		key := s.releaseKey()
+		if i, ok := groups[key]; ok {
+			out[i].addMirror(s.primary(), a.Config.PreferredHosts)
+		} else if len(out) < 100 {
+			groups[key] = len(out)
+			out = append(out, s)
+		}
+	}
+	for i, s := range out {
+		if len(s.Mirrors) > 0 {
+			saved, err := a.Store.SaveSource(s)
+			if err != nil {
+				return nil, errSaveResults
+			}
+			out[i] = saved
+		}
+	}
+	return out, nil
+}
+
+func (q *Queue) checkMirrors(ctx context.Context, id string, src Source) (Source, FileQuote, error) {
+	for i, m := range src.Mirrors {
+		if err := ctx.Err(); err != nil {
+			return Source{}, FileQuote{}, err
+		}
+		next := src
+		next.URL, next.Host = m.URL, m.Host
+		next.Mirrors = slices.Clone(src.Mirrors)
+		next.Mirrors[i] = src.primary()
+		quote, err := q.provider.Check(ctx, next)
+		if errors.Is(err, errFileUnavailable) {
+			continue
+		}
+		if err != nil {
+			return Source{}, FileQuote{}, err
+		}
+		// Pin the winning URL before any reservation. Server polling, retries
+		// and duplicate admission must agree even after a restart.
+		next, err = q.store.SaveSource(next)
+		if err != nil {
+			return Source{}, FileQuote{}, err
+		}
+		err = q.store.Mutate(id, func(j *Job) error {
+			if j.Status != "Downloading" || j.Archived || j.SourceID != src.ID || ctx.Err() != nil {
+				return errInterrupted
+			}
+			j.SourceID, j.EpisodeKey = next.ID, next.Key()
+			return nil
+		})
+		return next, quote, err
+	}
+	return Source{}, FileQuote{}, errFileUnavailable
+}

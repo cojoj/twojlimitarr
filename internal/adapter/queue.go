@@ -39,6 +39,7 @@ type Queue struct {
 	directory       string
 	enabled         bool
 	serverDownloads bool
+	hostFallback    bool
 	maxFileBytes    int64
 	dailyBytes      int64
 	limits          TransferLimits
@@ -116,6 +117,16 @@ func (q *Queue) recheck(ctx context.Context, id string, src *Source) error {
 	if err := q.eligible(ctx, matched); err != nil {
 		return err
 	}
+	if matched.releaseName() != src.releaseName() {
+		j, err := q.store.Job(id)
+		if err != nil || !validDownloadCategory(j.DownloadCategory()) || !safeName(matched.releaseName()) {
+			return errRadarrCheck
+		}
+		target := filepath.Join(j.DownloadCategory(), id, matched.releaseName())
+		if _, err := q.root.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+			return errors.New("cannot safely use the matched movie filename")
+		}
+	}
 	matched, err = q.store.SaveSource(matched)
 	if err != nil {
 		return errRadarrCheck
@@ -125,6 +136,7 @@ func (q *Queue) recheck(ctx context.Context, id string, src *Source) error {
 			return errInterrupted
 		}
 		j.SourceID, j.EpisodeKey = matched.ID, matched.Key()
+		j.Name = matched.jobName()
 		return nil
 	})
 	if err != nil {
@@ -233,7 +245,7 @@ func (q *Queue) Add(ctx context.Context, id string, paused bool, category string
 	if e := q.eligible(ctx, s); e != nil {
 		return "", e
 	}
-	if !safeName(s.Filename) || s.Size <= 0 {
+	if !safeName(s.Filename) || !safeName(s.releaseName()) || s.Size <= 0 {
 		return "", errors.New("invalid download file")
 	}
 	if q.maxFileBytes > 0 && s.Size > q.maxFileBytes {
@@ -277,10 +289,12 @@ func (q *Queue) Process(parent context.Context, id string) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	q.actionMu.Lock()
+	var firstAttempt bool
 	e := q.store.Mutate(id, func(j *Job) error {
 		if !j.runnable(q.now()) {
 			return errInterrupted
 		}
+		firstAttempt = j.Started.IsZero() && j.AttemptID == 0 && j.Downloaded == 0 && j.Validator == ""
 		j.Status = "Downloading"
 		j.RetryAt = 0
 		if j.Server == nil {
@@ -297,7 +311,7 @@ func (q *Queue) Process(parent context.Context, id string) {
 	q.activeID = id
 	q.cancel = cancel
 	q.actionMu.Unlock()
-	e = q.process(ctx, id)
+	e = q.process(ctx, id, firstAttempt)
 	q.actionMu.Lock()
 	defer q.actionMu.Unlock()
 	q.activeID = ""
@@ -371,7 +385,7 @@ type downloadError struct{ message string }
 
 func (e *downloadError) Error() string { return e.message }
 func fail(s string) error              { return &downloadError{s} }
-func (q *Queue) process(ctx context.Context, id string) error {
+func (q *Queue) process(ctx context.Context, id string, firstAttempt bool) error {
 	j, e := q.store.Job(id)
 	if e != nil {
 		return e
@@ -383,7 +397,7 @@ func (q *Queue) process(ctx context.Context, id string) error {
 	if err := q.eligible(ctx, s); err != nil {
 		return fail(err.Error())
 	}
-	if !safeName(s.Filename) {
+	if !safeName(s.Filename) || !safeName(s.releaseName()) {
 		return fail("invalid media filename")
 	}
 	if !validDownloadCategory(j.DownloadCategory()) {
@@ -393,18 +407,22 @@ func (q *Queue) process(ctx context.Context, id string) error {
 	if e = q.root.MkdirAll(folder, 0700); e != nil {
 		return e
 	}
-	target := filepath.Join(folder, s.Filename)
-	part := target + ".part"
+	target := filepath.Join(folder, s.releaseName())
+	// Keep the partial path stable if Radarr identifies a generic grab later.
+	part := filepath.Join(folder, s.Filename+".part")
 	if info, e := q.root.Lstat(target); e == nil {
 		if !info.Mode().IsRegular() || info.Size() != s.Size {
 			return fail("existing target is not the expected media file")
 		}
 		return q.validateFile(ctx, s, filepath.Join(q.directory, target))
+	} else if !errors.Is(e, os.ErrNotExist) {
+		return e
 	}
-	if info, e := q.root.Lstat(part); e == nil && !info.Mode().IsRegular() {
+	info, partErr := q.root.Lstat(part)
+	if partErr == nil && !info.Mode().IsRegular() {
 		return fail("partial download is not a regular file")
 	}
-	if info, e := q.root.Stat(part); e == nil && info.Size() == s.Size {
+	if partErr == nil && info.Size() == s.Size {
 		if e = q.validateFile(ctx, s, filepath.Join(q.directory, part)); e != nil {
 			return e
 		}
@@ -429,9 +447,9 @@ func (q *Queue) process(ctx context.Context, id string) error {
 	}
 	var raw string
 	if j.Server != nil {
-		raw, e = q.waitForServer(ctx, id, s, j.Server)
+		raw, e = q.waitForServer(ctx, id, &s, j.Server)
 	} else {
-		raw, e = q.resolve(ctx, id, s)
+		raw, e = q.resolve(ctx, id, &s, q.hostFallback && firstAttempt && errors.Is(partErr, os.ErrNotExist))
 	}
 	if e != nil {
 		return e
@@ -467,7 +485,7 @@ func (q *Queue) process(ctx context.Context, id string) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	return q.root.Rename(part, target)
+	return q.root.Rename(part, filepath.Join(folder, s.releaseName()))
 }
 func (q *Queue) preflight(j Job, s Source, part string) (int64, error) {
 	var offset int64

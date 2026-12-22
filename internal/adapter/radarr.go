@@ -134,8 +134,20 @@ func mergePolishTitles(movies, localized []movie) error {
 	return nil
 }
 
+func (m movie) bindFile(src *Source) bool {
+	name := m.releaseName(src.Filename)
+	if name == "" {
+		return false
+	}
+	m.bind(src)
+	if name != src.Filename {
+		src.ImportName = name
+	}
+	return true
+}
+
 func (m movie) matchesSource(src Source) bool {
-	return m.ID == src.MovieID && m.TMDB == src.TMDB && m.matchesFile(src.Filename)
+	return m.ID == src.MovieID && m.TMDB == src.TMDB && m.releaseName(src.Filename) == src.releaseName()
 }
 
 func (r *Radarr) eligible(ctx context.Context, src Source) error {
@@ -150,7 +162,7 @@ func (r *Radarr) eligible(ctx context.Context, src Source) error {
 	if !m.missing() {
 		return errMovieUnavailable
 	}
-	if !m.matchesFile(src.Filename) {
+	if !m.matchesSource(src) {
 		// The translation may arrive after an import or monitoring change.
 		latest, err := r.polishMovies(ctx, m.TMDB, 8<<20)
 		if err != nil || len(latest) != 1 || !latest[0].matchesSource(src) || (latest[0].MovieFileID == nil && latest[0].HasFile == nil) {
@@ -169,13 +181,14 @@ func (r *Radarr) identify(ctx context.Context, src Source) (Source, error) {
 		return src, errRadarrCheck
 	}
 	for _, m := range movies {
-		if !m.matchesFile(src.Filename) {
+		matched := src
+		if !m.bindFile(&matched) {
 			continue
 		}
 		if src.MovieID != 0 || m.ID <= 0 || m.TMDB <= 0 {
 			return src, errRadarrCheck
 		}
-		m.bind(&src)
+		src = matched
 	}
 	return src, nil
 }
