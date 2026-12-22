@@ -57,7 +57,7 @@ func TestRadarrConfiguration(t *testing.T) {
 		t.Setenv(name, strings.Repeat("fixture-", 8))
 		t.Setenv(name+"_FILE", "")
 	}
-	for _, name := range []string{"SONARR_URL", "SONARR_API_KEY", "SONARR_API_KEY_FILE", "RADARR_API_KEY", "RADARR_API_KEY_FILE"} {
+	for _, name := range []string{"TMDB_ACCESS_TOKEN", "TMDB_ACCESS_TOKEN_FILE", "SONARR_URL", "SONARR_API_KEY", "SONARR_API_KEY_FILE", "RADARR_API_KEY", "RADARR_API_KEY_FILE"} {
 		t.Setenv(name, "")
 	}
 	t.Setenv("RSS_ENABLED", "true")
@@ -423,7 +423,7 @@ func TestRadarrDiscovery(t *testing.T) {
 	if err := a.Discovery.Refresh(ctx, now.Add(15*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if again, err := a.Discovery.Releases(); err != nil || len(again) != 1 || p.searches.Load() != 1 {
+	if again, err := a.Discovery.Releases(); err != nil || len(again) != 1 || p.searches.Load() != 2 {
 		t.Fatal(again, err)
 	}
 	if _, err := a.Queue.Add(ctx, rows[0].ID, true, "movies"); err != nil {

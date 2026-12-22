@@ -86,18 +86,51 @@ type Job struct {
 	Server     *ServerTransfer `json:",omitempty"`
 }
 type Series struct {
-	ID              int    `json:"id"`
-	TVDB            int    `json:"tvdbId"`
-	Title           string `json:"title"`
-	Monitored       bool   `json:"monitored"`
-	AlternateTitles []struct {
+	ID            int    `json:"id"`
+	TVDB          int    `json:"tvdbId"`
+	TMDB          int    `json:"tmdbId"`
+	Title         string `json:"title"`
+	OriginalTitle string `json:"originalTitle"`
+	Translations  []struct {
+		Language struct {
+			ID   int    `json:"id"`
+			Name string `json:"name"`
+		} `json:"language"`
 		Title string `json:"title"`
-	} `json:"alternateTitles"`
+	} `json:"translations"`
+	Monitored       bool          `json:"monitored"`
+	AlternateTitles []seriesTitle `json:"alternateTitles"`
 }
 
-func (s Series) Titles() []string {
-	a := []string{s.Title}
+type seriesTitle struct {
+	Title       string `json:"title"`
+	Season      int    `json:"seasonNumber"`
+	SceneSeason int    `json:"sceneSeasonNumber"`
+}
+
+const anySeason = -1 // Season zero is reserved for specials.
+
+func (t seriesTitle) applies(season int) bool {
+	return season == anySeason || (t.Season <= 0 || t.Season == season) && (t.SceneSeason <= 0 || t.SceneSeason == season)
+}
+
+func (s Series) names() tvNames {
+	names := tvNames{Original: s.OriginalTitle}
+	for _, v := range s.Translations {
+		if (v.Language.ID == 12 || strings.EqualFold(v.Language.Name, "Polish")) && normalize(v.Title) != "" {
+			names.Polish = v.Title
+			break
+		}
+	}
+	return names
+}
+
+func (s Series) titles(season int, names tvNames) []string {
+	a := []string{s.Title, names.Polish, names.Original}
 	for _, v := range s.AlternateTitles {
+		if !v.applies(season) {
+			continue
+		}
 		a = append(a, v.Title)
 	}
 	return a
@@ -128,8 +161,8 @@ type Provider interface {
 }
 type Catalog interface {
 	Series(context.Context) ([]Series, error)
-	Missing(context.Context, Source) (bool, error)
-	Candidates(context.Context, time.Time, time.Time) ([]Candidate, error)
+	EpisodeMissing(context.Context, Source) (bool, error)
+	Candidates(context.Context, time.Time, time.Time) ([]Candidate, []Series, error)
 }
 
 func normalize(s string) string {

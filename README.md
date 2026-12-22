@@ -26,7 +26,7 @@ Copy [compose.yaml](compose.yaml) into an empty directory. The example assumes t
 ```yaml
 services:
   twojlimitarr:
-    image: ghcr.io/cojoj/twojlimitarr:0.4.0
+    image: ghcr.io/cojoj/twojlimitarr:0.5.0
     user: "1000:1000"
     read_only: true
     tmpfs:
@@ -119,7 +119,7 @@ docker run -d \
   -v "$PWD/downloads:/downloads" \
   -p 127.0.0.1:8486:8486 \
   --restart unless-stopped \
-  ghcr.io/cojoj/twojlimitarr:0.4.0
+  ghcr.io/cojoj/twojlimitarr:0.5.0
 ```
 
 ## Parameters
@@ -174,6 +174,7 @@ Two rules keep this working:
 | `DAILY_TRANSFER_LIMIT_GIB` | Limit the total transfer requested by this adapter per Warsaw calendar day. |
 | `MIN_TRANSFER_REMAINING_GIB` | Keep a reserve in the standard TwojLimit balance. |
 | `SONARR_URL`, `SONARR_API_KEY` | Let TwojLimitarr read your Sonarr library. Use Sonarr's address, such as `http://sonarr:8989`, and its API key. |
+| `TMDB_ACCESS_TOKEN` or `TMDB_ACCESS_TOKEN_FILE` | Optional TMDB API Read Access Token for Polish and original TV titles missing from Sonarr. |
 | `RADARR_URL`, `RADARR_API_KEY` | Let TwojLimitarr read your Radarr library. Use Radarr's address, such as `http://radarr:7878`, and its API key. |
 | `RSS_ENABLED`, `RSS_SINCE` | Offer missing episodes from Sonarr, missing movies from Radarr, or both. |
 | `FFPROBE_PATH` | Check downloaded media for the expected stream type and a positive duration. |
@@ -236,6 +237,17 @@ Add optional settings to the service environment. The three limits default to ze
 
 Free space is checked before requesting a download link. The daily budget is a conservative local estimate for this database. Failed resolutions, resumes and manual retries may each consume a full reservation. Transport retries sharing one URL use one reservation. Restoring an old backup can rewind the ledger. Other clients and provider pricing can affect your real balance.
 
+### Polish and original titles
+
+For library searches and RSS, TwojLimitarr searches the library title, Polish title and original title when available. It also tries Polish spellings without accents when space permits. A search for `Żółty Dom` can find `Zolty.Dom.2026.mkv`. Generic searches still use the text you enter.
+
+Each library search uses up to four distinct queries. Each uncached query counts toward the shared limit of 60 TwojLimit searches per minute. Results are combined and duplicate files removed before pagination. If TwojLimit returns an error, the search stops and keeps any matches already found.
+
+- **Movies** use Radarr's Polish translation and original title automatically. No TMDB credential is needed. A translation lookup failure leaves the main and original titles available. Generic movie grabs stop if the adapter cannot check the full library, including translations.
+- **TV** uses titles supplied by Sonarr, including season-appropriate aliases. Some Sonarr versions omit translations. To fill gaps, supply a separate [TMDB API Read Access Token](https://developer.themoviedb.org/docs/authentication-application) through `TMDB_ACCESS_TOKEN_FILE` or `TMDB_ACCESS_TOKEN` and recreate the container. Search by TVDB ID or a title Sonarr knows.
+
+Direct TMDB requests are off by default. When enabled, the adapter sends the selected show's TMDB ID to TMDB, checks the returned TVDB ID against Sonarr and caches verified names in memory for 24 hours. If the lookup fails or the IDs disagree, the adapter uses Sonarr's titles alone and waits a minute before trying that mapping again.
+
 ### Radarr library
 
 Title and year searches work without Radarr access. To enable movie ID searches, add `RADARR_URL` and `RADARR_API_KEY` (or `RADARR_API_KEY_FILE`) to the container environment. Use the base URL including any reverse proxy prefix, without `/api/v3`. Recreate the container, then test the Newznab indexer again with the Movies category (2000).
@@ -244,13 +256,15 @@ TwojLimitarr looks up IMDb and TMDB IDs in your Radarr library. Unknown, conflic
 
 Only monitored movies without a file qualify. This excludes quality upgrades. Matched releases share one queue entry per TMDB ID until archived. Before spending transfer, the adapter verifies that the movie is still missing, monitored and matches the filename.
 
-With Radarr configured, the adapter also checks generic movie grabs when queued and again before spending transfer. If a movie has since entered the library, the same rules apply. If another job already holds its TMDB ID or Radarr is unreachable, the generic job stops. Movies that still have no library match use the usual file-level duplicate check.
+With Radarr configured, the adapter also checks generic movie grabs when queued and again before spending transfer. If a movie has since entered the library, the same rules apply. If another job already holds its TMDB ID, Radarr is unreachable or the two library listings disagree on movie IDs, the generic job stops. Retry after Radarr finishes updating. Movies that still have no library match use the usual file-level duplicate check.
 
 ### Sonarr library
 
 Sonarr can search and download without `SONARR_URL` or `SONARR_API_KEY`. Setting both lets TwojLimitarr read that Sonarr library, match TV searches by title or TVDB ID, and check matched episodes before downloading. It rejects those episodes if the series or episode is unmonitored or the episode already has a file, including requests for quality upgrades.
 
-These checks apply only to results matched through the Sonarr library. Generic searches and title searches for shows outside that library do not get them. An unknown TVDB ID needs a title query to fall back to a plain search.
+For managed episodes, the filename must identify one series for that season, even in a TVDB search. The adapter checks Sonarr titles and verified translations in its cache. A known alias used for the wrong season returns no results. RSS refreshes, queue admission and the final check before spending transfer all revalidate the filename against the library.
+
+Generic searches and title searches for shows outside the library do not get these checks. An unknown TVDB ID can fall back to plain search only with a title outside the library.
 
 ### RSS discovery
 
@@ -308,7 +322,7 @@ SQLite may need temporary files during a migration. If you use an older Compose 
 
 If startup fails with `disk I/O error (6410)`, check that `/tmp` is writable. The example allows up to 64 MiB. Increase it if your database needs more space.
 
-Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.4.0`, then run:
+Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.5.0`, then run:
 
 ```sh
 docker compose pull
@@ -317,7 +331,7 @@ docker compose up -d --wait
 
 `latest` follows tested releases. The `main` tag only updates during private development. To follow releases automatically, use `:latest` and configure your container manager to pull and recreate the container when the image changes.
 
-Versions 0.3.0 through 0.4.0 use schema 4, even with transfer limits disabled. Enabling Radarr also applies the pre-download library check to movies already in the queue. Earlier versions cannot enforce Radarr checks on jobs queued by 0.4.0.
+Versions 0.3.0 through 0.5.0 use schema 4, even with transfer limits disabled. Enabling Radarr also applies the pre-download library check to movies already in the queue. Versions before 0.4.0 cannot enforce Radarr checks.
 
 When upgrading from 0.1.1, rotate the admin key to invalidate old result URLs that contained it, update your clients and repeat pending searches. Old tickets no longer work. New result links and tickets expire after one hour. Already queued jobs do not depend on these tickets.
 
@@ -338,3 +352,7 @@ To roll back, stop the container, restore the pre-upgrade copy of `state` and st
 Read [SECURITY.md](SECURITY.md) before sharing diagnostics. See [CONTRIBUTING.md](CONTRIBUTING.md) for building, testing and releases. The code is [MIT](LICENSE). Dependencies keep their [own notices](THIRD_PARTY_NOTICES.md).
 
 This is an independent project, not affiliated with TwojLimit, Prowlarr, Sonarr, Radarr or SABnzbd. Use your own account and files you are authorized to access.
+
+[<img src="https://www.themoviedb.org/assets/v4/logos/v2/blue_short-8e7b30f73a4020692ccca9c88bafe5dcb6f8a62a4c6bc55cd9ba82bb2cd95f6c.svg" alt="TMDB" width="100">](https://www.themoviedb.org/)
+
+This product uses the TMDB API but is not endorsed or certified by TMDB.

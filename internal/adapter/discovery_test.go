@@ -45,11 +45,11 @@ func (c *retryCatalog) setError(err error) {
 	c.failure = err
 }
 
-func (c *retryCatalog) Candidates(ctx context.Context, since, now time.Time) ([]Candidate, error) {
+func (c *retryCatalog) Candidates(ctx context.Context, since, now time.Time) ([]Candidate, []Series, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.failure != nil {
-		return nil, c.failure
+		return nil, nil, c.failure
 	}
 	return c.fakeCatalog.Candidates(ctx, since, now)
 }

@@ -262,7 +262,7 @@ func TestSecurityConfig(t *testing.T) {
 		t.Setenv(key+"_FILE", "")
 		t.Setenv(key, strings.Repeat(key, 4))
 	}
-	for _, key := range []string{"SONARR_URL", "SONARR_API_KEY", "SONARR_API_KEY_FILE", "RADARR_URL", "RADARR_API_KEY", "RADARR_API_KEY_FILE", "RSS_ENABLED", "RETENTION_DAYS", "DETAILED_LOGS", "ALLOW_DOWNLOAD_DELETE", "MAX_FILE_BYTES", "MAX_QUEUE_SIZE", "DAILY_TRANSFER_BYTES"} {
+	for _, key := range []string{"TMDB_ACCESS_TOKEN", "TMDB_ACCESS_TOKEN_FILE", "SONARR_URL", "SONARR_API_KEY", "SONARR_API_KEY_FILE", "RADARR_URL", "RADARR_API_KEY", "RADARR_API_KEY_FILE", "RSS_ENABLED", "RETENTION_DAYS", "DETAILED_LOGS", "ALLOW_DOWNLOAD_DELETE", "MAX_FILE_BYTES", "MAX_QUEUE_SIZE", "DAILY_TRANSFER_BYTES"} {
 		t.Setenv(key, "")
 	}
 	if c, e := LoadConfig(); e != nil || c.SearchKey == "" || c.DownloadKey == "" || c.DetailedLogs || c.AllowDownloadDelete || c.Retention != 30*24*time.Hour {

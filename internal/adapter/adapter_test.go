@@ -59,10 +59,12 @@ type fakeCatalog struct {
 	candidates []Candidate
 }
 
-func (c *fakeCatalog) Series(context.Context) ([]Series, error)      { return c.shows, c.err }
-func (c *fakeCatalog) Missing(context.Context, Source) (bool, error) { return !c.exists.Load(), c.err }
-func (c *fakeCatalog) Candidates(context.Context, time.Time, time.Time) ([]Candidate, error) {
-	return c.candidates, c.err
+func (c *fakeCatalog) Series(context.Context) ([]Series, error) { return c.shows, c.err }
+func (c *fakeCatalog) EpisodeMissing(context.Context, Source) (bool, error) {
+	return !c.exists.Load(), c.err
+}
+func (c *fakeCatalog) Candidates(context.Context, time.Time, time.Time) ([]Candidate, []Series, error) {
+	return c.candidates, c.shows, c.err
 }
 
 type roundTrip func(*http.Request) (*http.Response, error)
@@ -144,7 +146,7 @@ func TestSearchMatchesOnlyExactSeriesAndEpisode(t *testing.T) {
 	if e != nil || len(rows) != 1 || rows[0].ID != s.ID {
 		t.Fatal(rows, e)
 	}
-	if p.searches.Load() != 1 || p.resolves.Load() != 0 {
+	if p.searches.Load() != 2 || p.resolves.Load() != 0 {
 		t.Fatal("search has side effects or failed to cache")
 	}
 	jobs, _ := a.Store.Jobs()
@@ -170,9 +172,9 @@ func TestSearchCacheExpiryAndCatalogIdentity(t *testing.T) {
 					t.Fatalf("general/managed search isolation: %v %v", rows, err)
 				}
 			}
-			want := int32(2)
+			want := int32(3)
 			if pass == 2 {
-				want = 4
+				want = 6
 			}
 			if p.searches.Load() != want {
 				t.Fatalf("pass %d: provider calls %d, want %d", pass, p.searches.Load(), want)
@@ -574,7 +576,7 @@ func TestDiscoveryCutoffPersistenceAndFailure(t *testing.T) {
 	if e = d.Refresh(context.Background(), now.Add(15*time.Minute)); e != nil {
 		t.Fatal(e)
 	}
-	if p.searches.Load() != 1 || p.resolves.Load() != 0 {
+	if p.searches.Load() != 2 || p.resolves.Load() != 0 {
 		t.Fatal("discovery repeated search or generated download")
 	}
 	r, _ = d.Releases()
@@ -613,7 +615,7 @@ func TestDiscoveryFairnessAndLimit(t *testing.T) {
 		c.candidates = append(c.candidates, Candidate{Source: Source{SeriesID: 1, Season: 1, Episode: ep}, show: c.shows[0]})
 	}
 	d := NewDiscovery(a, now.Add(-time.Hour))
-	for i, want := range []int32{10, 20, 21} {
+	for i, want := range []int32{20, 40, 42} {
 		if e := d.Refresh(context.Background(), now.Add(time.Duration(i)*15*time.Minute)); e != nil {
 			t.Fatal(e)
 		}
@@ -722,7 +724,7 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 		t.Setenv(k, strings.Repeat("fixture-", 8))
 		t.Setenv(k+"_FILE", "")
 	}
-	for _, k := range []string{"DOWNLOADS_ENABLED", "RSS_ENABLED", "RSS_SINCE", "LISTEN_ADDR", "PUBLIC_URL", "SONARR_URL", "RADARR_URL", "RADARR_API_KEY", "RADARR_API_KEY_FILE", "STATE_PATH", "DOWNLOAD_DIR"} {
+	for _, k := range []string{"DOWNLOADS_ENABLED", "RSS_ENABLED", "RSS_SINCE", "LISTEN_ADDR", "PUBLIC_URL", "TMDB_ACCESS_TOKEN", "TMDB_ACCESS_TOKEN_FILE", "SONARR_URL", "RADARR_URL", "RADARR_API_KEY", "RADARR_API_KEY_FILE", "STATE_PATH", "DOWNLOAD_DIR"} {
 		t.Setenv(k, "")
 	}
 	t.Setenv("SONARR_URL", "http://127.0.0.1:8989")

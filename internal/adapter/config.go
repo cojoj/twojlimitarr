@@ -16,6 +16,7 @@ type Config struct {
 	Listen, PublicURL, StatePath, DownloadDir, FFprobe string
 	Username, Password, APIKey                         string
 	SonarrURL, SonarrKey, RadarrURL, RadarrKey         string
+	TMDBToken                                          string
 	SearchKey, DownloadKey                             string
 	AllowDownloadDelete, DetailedLogs                  bool
 	MaxFileBytes, DailyBytes, MaxQueue                 int64
@@ -87,6 +88,18 @@ func LoadConfig() (Config, error) {
 	}
 	if c.AllowDownloadDelete, err = flag("ALLOW_DOWNLOAD_DELETE"); err != nil {
 		return c, err
+	}
+	if os.Getenv("TMDB_ACCESS_TOKEN") != "" || os.Getenv("TMDB_ACCESS_TOKEN_FILE") != "" {
+		if c.SonarrURL == "" {
+			return c, errors.New("TMDB_ACCESS_TOKEN requires SONARR_URL")
+		}
+		c.TMDBToken, err = secret("TMDB_ACCESS_TOKEN")
+		if err != nil {
+			return c, err
+		}
+		if keys[c.TMDBToken] || c.TMDBToken == c.Password || strings.ContainsAny(c.TMDBToken, " \r\n\t") {
+			return c, errors.New("use a separate TMDB access token")
+		}
 	}
 	if c.DetailedLogs, err = flag("DETAILED_LOGS"); err != nil {
 		return c, err

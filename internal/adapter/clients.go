@@ -54,6 +54,10 @@ func requestJSONLimit(ctx context.Context, client *http.Client, method, target s
 	if key != "" {
 		req.Header.Set("X-Api-Key", key)
 	}
+	return doJSON(client, req, out, limit)
+}
+
+func doJSON(client *http.Client, req *http.Request, out any, limit int64) error {
 	resp, e := client.Do(req)
 	if e != nil {
 		var dns *net.DNSError
@@ -384,14 +388,7 @@ type episode struct {
 	AirDate   string `json:"airDateUtc"`
 }
 
-func (s *Sonarr) Missing(ctx context.Context, src Source) (bool, error) {
-	var show Series
-	if e := s.get(ctx, "series/"+strconv.Itoa(src.SeriesID), &show); e != nil {
-		return false, e
-	}
-	if !show.Monitored {
-		return false, nil
-	}
+func (s *Sonarr) EpisodeMissing(ctx context.Context, src Source) (bool, error) {
 	var eps []episode
 	if e := s.get(ctx, "episode?seriesId="+strconv.Itoa(src.SeriesID), &eps); e != nil {
 		return false, e
@@ -399,17 +396,17 @@ func (s *Sonarr) Missing(ctx context.Context, src Source) (bool, error) {
 	count := 0
 	missing := false
 	for _, v := range eps {
-		if v.Season == src.Season && v.Episode == src.Episode {
+		if v.SeriesID == src.SeriesID && v.Season == src.Season && v.Episode == src.Episode {
 			count++
 			missing = v.Monitored && !v.HasFile
 		}
 	}
 	return count == 1 && missing, nil
 }
-func (s *Sonarr) Candidates(ctx context.Context, since, now time.Time) ([]Candidate, error) {
+func (s *Sonarr) Candidates(ctx context.Context, since, now time.Time) ([]Candidate, []Series, error) {
 	shows, e := s.Series(ctx)
 	if e != nil {
-		return nil, e
+		return nil, nil, e
 	}
 	lookup := map[int]Series{}
 	for _, v := range shows {
@@ -420,7 +417,7 @@ func (s *Sonarr) Candidates(ctx context.Context, since, now time.Time) ([]Candid
 	q := url.Values{"start": {since.Format(time.RFC3339)}, "end": {now.Format(time.RFC3339)}, "includeUnmonitored": {"false"}}
 	var eps []episode
 	if e = s.get(ctx, "calendar?"+q.Encode(), &eps); e != nil {
-		return nil, e
+		return nil, nil, e
 	}
 	out := []Candidate{}
 	seen := map[string]bool{}
@@ -436,5 +433,5 @@ func (s *Sonarr) Candidates(ctx context.Context, since, now time.Time) ([]Candid
 			seen[c.Key()] = true
 		}
 	}
-	return out, nil
+	return out, shows, nil
 }

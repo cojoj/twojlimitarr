@@ -193,6 +193,8 @@ func TestCombinedReservationRollback(t *testing.T) {
 }
 
 func TestTransferSettings(t *testing.T) {
+	t.Setenv("TMDB_ACCESS_TOKEN", "")
+	t.Setenv("TMDB_ACCESS_TOKEN_FILE", "")
 	for _, key := range []string{"TWOJLIMIT_USERNAME", "TWOJLIMIT_PASSWORD", "ADAPTER_API_KEY"} {
 		t.Setenv(key, strings.Repeat("fixture-", 8))
 	}

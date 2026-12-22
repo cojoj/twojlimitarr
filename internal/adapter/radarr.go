@@ -28,6 +28,7 @@ type movie struct {
 	IMDB            string `json:"imdbId"`
 	Title           string `json:"title"`
 	OriginalTitle   string `json:"originalTitle"`
+	PolishTitle     string `json:"-"`
 	AlternateTitles []struct {
 		Title string `json:"title"`
 	} `json:"alternateTitles"`
@@ -57,7 +58,7 @@ func (m movie) bind(s *Source) {
 	}
 }
 
-func (r *Radarr) movies(ctx context.Context, tmdb int) ([]movie, error) {
+func (r *Radarr) movies(ctx context.Context, tmdb int, requirePolish bool) ([]movie, error) {
 	target := r.base
 	limit := int64(8 << 20)
 	if tmdb > 0 {
@@ -79,7 +80,58 @@ func (r *Radarr) movies(ctx context.Context, tmdb int) ([]movie, error) {
 	if movies == nil {
 		return nil, errors.New("invalid upstream response")
 	}
+	if len(movies) != 0 || requirePolish {
+		localized, err := r.polishMovies(ctx, tmdb, limit)
+		if err == nil {
+			err = mergePolishTitles(movies, localized)
+		}
+		if err != nil && requirePolish {
+			return nil, err
+		}
+	}
 	return movies, nil
+}
+
+// Radarr's alternate titles have no language tags.
+func (r *Radarr) polishMovies(ctx context.Context, tmdb int, limit int64) ([]movie, error) {
+	target := r.base + "?languageId=12"
+	if tmdb > 0 {
+		target += "&tmdbId=" + strconv.Itoa(tmdb)
+	}
+	var localized []movie
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := requestJSONLimit(ctx, r.client, http.MethodGet, target, nil, r.key, &localized, limit); err != nil {
+		return nil, err
+	}
+	return localized, nil
+}
+
+// A generic grab may spend transfer only after both snapshots agree on
+// library membership. Radarr can return the two lists in different orders.
+func mergePolishTitles(movies, localized []movie) error {
+	if localized == nil || len(movies) != len(localized) {
+		return errRadarrCheck
+	}
+	byID := make(map[int]int, len(localized))
+	seenTMDB := make(map[int]bool, len(movies))
+	for i, m := range localized {
+		if _, exists := byID[m.ID]; exists || m.ID <= 0 || m.TMDB <= 0 || strings.TrimSpace(m.Title) == "" {
+			return errRadarrCheck
+		}
+		byID[m.ID] = i
+	}
+	for _, m := range movies {
+		i, ok := byID[m.ID]
+		if !ok || localized[i].TMDB != m.TMDB || seenTMDB[m.TMDB] {
+			return errRadarrCheck
+		}
+		seenTMDB[m.TMDB] = true
+	}
+	for i, m := range movies {
+		movies[i].PolishTitle = localized[byID[m.ID]].Title
+	}
+	return nil
 }
 
 func (m movie) matchesSource(src Source) bool {
@@ -92,17 +144,27 @@ func (r *Radarr) eligible(ctx context.Context, src Source) error {
 	}
 	var m movie
 	err := requestJSON(ctx, r.client, http.MethodGet, r.base+"/"+strconv.Itoa(src.MovieID), nil, r.key, &m)
-	if err != nil || !m.matchesSource(src) || (m.MovieFileID == nil && m.HasFile == nil) {
+	if err != nil || m.ID != src.MovieID || m.TMDB != src.TMDB || (m.MovieFileID == nil && m.HasFile == nil) {
 		return errRadarrCheck
 	}
 	if !m.missing() {
 		return errMovieUnavailable
 	}
+	if !m.matchesFile(src.Filename) {
+		// The translation may arrive after an import or monitoring change.
+		latest, err := r.polishMovies(ctx, m.TMDB, 8<<20)
+		if err != nil || len(latest) != 1 || !latest[0].matchesSource(src) || (latest[0].MovieFileID == nil && latest[0].HasFile == nil) {
+			return errRadarrCheck
+		}
+		if !latest[0].missing() {
+			return errMovieUnavailable
+		}
+	}
 	return nil
 }
 
 func (r *Radarr) identify(ctx context.Context, src Source) (Source, error) {
-	movies, err := r.movies(ctx, 0)
+	movies, err := r.movies(ctx, 0, true)
 	if err != nil {
 		return src, errRadarrCheck
 	}
@@ -119,7 +181,7 @@ func (r *Radarr) identify(ctx context.Context, src Source) (Source, error) {
 }
 
 func (r *Radarr) candidates(ctx context.Context, since, now time.Time) ([]Candidate, error) {
-	movies, err := r.movies(ctx, 0)
+	movies, err := r.movies(ctx, 0, false)
 	if err != nil {
 		return nil, err
 	}

@@ -1,6 +1,6 @@
 services:
   twojlimitarr:
-    image: ghcr.io/cojoj/twojlimitarr:0.4.0
+    image: ghcr.io/cojoj/twojlimitarr:0.5.0
     user: "1000:1000"
     read_only: true
     tmpfs:

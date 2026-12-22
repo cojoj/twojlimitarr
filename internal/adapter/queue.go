@@ -26,12 +26,15 @@ import (
 
 var errInterrupted = errors.New("job interrupted")
 var errTransport = errors.New("download transport failed")
+var errSonarrCheck = errors.New("Sonarr eligibility check failed")
+var errEpisodeUnavailable = errors.New("episode is unmonitored or already exists in Sonarr")
 var rangePattern = regexp.MustCompile(`^bytes ([0-9]+)-([0-9]+)/([0-9]+)$`)
 
 type Queue struct {
 	store           *Store
 	provider        Provider
 	catalog         Catalog
+	tvTitles        *tvTranslations
 	radarr          *Radarr
 	directory       string
 	enabled         bool
@@ -139,14 +142,40 @@ func (q *Queue) eligible(ctx context.Context, src Source) error {
 		return nil
 	}
 	if q.catalog == nil {
-		return errors.New("Sonarr eligibility check failed")
+		return errSonarrCheck
 	}
-	ok, err := q.catalog.Missing(ctx, src)
+	shows, err := q.catalog.Series(ctx)
 	if err != nil {
-		return errors.New("Sonarr eligibility check failed")
+		return errSonarrCheck
+	}
+	var show *Series
+	for i := range shows {
+		if shows[i].ID == src.SeriesID {
+			if show != nil {
+				return errSonarrCheck
+			}
+			show = &shows[i]
+		}
+	}
+	if show == nil {
+		return errSonarrCheck
+	}
+	if !show.Monitored {
+		return errEpisodeUnavailable
+	}
+	index := indexTV(shows, q.tvTitles)
+	if !index.matches(src) {
+		index.enrich(ctx, *show, q.tvTitles)
+		if !index.matches(src) {
+			return errSonarrCheck
+		}
+	}
+	ok, err := q.catalog.EpisodeMissing(ctx, src)
+	if err != nil {
+		return errSonarrCheck
 	}
 	if !ok {
-		return errors.New("episode is unmonitored or already exists in Sonarr")
+		return errEpisodeUnavailable
 	}
 	return nil
 }

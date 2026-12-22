@@ -42,7 +42,7 @@ func (m movie) matchesTitle(title string) bool {
 	if title == "" {
 		return false
 	}
-	if title == normalize(m.Title) || title == normalize(m.OriginalTitle) {
+	if title == normalize(m.Title) || title == normalize(m.OriginalTitle) || title == normalize(m.PolishTitle) {
 		return true
 	}
 	for _, alt := range m.AlternateTitles {
@@ -86,7 +86,7 @@ func (a *App) searchRadarr(ctx context.Context, p url.Values) ([]Source, error) 
 		}
 	}
 	normalized := normalize(title)
-	movies, err := a.radarr.movies(ctx, id)
+	movies, err := a.radarr.movies(ctx, id, false)
 	if err != nil {
 		return nil, err
 	}
@@ -113,9 +113,7 @@ func (a *App) searchRadarr(ctx context.Context, p url.Values) ([]Source, error) 
 	if found == nil || !found.missing() || !found.searchable() {
 		return []Source{}, nil
 	}
-	// Radarr may retry an ID search with a translated title. Preserve that
-	// keyword so the provider can find releases under the other name.
-	if byID || normalized == normalize(found.Title) {
+	if !found.matchesTitle(normalized) || normalized == normalize(found.Title) {
 		title = found.Title
 	}
 	if year == 0 {
@@ -125,9 +123,9 @@ func (a *App) searchRadarr(ctx context.Context, p url.Values) ([]Source, error) 
 }
 
 func (a *App) searchMovie(ctx context.Context, m *movie, title string, year int) ([]Source, error) {
-	query := title + " " + strconv.Itoa(year)
-	key := fmt.Sprintf("movie:%d:%d:%s:%s", m.ID, m.TMDB, m.IMDB, query)
-	return a.search(ctx, key, query, func(src *Source) bool {
+	titles := []string{title, m.Title, m.PolishTitle, m.OriginalTitle}
+	key := fmt.Sprintf("movie:%d:%d:%s:", m.ID, m.TMDB, m.IMDB)
+	return a.searchTitles(ctx, key, titles, " "+strconv.Itoa(year), func(src *Source) bool {
 		if src.CategoryID() != 2000 || !m.matchesFile(src.Filename) {
 			return false
 		}

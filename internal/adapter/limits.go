@@ -117,7 +117,7 @@ func (q *Queue) resolve(ctx context.Context, id string, src Source) (string, err
 	var attempt int64
 	var reservationErr error
 	reserve := func() error {
-		if src.MovieID != 0 || q.unmatchedMovie(src) {
+		if src.SeriesID != 0 || src.MovieID != 0 || q.unmatchedMovie(src) {
 			if e := q.recheck(ctx, id, &src); e != nil {
 				reservationErr = fail(e.Error())
 				return reservationErr
