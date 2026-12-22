@@ -31,6 +31,7 @@ var errEpisodeUnavailable = errors.New("episode is unmonitored or already exists
 var rangePattern = regexp.MustCompile(`^bytes ([0-9]+)-([0-9]+)/([0-9]+)$`)
 
 type Queue struct {
+	Webhooks        *Webhooks
 	store           *Store
 	provider        Provider
 	catalog         Catalog
@@ -296,6 +297,7 @@ func (q *Queue) Process(parent context.Context, id string) {
 		}
 		firstAttempt = j.Started.IsZero() && j.AttemptID == 0 && j.Downloaded == 0 && j.Validator == ""
 		j.Status = "Downloading"
+		j.RecoveryPending = false
 		j.RetryAt = 0
 		if j.Server == nil {
 			j.AttemptID = 0
@@ -316,12 +318,13 @@ func (q *Queue) Process(parent context.Context, id string) {
 	defer q.actionMu.Unlock()
 	q.activeID = ""
 	q.cancel = nil
-	_ = q.store.Mutate(id, func(j *Job) error {
+	var failure string
+	saveErr := q.store.Mutate(id, func(j *Job) error {
 		if j.Status != "Downloading" {
 			return nil
 		}
 		if ctx.Err() != nil {
-			return q.store.recoverDownload(j)
+			return q.store.recoverDownload(j, q.Webhooks != nil)
 		}
 		var pause *dailyPause
 		if errors.As(e, &pause) {
@@ -333,6 +336,7 @@ func (q *Queue) Process(parent context.Context, id string) {
 		if e != nil {
 			j.Status = "Failed"
 			j.Error = safeDownloadError(e)
+			failure = j.Error
 			log.Printf("job %s failed and stays paused until retried: %s", id, j.Error)
 		} else {
 			j.Status = "Completed"
@@ -341,6 +345,9 @@ func (q *Queue) Process(parent context.Context, id string) {
 		}
 		return nil
 	})
+	if saveErr == nil && failure != "" {
+		q.Webhooks.notify(webhookEvent{Event: "download.failed", Message: failure, JobID: id})
+	}
 	j, err := q.store.Job(id)
 	if err == nil && j.Status == "Deleted" && j.DeleteData {
 		_ = q.removeFiles(id)

@@ -100,6 +100,8 @@ type Job struct {
 	RetryAt    int64           `json:",omitempty"`
 	AttemptID  int64           `json:",omitempty"`
 	Server     *ServerTransfer `json:",omitempty"`
+
+	RecoveryPending bool `json:",omitempty"`
 }
 type Series struct {
 	ID            int    `json:"id"`

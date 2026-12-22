@@ -26,6 +26,7 @@ type Store struct {
 	lockFile   *os.File
 	closeOnce  sync.Once
 	closeError error
+	recoveries []string
 }
 
 func OpenStore(path string) (*Store, error) {
@@ -89,15 +90,21 @@ func OpenStore(path string) (*Store, error) {
 	}
 	for _, j := range jobs {
 		if j.Status == "Downloading" {
-			if err = s.Mutate(j.ID, s.recoverDownload); err != nil {
+			if err = s.recoverDownload(&j, true); err != nil {
 				return fail(err)
 			}
+			if err = writeJob(s.db, j); err != nil {
+				return fail(err)
+			}
+		}
+		if j.RecoveryPending {
+			s.recoveries = append(s.recoveries, j.ID)
 		}
 	}
 	keepLock = true
 	return s, nil
 }
-func (s *Store) recoverDownload(j *Job) error {
+func (s *Store) recoverDownload(j *Job, notify bool) error {
 	// A server job can resume by polling without making another paid request.
 	if j.Server != nil || j.AttemptID == 0 {
 		j.Status = "Queued"
@@ -109,12 +116,34 @@ func (s *Store) recoverDownload(j *Job) error {
 		return err
 	}
 	j.Status = "Failed"
+	j.RecoveryPending = notify
 	j.Error = "transfer charge uncertain; check TwojLimit before retrying"
 	if accepted != 0 {
 		j.Error = "download interrupted after acceptance; check TwojLimit before retrying"
 	}
 	return nil
 }
+
+// Claim only new interruptions after startup succeeds. Historical failures
+// must not generate another alert on every restart.
+func (s *Store) NotifyRecovered(h *Webhooks) error {
+	for _, id := range s.recoveries {
+		var notify bool
+		if err := s.Mutate(id, func(j *Job) error {
+			notify = j.RecoveryPending && j.Status == "Failed" && !j.Archived
+			j.RecoveryPending = false
+			return nil
+		}); err != nil {
+			return err
+		}
+		if notify {
+			h.notify(webhookEvent{Event: "download.failed", JobID: id, Message: "Download interrupted. Check TwojLimit before retrying."})
+		}
+	}
+	s.recoveries = nil
+	return nil
+}
+
 func (s *Store) Close() error {
 	s.closeOnce.Do(func() { s.closeError = s.db.Close(); _ = s.lockFile.Close() })
 	return s.closeError

@@ -17,6 +17,8 @@ type Config struct {
 	Username, Password, APIKey                         string
 	SonarrURL, SonarrKey, RadarrURL, RadarrKey         string
 	TMDBToken                                          string
+	WebhookURL, WebhookToken                           string
+	WebhookLowBalance                                  int64
 	SearchKey, DownloadKey                             string
 	AllowDownloadDelete, DetailedLogs                  bool
 	MaxFileBytes, DailyBytes, MaxQueue                 int64
@@ -103,6 +105,9 @@ func LoadConfig() (Config, error) {
 			return c, errors.New("use a separate TMDB access token")
 		}
 	}
+	if err = c.loadWebhooks(keys); err != nil {
+		return c, err
+	}
 	if c.DetailedLogs, err = flag("DETAILED_LOGS"); err != nil {
 		return c, err
 	}
@@ -185,6 +190,45 @@ func LoadConfig() (Config, error) {
 	c.DownloadDir, err = filepath.Abs(c.DownloadDir)
 	return c, err
 }
+
+func (c *Config) loadWebhooks(keys map[string]bool) error {
+	var err error
+	c.WebhookLowBalance, err = transferSetting("WEBHOOK_LOW_BALANCE_GIB")
+	if err != nil {
+		return err
+	}
+	tokenSet := os.Getenv("WEBHOOK_TOKEN") != "" || os.Getenv("WEBHOOK_TOKEN_FILE") != ""
+	if os.Getenv("WEBHOOK_URL") == "" && os.Getenv("WEBHOOK_URL_FILE") == "" {
+		if tokenSet || c.WebhookLowBalance > 0 {
+			return errors.New("webhook settings require WEBHOOK_URL or WEBHOOK_URL_FILE")
+		}
+		return nil
+	}
+	c.WebhookURL, err = secret("WEBHOOK_URL")
+	if err != nil {
+		return err
+	}
+	u, err := url.Parse(c.WebhookURL)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || strings.ContainsAny(c.WebhookURL, "# \r\n\t") || strings.HasSuffix(u.Host, ":") {
+		return errors.New("invalid WEBHOOK_URL")
+	}
+	if u.Port() != "" {
+		if port, err := strconv.ParseUint(u.Port(), 10, 16); err != nil || port == 0 {
+			return errors.New("invalid WEBHOOK_URL port")
+		}
+	}
+	if tokenSet {
+		c.WebhookToken, err = secret("WEBHOOK_TOKEN")
+		if err != nil {
+			return err
+		}
+		if keys[c.WebhookToken] || c.WebhookToken == c.Password || c.WebhookToken == c.TMDBToken || strings.IndexFunc(c.WebhookToken, func(r rune) bool { return r < '!' || r > '~' }) >= 0 {
+			return errors.New("use a separate WEBHOOK_TOKEN with printable ASCII and no spaces")
+		}
+	}
+	return nil
+}
+
 func env(k, d string) string {
 	if v := os.Getenv(k); v != "" {
 		return v

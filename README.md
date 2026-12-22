@@ -26,7 +26,7 @@ Copy [compose.yaml](compose.yaml) into an empty directory. The example assumes t
 ```yaml
 services:
   twojlimitarr:
-    image: ghcr.io/cojoj/twojlimitarr:0.6.0
+    image: ghcr.io/cojoj/twojlimitarr:0.7.0
     user: "1000:1000"
     read_only: true
     tmpfs:
@@ -119,7 +119,7 @@ docker run -d \
   -v "$PWD/downloads:/downloads" \
   -p 127.0.0.1:8486:8486 \
   --restart unless-stopped \
-  ghcr.io/cojoj/twojlimitarr:0.6.0
+  ghcr.io/cojoj/twojlimitarr:0.7.0
 ```
 
 ## Parameters
@@ -175,6 +175,9 @@ Two rules keep this working:
 | `SERVER_DOWNLOADS_ENABLED` | Allow TwojLimit to store a temporary copy for files flagged for [server download](#server-downloads). Off by default. |
 | `DAILY_TRANSFER_LIMIT_GIB` | Limit the total transfer requested by this adapter per Warsaw calendar day. |
 | `MIN_TRANSFER_REMAINING_GIB` | Keep a reserve in the standard TwojLimit balance. |
+| `WEBHOOK_URL` or `WEBHOOK_URL_FILE` | Send [webhook notifications](#webhook-notifications) to one trusted HTTP or HTTPS endpoint. Off by default. |
+| `WEBHOOK_TOKEN` or `WEBHOOK_TOKEN_FILE` | Optional dedicated bearer token for the webhook receiver. |
+| `WEBHOOK_LOW_BALANCE_GIB` | Also notify when the standard balance falls to or below this positive GiB amount. |
 | `SONARR_URL`, `SONARR_API_KEY` | Let TwojLimitarr read your Sonarr library. Use Sonarr's address, such as `http://sonarr:8989`, and its API key. |
 | `TMDB_ACCESS_TOKEN` or `TMDB_ACCESS_TOKEN_FILE` | Optional TMDB API Read Access Token for Polish and original TV titles missing from Sonarr. |
 | `RADARR_URL`, `RADARR_API_KEY` | Let TwojLimitarr read your Radarr library. Use Radarr's address, such as `http://radarr:7878`, and its API key. |
@@ -238,6 +241,45 @@ Choose one daily limit. `DAILY_TRANSFER_LIMIT_GIB` uses quoted charges and Warsa
 - An interrupted or unsuccessful request may already have consumed transfer. Its quote still counts. Check your TwojLimit account before retrying. A new download request gets a fresh quote. Retrying the same direct link uses the original reservation.
 - Restart recovery works even with limits off. The adapter records each direct request just before sending it. An interruption before that point returns the job to the queue. After that point, the job stays paused for review. Check your account before retrying. A server job can resume polling without requesting another charge.
 - With a daily limit, the adapter waits out the final 30 seconds before the reset so the download request has time to connect. Waiting jobs retry automatically after midnight with a fresh quote.
+
+### Webhook notifications
+
+Set `WEBHOOK_URL_FILE` to the path of a read-only secret containing the full receiver URL. Use a receiver that accepts JSON POSTs, such as n8n. Use the final URL directly because redirects are blocked. To authenticate requests, supply a separate token without the `Bearer ` prefix. TwojLimitarr sends it as `Authorization: Bearer <token>`.
+
+For example, with both secrets mounted inside the container, add these environment settings and recreate the container. Omit the token if the URL already authenticates requests. Omit the threshold to disable balance checks for notifications.
+
+```yaml
+    environment:
+      WEBHOOK_URL_FILE: /run/secrets/webhook_url
+      WEBHOOK_TOKEN_FILE: /run/secrets/webhook_token
+      WEBHOOK_LOW_BALANCE_GIB: "10"
+```
+
+Every event includes a UTC timestamp and a short message. Route on `event`. The message can change between versions.
+
+| Event | When it fires | Additional fields |
+| --- | --- | --- |
+| `download.failed` | A download fails and needs manual intervention. An interrupted direct request that may have consumed transfer is reported on restart. Successful fallback, manual pauses and automatic budget waits stay quiet. | `job_id` matches the queue and logs. |
+| `authentication.rejected` | TwojLimit explicitly refuses login. Check credentials and account access. | None |
+| `authentication.rate_limited` | TwojLimit returns HTTP 429 on login. Wait before retrying. | None |
+| `authentication.unconfirmed` | TwojLimit replies without a clear login result or a usable session token. | None |
+| `balance.low` | The first valid reading at or below your threshold, including zero. A reading above the threshold or an adapter restart resets the alert. | `balance_bytes` and `threshold_bytes` |
+
+```json
+{
+  "event": "balance.low",
+  "timestamp": "2026-12-22T12:00:00Z",
+  "message": "TwojLimit standard transfer balance is low.",
+  "balance_bytes": 5368709120,
+  "threshold_bytes": 10737418240
+}
+```
+
+Each login alert starts a 15-minute cooldown. Calls during that cooldown stay quiet. Network outages and HTTP 5xx responses do not trigger login alerts.
+
+With a threshold set, the adapter checks the standard TwojLimit balance at startup, every 30 minutes and after submitting a download request, even if its outcome is uncertain. These account checks can trigger a login. The adapter also uses valid readings from [reserve checks](#transfer-limits), including checks that block a download. The threshold leaves spending limits unchanged.
+
+Delivery is best effort. The receiver has five seconds to return HTTP 2xx. The adapter logs failures and drops new events if its 32-slot queue fills. Queued events are lost on shutdown. The adapter marks newly interrupted direct downloads for one alert on the next startup with the current webhook settings. Earlier failures are not replayed. A failed manual retry generates a new event. A failed low-balance notification can be sent again on the next low reading.
 
 ### Transfer and privacy settings
 
@@ -341,7 +383,7 @@ SQLite may need temporary files during a migration. If you use an older Compose 
 
 If startup fails with `disk I/O error (6410)`, check that `/tmp` is writable. The example allows up to 64 MiB. Increase it if your database needs more space.
 
-Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.6.0`, then run:
+Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.7.0`, then run:
 
 ```sh
 docker compose pull

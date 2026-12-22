@@ -69,15 +69,23 @@ func run() error {
 		return fmt.Errorf("could not open download directory: %w", e)
 	}
 	defer q.Close()
+	hooks := adapter.NewWebhooks(c)
+	provider.Webhooks, q.Webhooks = hooks, hooks
 	a := adapter.NewApp(c, s, provider, catalog, q)
 	listener, e := net.Listen("tcp", c.Listen)
 	if e != nil {
 		return fmt.Errorf("could not bind LISTEN_ADDR: %w", e)
 	}
 	defer listener.Close()
+	if err := s.NotifyRecovered(hooks); err != nil {
+		return fmt.Errorf("could not clear interrupted download notifications: %w", err)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	var workers sync.WaitGroup
+	if hooks != nil {
+		workers.Go(func() { hooks.Run(ctx, provider) })
+	}
 	workers.Add(1)
 	go func() { defer workers.Done(); q.Run(ctx) }()
 	workers.Add(1)
