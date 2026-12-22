@@ -269,8 +269,32 @@ func (a *App) Sab(ctx context.Context, p url.Values, upload []byte) (any, error)
 			return nil, errors.New("could not read jobs")
 		}
 		slots := []any{}
+		var rate, activeLeft float64
+		var now time.Time
+		if mode == "queue" {
+			now = a.Queue.now()
+			rate, activeLeft = a.Queue.meter.apply(jobs)
+		}
+		remaining := queueEstimate{bytes: activeLeft}
 		for _, j := range jobs {
-			if j.Archived || !matchesDownloadCategory(j.DownloadCategory(), p) {
+			if j.Archived {
+				continue
+			}
+			// Earlier jobs still occupy the download slot when filtered or paginated.
+			var untilDone queueEstimate
+			if mode == "queue" {
+				switch {
+				case j.Status == "Downloading":
+					untilDone.bytes = activeLeft
+				case j.runnable(now):
+					remaining.wait += queuePollInterval
+					remaining.bytes += float64(j.queuedBytes())
+					if j.Status == "Queued" {
+						untilDone = remaining
+					}
+				}
+			}
+			if !matchesDownloadCategory(j.DownloadCategory(), p) {
 				continue
 			}
 			active := j.Status == "Queued" || j.Status == "Downloading" || j.Status == "Paused" || j.Status == "Failed"
@@ -290,7 +314,7 @@ func (a *App) Sab(ctx context.Context, p url.Values, upload []byte) (any, error)
 				v["mb"] = mb(j.Size)
 				v["mbleft"] = mb(max(int64(0), j.Size-j.Downloaded))
 				v["percentage"] = fmt.Sprint(int(float64(j.Downloaded) / float64(j.Size) * 100))
-				v["timeleft"] = "0:00:00"
+				v["timeleft"] = untilDone.timeLeft(rate)
 				v["priority"] = "Normal"
 			} else {
 				folder, e := a.Queue.Folder(j.ID)
@@ -322,11 +346,17 @@ func (a *App) Sab(ctx context.Context, p url.Values, upload []byte) (any, error)
 			end = min(total, start+limit)
 		}
 		status := "Idle"
-		if mode == "queue" && total > 0 {
+		if rate > 0 {
 			status = "Downloading"
 		}
 		free, _ := a.Queue.freeSpace()
-		return map[string]any{mode: map[string]any{"slots": slots[start:end], "paused": false, "status": status, "noofslots": total, "speed": "0", "diskspace1": fmt.Sprint(float64(free) / (1 << 30))}}, nil
+		result := map[string]any{"slots": slots[start:end], "paused": false, "status": status, "noofslots": total, "speed": "0", "diskspace1": fmt.Sprint(float64(free) / (1 << 30))}
+		if mode == "queue" {
+			result["speed"] = speedText(rate)
+			result["kbpersec"] = fmt.Sprintf("%.2f", rate/1024)
+			result["timeleft"] = remaining.timeLeft(rate)
+		}
+		return map[string]any{mode: result}, nil
 	default:
 		return nil, errors.New("unsupported SABnzbd operation")
 	}
