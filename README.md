@@ -26,7 +26,7 @@ Copy [compose.yaml](compose.yaml) into an empty directory. The example assumes t
 ```yaml
 services:
   twojlimitarr:
-    image: ghcr.io/cojoj/twojlimitarr:0.5.0
+    image: ghcr.io/cojoj/twojlimitarr:0.6.0
     user: "1000:1000"
     read_only: true
     tmpfs:
@@ -119,7 +119,7 @@ docker run -d \
   -v "$PWD/downloads:/downloads" \
   -p 127.0.0.1:8486:8486 \
   --restart unless-stopped \
-  ghcr.io/cojoj/twojlimitarr:0.5.0
+  ghcr.io/cojoj/twojlimitarr:0.6.0
 ```
 
 ## Parameters
@@ -170,6 +170,8 @@ Two rules keep this working:
 
 | Setting | Function |
 | --- | --- |
+| `PREFERRED_HOSTS` | Comma-separated [file hosts](#preferred-file-hosts-and-fallback), in order of preference. Empty by default. |
+| `HOST_FALLBACK_ENABLED` | Group matching results and check up to two other hosts if a file is unavailable. Off by default. |
 | `SERVER_DOWNLOADS_ENABLED` | Allow TwojLimit to store a temporary copy for files flagged for [server download](#server-downloads). Off by default. |
 | `DAILY_TRANSFER_LIMIT_GIB` | Limit the total transfer requested by this adapter per Warsaw calendar day. |
 | `MIN_TRANSFER_REMAINING_GIB` | Keep a reserve in the standard TwojLimit balance. |
@@ -182,6 +184,21 @@ Two rules keep this working:
 | `LISTEN_ADDR` | Listen address inside the container; defaults to `0.0.0.0:8486`. Keep the port mapping and `PUBLIC_URL` consistent with it. |
 | `STATE_PATH` | Database file inside the container; defaults to `/state/adapter-go.db`. Keep its directory mounted persistently. |
 | `DOWNLOAD_DIR` | Download directory inside the container; defaults to `/downloads`. Keep its mount and the Arr apps' paths consistent. |
+
+### Preferred file hosts and fallback
+
+Set either option independently. Replace the example hosts with TwojLimit hosting names or domains, then recreate the container and run a fresh search.
+
+```yaml
+    environment:
+      PREFERRED_HOSTS: "first.example,second.example"
+      HOST_FALLBACK_ENABLED: "true"
+```
+
+- **Ranking** puts preferred hosts first before pagination. Names are case-insensitive. Subdomains of a configured domain share one fallback slot unless you list them separately. The most specific domain wins. Unlisted hosts remain eligible. RSS uses the latest set of mirrors and keeps the original discovery date. Arr clients can apply their own sorting.
+- **Fallback** groups results from one search with the same exact filename, byte count, category and library identifiers. It keeps one result with up to two alternative hosts. These are metadata matches. The files could still differ, so enable fallback only if you accept that risk.
+- **Before spending**, the adapter checks the selected file. It tries the next host only for explicit unavailability messages in `files/check`, such as `file not found`. Code 3 qualifies only with the Polish host connection error that recommends another link. Unknown errors and bare numeric codes stop the job. If the check reports a byte count, it must match the search result. The chosen host's transfer quote and download mode apply. Configure [transfer limits](#transfer-limits) to cap spending.
+- **After selection**, a timeout, failed download or uncertain charge stops the job without switching hosts. Retries, restarts and partial downloads stay on the selected host. Search again to pick up new mirrors.
 
 ### Server downloads
 
@@ -219,7 +236,7 @@ Choose one daily limit. `DAILY_TRANSFER_LIMIT_GIB` uses quoted charges and Warsa
 - If a file exceeds the entire daily limit, would use the reserve, or cannot be priced reliably, it stays paused. Check the queue message or logs, fix the cause and [retry manually](#troubleshooting).
 - With either GiB setting enabled, the adapter records each quote in the state database before requesting a download. The daily total survives restarts and job deletion. Spending outside this adapter or while both GiB settings were off is excluded.
 - An interrupted or unsuccessful request may already have consumed transfer. Its quote still counts. Check your TwojLimit account before retrying. A new download request gets a fresh quote. Retrying the same direct link uses the original reservation.
-- With either GiB setting enabled, restart recovery checks only the current attempt. A job interrupted before its reservation returns to the queue. A direct download interrupted after reserving transfer stays paused for review. A server job can resume polling without requesting another charge.
+- Restart recovery works even with limits off. The adapter records each direct request just before sending it. An interruption before that point returns the job to the queue. After that point, the job stays paused for review. Check your account before retrying. A server job can resume polling without requesting another charge.
 - With a daily limit, the adapter waits out the final 30 seconds before the reset so the download request has time to connect. Waiting jobs retry automatically after midnight with a fresh quote.
 
 ### Transfer and privacy settings
@@ -253,6 +270,8 @@ Direct TMDB requests are off by default. When enabled, the adapter sends the sel
 Title and year searches work without Radarr access. To enable movie ID searches, add `RADARR_URL` and `RADARR_API_KEY` (or `RADARR_API_KEY_FILE`) to the container environment. Use the base URL including any reverse proxy prefix, without `/api/v3`. Recreate the container, then test the Newznab indexer again with the Movies category (2000).
 
 TwojLimitarr looks up IMDb and TMDB IDs in your Radarr library. Unknown, conflicting or ambiguous IDs return no results. For a matched movie, it searches TwojLimit by title and year. A video filename must match a Radarr title (including the original and alternate titles) and the primary or secondary year. Titles outside the library can still use plain text search.
+
+If the full title fails to match, TwojLimitarr also checks for the release group prefix `classicalhd-` (case-insensitive). When the remaining title and year match Radarr, the adapter moves the group to the end for movie results, queue entries and completed files. For example, `classicalhd-sintel.2010.en-720p.mkv` becomes `sintel.2010.en-720p-classicalhd.mkv`. Provider checks still use the original filename. Other prefixes stay in place.
 
 Only monitored movies without a file qualify. This excludes quality upgrades. Matched releases share one queue entry per TMDB ID until archived. Before spending transfer, the adapter verifies that the movie is still missing, monitored and matches the filename.
 
@@ -322,7 +341,7 @@ SQLite may need temporary files during a migration. If you use an older Compose 
 
 If startup fails with `disk I/O error (6410)`, check that `/tmp` is writable. The example allows up to 64 MiB. Increase it if your database needs more space.
 
-Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.5.0`, then run:
+Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.6.0`, then run:
 
 ```sh
 docker compose pull
@@ -331,7 +350,11 @@ docker compose up -d --wait
 
 `latest` follows tested releases. The `main` tag only updates during private development. To follow releases automatically, use `:latest` and configure your container manager to pull and recreate the container when the image changes.
 
-Versions 0.3.0 through 0.5.0 use schema 4, even with transfer limits disabled. Enabling Radarr also applies the pre-download library check to movies already in the queue. Versions before 0.4.0 cannot enforce Radarr checks.
+Version 0.6.0 upgrades the database to schema 5 to track the latest RSS results separately from their original discovery dates. This migration runs even with RSS disabled. Versions 0.3.0 through 0.5.0 use schema 4 and require the pre-upgrade backup for rollback.
+
+Earlier versions could submit a direct request without recording a transfer attempt. During upgrade, TwojLimitarr pauses previously started direct jobs if it cannot tell whether TwojLimit charged them. Check your TwojLimit account before [retrying](#troubleshooting). Jobs that never started remain queued, and submitted server jobs resume polling.
+
+Enabling Radarr also applies the pre-download library check to movies already in the queue. Versions before 0.4.0 cannot enforce Radarr checks.
 
 When upgrading from 0.1.1, rotate the admin key to invalidate old result URLs that contained it, update your clients and repeat pending searches. Old tickets no longer work. New result links and tickets expire after one hour. Already queued jobs do not depend on these tickets.
 

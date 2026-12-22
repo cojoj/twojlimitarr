@@ -23,6 +23,8 @@ type Config struct {
 	Retention                                          time.Duration
 	DownloadsEnabled, RSSEnabled                       bool
 	ServerDownloadsEnabled                             bool
+	PreferredHosts                                     []string
+	HostFallbackEnabled                                bool
 	RSSSince                                           time.Time
 	Limits                                             TransferLimits
 }
@@ -125,6 +127,12 @@ func LoadConfig() (Config, error) {
 	c.Retention = time.Duration(days) * 24 * time.Hour
 	c.DownloadsEnabled, err = flag("DOWNLOADS_ENABLED")
 	if err != nil {
+		return c, err
+	}
+	if c.PreferredHosts, err = parsePreferredHosts(os.Getenv("PREFERRED_HOSTS")); err != nil {
+		return c, err
+	}
+	if c.HostFallbackEnabled, err = flag("HOST_FALLBACK_ENABLED"); err != nil {
 		return c, err
 	}
 	c.ServerDownloadsEnabled, err = flag("SERVER_DOWNLOADS_ENABLED")

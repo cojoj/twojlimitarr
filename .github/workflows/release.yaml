@@ -5,7 +5,7 @@ on:
       version:
         description: New version, without a v prefix
         required: true
-        default: 0.5.0
+        default: 0.6.0
         type: string
       audience:
         description: Required repository and package visibility (never changes settings)

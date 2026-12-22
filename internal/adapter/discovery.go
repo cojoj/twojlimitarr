@@ -99,6 +99,8 @@ func (d *Discovery) Refresh(ctx context.Context, now time.Time) (err error) {
 		return a.Before(b)
 	})
 	eligible := map[string]*movie{}
+	history := sync.OnceValues(d.app.Store.Releases)
+	var firstSeen map[releaseKey]time.Time
 	count, movieCount := 0, 0
 	for _, v := range candidates {
 		if _, ok := eligible[v.Key()]; ok {
@@ -127,6 +129,23 @@ func (d *Discovery) Refresh(ctx context.Context, now time.Time) (err error) {
 			}
 			return &discoveryError{stage: stage, cause: e}
 		}
+		if d.app.Config.HostFallbackEnabled && len(rows) > 0 {
+			// Carry the original date forward before retention removes old URLs.
+			if firstSeen == nil {
+				stored, e := history()
+				if e != nil {
+					return &discoveryError{stage: "state releases", cause: e}
+				}
+				firstSeen = make(map[releaseKey]time.Time)
+				for _, s := range stored {
+					// Store.Releases returns newest first.
+					firstSeen[s.releaseKey()] = s.Published
+				}
+			}
+			for i := range rows {
+				rows[i].Published = firstSeen[rows[i].releaseKey()]
+			}
+		}
 		if err = d.app.Store.Record(v.Key(), rows, now); err != nil {
 			return &discoveryError{stage: "state record releases", cause: err}
 		}
@@ -134,7 +153,7 @@ func (d *Discovery) Refresh(ctx context.Context, now time.Time) (err error) {
 	// A restart clears the in-memory TMDB cache while persisted releases
 	// can still be in the provider search cooldown.
 	if d.app.tvTitles != nil && len(index) > 0 && len(checked) > 0 {
-		stored, e := d.app.Store.Releases()
+		stored, e := history()
 		if e != nil {
 			return &discoveryError{stage: "state releases", cause: e}
 		}
@@ -187,15 +206,50 @@ func (d *Discovery) Releases() ([]Source, error) {
 		return nil, e
 	}
 	out := []Source{}
+	type feedKey struct {
+		releaseKey
+		url string
+	}
+	seen := map[feedKey]int{}
+	grouped := d.app.Config.HostFallbackEnabled
 	for _, s := range rows {
 		m, ok := d.eligible[s.Key()]
 		if !ok || pending[s.Key()] || (m != nil && !m.matchesSource(s)) || (m == nil && !d.tv.matches(s)) {
 			continue
 		}
+		key := feedKey{releaseKey: s.releaseKey()}
+		if !grouped {
+			key.url = s.URL
+		}
+		if i, ok := seen[key]; ok {
+			current := &out[i]
+			if d.preferSnapshot(s, *current) {
+				*current, s = s, *current
+			}
+			if s.Published.Before(current.Published) {
+				current.Published = s.Published
+			}
+			continue
+		}
+		seen[key] = len(out)
 		out = append(out, s)
 	}
+	d.app.rankHosts(out)
 	return out, nil
 }
+
+func (d *Discovery) preferSnapshot(candidate, current Source) bool {
+	// With fallback off, prefer a standalone result over a historical group.
+	if !d.app.Config.HostFallbackEnabled && (len(candidate.Mirrors) == 0) != (len(current.Mirrors) == 0) {
+		return len(candidate.Mirrors) == 0
+	}
+	if candidate.lastSeen != current.lastSeen {
+		return candidate.lastSeen > current.lastSeen
+	}
+	hosts := d.app.Config.PreferredHosts
+	return candidate.primary().rank(hosts) < current.primary().rank(hosts)
+}
+
 func (d *Discovery) Health() (map[string]any, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()

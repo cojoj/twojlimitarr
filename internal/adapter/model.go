@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -22,19 +23,34 @@ var sourceIDPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 var jobIDPattern = regexp.MustCompile(`^SABnzbd_nzo_[a-f0-9]{32}$`)
 
 type Source struct {
-	ID        string    `json:"id"`
-	Category  int       `json:"category,omitempty"`
-	Filename  string    `json:"filename"`
-	Size      int64     `json:"size"`
-	URL       string    `json:"url"`
-	SeriesID  int       `json:"series_id"`
-	MovieID   int       `json:"movie_id,omitempty"`
-	TMDB      int       `json:"tmdb_id,omitempty"`
-	IMDB      string    `json:"imdb_id,omitempty"`
-	Season    int       `json:"season"`
-	Episode   int       `json:"episode"`
-	Host      string    `json:"host"`
-	Published time.Time `json:"published"`
+	ID         string    `json:"id"`
+	Category   int       `json:"category,omitempty"`
+	Filename   string    `json:"filename"`
+	ImportName string    `json:"import_name,omitempty"`
+	Size       int64     `json:"size"`
+	URL        string    `json:"url"`
+	SeriesID   int       `json:"series_id"`
+	MovieID    int       `json:"movie_id,omitempty"`
+	TMDB       int       `json:"tmdb_id,omitempty"`
+	IMDB       string    `json:"imdb_id,omitempty"`
+	Season     int       `json:"season"`
+	Episode    int       `json:"episode"`
+	Host       string    `json:"host"`
+	Mirrors    []mirror  `json:"mirrors,omitempty"`
+	Published  time.Time `json:"published"`
+	lastSeen   int64
+}
+
+func (s Source) releaseName() string {
+	if s.MovieID > 0 && s.ImportName != "" {
+		return s.ImportName
+	}
+	return s.Filename
+}
+
+func (s Source) jobName() string {
+	name := s.releaseName()
+	return strings.TrimSuffix(name, filepath.Ext(name))
 }
 
 func (s Source) FileKey() string {

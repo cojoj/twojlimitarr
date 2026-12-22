@@ -71,12 +71,12 @@ def check_queue():
 
 def check_database(db, sources):
     assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
-    assert db.execute("PRAGMA user_version").fetchone() == (4,)
+    assert db.execute("PRAGMA user_version").fetchone() == (5,)
     rows = db.execute("SELECT id, data, seen FROM sources").fetchall()
     assert len(rows) == len(sources)
     for source_id, data, seen in rows:
         assert seen > 0 and data == sources[source_id], f"Changed source {source_id}"
-    assert db.execute("SELECT id FROM releases").fetchall() == [(JOB["SourceID"],)]
+    assert db.execute("SELECT id FROM releases WHERE last_seen=first_seen AND first_seen>0").fetchall() == [(JOB["SourceID"],)]
     (job,) = db.execute("SELECT id, episode_key, status, archived, data, updated FROM jobs")
     job_id, episode_key, status, archived, data, updated = job
     assert (job_id, episode_key, status) == (JOB["ID"], JOB["EpisodeKey"], JOB["Status"])

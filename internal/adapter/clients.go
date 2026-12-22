@@ -296,6 +296,24 @@ func (p *TwojLimit) Balance(ctx context.Context) (int64, error) {
 	return gibBytes(account.Remaining)
 }
 
+var errFileUnavailable = errors.New("TwojLimit file is unavailable")
+
+func fileUnavailable(raw, detail json.RawMessage) bool {
+	var message string
+	// Only this observed code/message pair explicitly recommends another link.
+	if string(raw) == "3" {
+		return json.Unmarshal(detail, &message) == nil && message == "Błąd połączenia z hostingiem - spróbuj wyszukać inny link"
+	}
+	if json.Unmarshal(raw, &message) != nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(message)) {
+	case "gone", "file not found", "file unavailable", "file is unavailable", "file offline":
+		return true
+	}
+	return false
+}
+
 func (p *TwojLimit) Check(ctx context.Context, s Source) (FileQuote, error) {
 	result, e := p.call(ctx, "files/check", url.Values{"url": {s.URL}})
 	if e != nil {
@@ -303,22 +321,42 @@ func (p *TwojLimit) Check(ctx context.Context, s Source) (FileQuote, error) {
 	}
 	var f struct {
 		Error    json.RawMessage `json:"error"`
+		Message  json.RawMessage `json:"message"`
 		Hash     string          `json:"hash"`
 		Filename string          `json:"filename"`
 		Full     string          `json:"filename_full"`
+		Size     json.RawMessage `json:"filesize_bytes"`
 		Charge   json.RawMessage `json:"chargeuser"`
 		Server   json.RawMessage `json:"sdownload"`
 	}
-	if json.Unmarshal(result["file"], &f) != nil || truth(f.Error) || f.Hash == "" {
-		p.logFileError("files/check", f.Error)
-		return FileQuote{}, errors.New("TwojLimit file is unavailable")
+	if json.Unmarshal(result["file"], &f) != nil {
+		return FileQuote{}, errors.New("invalid TwojLimit file response")
+	}
+	if len(f.Size) > 0 {
+		var size json.Number
+		if json.Unmarshal(f.Size, &size) != nil {
+			return FileQuote{}, errors.New("invalid TwojLimit file size")
+		}
+		if n, err := size.Int64(); err != nil || n <= 0 || n != s.Size {
+			return FileQuote{}, errors.New("TwojLimit file size changed; search again")
+		}
 	}
 	name := f.Full
 	if name == "" {
 		name = f.Filename
 	}
-	if name != s.Filename {
+	if name != "" && name != s.Filename {
 		return FileQuote{}, errors.New("TwojLimit filename changed; search again")
+	}
+	if truth(f.Error) {
+		p.logFileError("files/check", f.Error)
+		if f.Hash == "" && fileUnavailable(f.Error, f.Message) {
+			return FileQuote{}, errFileUnavailable
+		}
+		return FileQuote{}, errors.New("invalid TwojLimit file error")
+	}
+	if f.Hash == "" || name == "" {
+		return FileQuote{}, errors.New("incomplete TwojLimit file response")
 	}
 	quote := FileQuote{Hash: f.Hash}
 	switch string(f.Server) {

@@ -72,15 +72,21 @@ func nextMidnight(local time.Time) time.Time {
 	return time.Date(local.Year(), local.Month(), local.Day()+1, 0, 0, 0, 0, local.Location())
 }
 
-func (q *Queue) resolve(ctx context.Context, id string, src Source) (string, error) {
-	quote, err := q.provider.Check(ctx, src)
+func (q *Queue) resolve(ctx context.Context, id string, src *Source, allowFallback bool) (string, error) {
+	quote, err := q.provider.Check(ctx, *src)
+	if allowFallback && errors.Is(err, errFileUnavailable) && len(src.Mirrors) > 0 {
+		*src, quote, err = q.checkMirrors(ctx, id, *src)
+		if errors.Is(err, errFileUnavailable) {
+			return "", fail("TwojLimit rejected all matching hosts")
+		}
+	}
 	if err != nil {
 		return "", fail("TwojLimit could not check selected download")
 	}
 	var server *ServerTransfer
 	var staging serverProvider
 	if quote.Server && q.serverDownloads {
-		staging, server, err = q.prepareServer(ctx, src)
+		staging, server, err = q.prepareServer(ctx, *src)
 		if err != nil {
 			return "", err
 		}
@@ -117,8 +123,8 @@ func (q *Queue) resolve(ctx context.Context, id string, src Source) (string, err
 	var attempt int64
 	var reservationErr error
 	reserve := func() error {
-		if src.SeriesID != 0 || src.MovieID != 0 || q.unmatchedMovie(src) {
-			if e := q.recheck(ctx, id, &src); e != nil {
+		if src.SeriesID != 0 || src.MovieID != 0 || q.unmatchedMovie(*src) {
+			if e := q.recheck(ctx, id, src); e != nil {
 				reservationErr = fail(e.Error())
 				return reservationErr
 			}
@@ -161,9 +167,6 @@ func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if q.limits == (TransferLimits{}) && q.dailyBytes == 0 && server == nil {
-		return 0, nil
-	}
 	s := q.store
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -191,7 +194,9 @@ func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int
 	if err := reserveUTC(tx, now, size, q.dailyBytes); err != nil {
 		return 0, err
 	}
-	if q.limits != (TransferLimits{}) && (server == nil || server.ID == "") {
+	// Record direct submissions even without GiB limits. A zero-byte entry
+	// protects restart recovery without adding unpriced spending to the budget.
+	if server == nil || (server.ID == "" && q.limits != (TransferLimits{})) {
 		j.AttemptID, err = reserveTransfer(tx, id, charge, q.limits.Daily, now)
 		if err != nil {
 			return 0, err
@@ -202,10 +207,8 @@ func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int
 		server.Submitted = now
 		j.Server = server
 	}
-	if server != nil || j.AttemptID != 0 {
-		if err := writeJob(tx, j); err != nil {
-			return 0, fail("could not record transfer reservation")
-		}
+	if err := writeJob(tx, j); err != nil {
+		return 0, fail("could not record transfer reservation")
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, fail("could not commit transfer reservation")

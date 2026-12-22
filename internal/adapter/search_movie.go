@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -53,7 +54,7 @@ func (m movie) matchesTitle(title string) bool {
 	return false
 }
 
-func (m movie) matchesFile(name string) bool {
+func (m movie) matchesTitleYear(name string) bool {
 	// Try each year token because the title itself can contain a year.
 	name = strings.ReplaceAll(name, "_", ".")
 	for _, loc := range yearPattern.FindAllStringIndex(name, -1) {
@@ -63,6 +64,20 @@ func (m movie) matchesFile(name string) bool {
 		}
 	}
 	return false
+}
+
+// A dash can be part of the title. Only move a known release group,
+// and only after trying the complete filename against Radarr.
+func (m movie) releaseName(name string) string {
+	if m.matchesTitleYear(name) {
+		return name
+	}
+	group, rest, ok := strings.Cut(name, "-")
+	if !ok || !strings.EqualFold(group, "classicalhd") || !safeName(rest) || strings.HasPrefix(rest, "-") || !m.matchesTitleYear(rest) {
+		return ""
+	}
+	ext := filepath.Ext(rest)
+	return strings.TrimSuffix(rest, ext) + "-" + group + ext
 }
 
 func (a *App) searchRadarr(ctx context.Context, p url.Values) ([]Source, error) {
@@ -126,10 +141,12 @@ func (a *App) searchMovie(ctx context.Context, m *movie, title string, year int)
 	titles := []string{title, m.Title, m.PolishTitle, m.OriginalTitle}
 	key := fmt.Sprintf("movie:%d:%d:%s:", m.ID, m.TMDB, m.IMDB)
 	return a.searchTitles(ctx, key, titles, " "+strconv.Itoa(year), func(src *Source) bool {
-		if src.CategoryID() != 2000 || !m.matchesFile(src.Filename) {
+		if src.CategoryID() != 2000 {
 			return false
 		}
-		m.bind(src)
-		return true
-	})
+		if src.ID != "" {
+			return m.matchesSource(*src)
+		}
+		return m.bindFile(src)
+	}, nil)
 }

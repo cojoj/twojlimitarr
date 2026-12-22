@@ -67,7 +67,7 @@ func OpenStore(path string) (*Store, error) {
 	if err = db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table'").Scan(&count); err != nil {
 		return fail(err)
 	}
-	if (count > 0 && app != 1414285127) || version > 4 {
+	if (count > 0 && app != 1414285127) || version > 5 {
 		return fail(errors.New("state database belongs to another application or schema; use a new Go state path"))
 	}
 	_, err = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA application_id=1414285127; PRAGMA secure_delete=ON;
@@ -80,11 +80,11 @@ func OpenStore(path string) (*Store, error) {
 		return fail(err)
 	}
 	s := &Store{db: db, lockFile: lockFile}
-	if err = s.initSecurity(version); err != nil {
-		return fail(err)
-	}
 	jobs, err := s.Jobs()
 	if err != nil {
+		return fail(err)
+	}
+	if err = s.initSecurity(version, jobs); err != nil {
 		return fail(err)
 	}
 	for _, j := range jobs {
@@ -206,7 +206,7 @@ func (s *Store) add(v Source, paused bool, category string, limit int64) (string
 		if err != nil {
 			return "", err
 		}
-		if previous.FileKey() == v.FileKey() {
+		if previous.sharesFile(v) {
 			return job.ID, nil
 		}
 	}
@@ -234,7 +234,7 @@ func (s *Store) add(v Source, paused bool, category string, limit int64) (string
 	if paused {
 		status = "Paused"
 	}
-	j := Job{Category: cat, ID: id, SourceID: v.ID, EpisodeKey: v.Key(), Name: strings.TrimSuffix(v.Filename, filepath.Ext(v.Filename)), Size: v.Size, Status: status, Created: time.Now()}
+	j := Job{Category: cat, ID: id, SourceID: v.ID, EpisodeKey: v.Key(), Name: v.jobName(), Size: v.Size, Status: status, Created: time.Now()}
 	data, _ := json.Marshal(j)
 	if _, e = s.db.Exec("INSERT INTO jobs(id,episode_key,status,archived,data) VALUES(?,?,?,?,?)", id, v.Key(), status, 0, data); e != nil {
 		return "", e
@@ -301,7 +301,12 @@ func (s *Store) Record(key string, sources []Source, now time.Time) error {
 	}
 	defer tx.Rollback()
 	for _, v := range sources {
-		if _, e = tx.Exec("INSERT INTO releases VALUES(?,?) ON CONFLICT(id) DO NOTHING", v.ID, now.Unix()); e != nil {
+		first := now
+		if !v.Published.IsZero() && v.Published.Before(now) {
+			first = v.Published
+		}
+		if _, e = tx.Exec(`INSERT INTO releases(id,first_seen,last_seen) VALUES(?,?,?)
+ ON CONFLICT(id) DO UPDATE SET first_seen=min(first_seen,excluded.first_seen),last_seen=excluded.last_seen`, v.ID, first.Unix(), now.Unix()); e != nil {
 			return e
 		}
 	}
@@ -311,7 +316,7 @@ func (s *Store) Record(key string, sources []Source, now time.Time) error {
 	return tx.Commit()
 }
 func (s *Store) Releases() ([]Source, error) {
-	r, e := s.db.Query("SELECT s.data,r.first_seen FROM releases r JOIN sources s ON r.id=s.id ORDER BY r.first_seen DESC,r.id")
+	r, e := s.db.Query("SELECT s.data,r.first_seen,r.last_seen FROM releases r JOIN sources s ON r.id=s.id ORDER BY r.first_seen DESC,r.id")
 	if e != nil {
 		return nil, e
 	}
@@ -321,7 +326,7 @@ func (s *Store) Releases() ([]Source, error) {
 		var b []byte
 		var n int64
 		var v Source
-		if e = r.Scan(&b, &n); e != nil {
+		if e = r.Scan(&b, &n, &v.lastSeen); e != nil {
 			return nil, e
 		}
 		if e = json.Unmarshal(b, &v); e != nil {
@@ -334,7 +339,7 @@ func (s *Store) Releases() ([]Source, error) {
 }
 
 // Give legacy records a full retention period from the upgrade date.
-func (s *Store) initSecurity(version int) error {
+func (s *Store) initSecurity(version int, jobs []Job) error {
 	tx, e := s.db.Begin()
 	if e != nil {
 		return e
@@ -365,6 +370,29 @@ func (s *Store) initSecurity(version int) error {
  CREATE TABLE IF NOT EXISTS transfer_attempts(id INTEGER PRIMARY KEY, job_id TEXT NOT NULL, day TEXT NOT NULL, bytes INTEGER NOT NULL CHECK(bytes>=0), accepted INTEGER NOT NULL DEFAULT 0);
  CREATE INDEX IF NOT EXISTS transfer_day ON transfer_attempts(day);
  PRAGMA user_version=4;`); e != nil {
+			return e
+		}
+	}
+	if version < 5 {
+		// Before schema 5, a direct request without GiB limits left no attempt ID.
+		// A graceful shutdown requeued it, while a crash left it downloading.
+		for i := range jobs {
+			j := &jobs[i]
+			if j.Archived || j.Server != nil || j.AttemptID != 0 {
+				continue
+			}
+			if j.Status == "Downloading" || (j.Status == "Queued" && !j.Started.IsZero()) {
+				j.Status = "Failed"
+				j.Error = "transfer charge uncertain after upgrade; check TwojLimit before retrying"
+				if err := writeJob(tx, *j); err != nil {
+					return err
+				}
+			}
+		}
+		if _, e = tx.Exec(`
+ ALTER TABLE releases ADD COLUMN last_seen INTEGER NOT NULL DEFAULT 0;
+ UPDATE releases SET last_seen=first_seen;
+ PRAGMA user_version=5;`); e != nil {
 			return e
 		}
 	}

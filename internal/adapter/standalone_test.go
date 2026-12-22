@@ -307,7 +307,7 @@ func TestStandaloneDedupCategoryPersistenceAndLegacyState(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Mutate(id, func(j *Job) error { j.Category = ""; return nil })
-	if _, err = s.db.Exec("ALTER TABLE sources DROP COLUMN seen; ALTER TABLE jobs DROP COLUMN updated; PRAGMA user_version=1"); err != nil {
+	if _, err = s.db.Exec("ALTER TABLE sources DROP COLUMN seen; ALTER TABLE jobs DROP COLUMN updated; ALTER TABLE releases DROP COLUMN last_seen; PRAGMA user_version=1"); err != nil {
 		t.Fatal(err)
 	}
 	s.Close()
@@ -322,7 +322,7 @@ func TestStandaloneDedupCategoryPersistenceAndLegacyState(t *testing.T) {
 	}
 	var version int
 	s.db.QueryRow("PRAGMA user_version").Scan(&version)
-	if version != 4 {
+	if version != 5 {
 		t.Fatal("schema version not upgraded")
 	}
 }

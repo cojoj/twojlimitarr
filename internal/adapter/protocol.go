@@ -165,7 +165,7 @@ func (a *App) Feed(rows []Source, offset, limit int, placeholder bool, testCateg
 		if v.IMDB != "" {
 			attrs = append(attrs, attribute{"imdb", v.IMDB})
 		}
-		r.Channel.Items = append(r.Channel.Items, item{Title: v.Filename, Date: date.UTC().Format("Mon, 02 Jan 2006 15:04:05 GMT"), GUID: guid{Value: v.ID}, Link: link, Enclosure: enclosure{link, v.Size, "application/x-nzb"}, Attrs: attrs})
+		r.Channel.Items = append(r.Channel.Items, item{Title: v.releaseName(), Date: date.UTC().Format("Mon, 02 Jan 2006 15:04:05 GMT"), GUID: guid{Value: v.ID}, Link: link, Enclosure: enclosure{link, v.Size, "application/x-nzb"}, Attrs: attrs})
 	}
 	b, e := xml.Marshal(r)
 	return append([]byte(xml.Header), b...), e
