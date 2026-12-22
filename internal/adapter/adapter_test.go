@@ -464,6 +464,7 @@ func TestPauseResumeAndDeleteDuringTransfer(t *testing.T) {
 	for _, action := range []string{"pause", "delete"} {
 		t.Run(action, func(t *testing.T) {
 			a, _, _ := fixture(t)
+			a.Queue.Webhooks = NewWebhooks(Config{WebhookURL: "https://receiver.test"})
 			id := addJob(t, a)
 			started := make(chan struct{})
 			a.Queue.client = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
@@ -483,6 +484,9 @@ func TestPauseResumeAndDeleteDuringTransfer(t *testing.T) {
 				t.Fatal("transfer did not cancel")
 			}
 			j := job(t, a, id)
+			if j.RecoveryPending || len(a.Queue.Webhooks.events) != 0 {
+				t.Fatal("manual action triggered a failure alert")
+			}
 			if action == "pause" {
 				if j.Status != "Paused" {
 					t.Fatal(j)

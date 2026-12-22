@@ -402,6 +402,7 @@ func TestHostFallback(t *testing.T) {
 			id := addJob(t, a)
 			q := a.Queue
 			q.limits.Daily = 17
+			q.Webhooks = NewWebhooks(Config{WebhookURL: "https://receiver.test", WebhookLowBalance: gib})
 			q.hostFallback = tc.name != "disabled"
 			q.serverDownloads = tc.name == "server"
 			if tc.name == "partial" {
@@ -486,6 +487,12 @@ func TestHostFallback(t *testing.T) {
 			j := job(t, a, id)
 			if (j.Status == "Completed") != tc.complete || posts != tc.posts || len(checked) != tc.checks {
 				t.Fatal(j.Status, j.Error, posts, checked)
+			}
+			if (len(q.Webhooks.refresh) > 0) != (posts > 0) {
+				t.Fatal("balance refresh should follow a submission")
+			}
+			if tc.complete && len(q.Webhooks.events) != 0 || !tc.complete && len(q.Webhooks.events) != 1 {
+				t.Fatal("expected one notification per final failure", len(q.Webhooks.events))
 			}
 			for i, raw := range checked {
 				if raw != p.rows[3-i].URL {

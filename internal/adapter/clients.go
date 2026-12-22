@@ -16,7 +16,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 	"unicode"
@@ -93,13 +92,14 @@ const loginCooldown = 15 * time.Minute
 type TwojLimit struct {
 	username, password, base, token string
 	DetailedLogs                    bool
+	Webhooks                        *Webhooks
 	expires, blocked                time.Time
 	client                          *http.Client
-	mu                              sync.Mutex
+	gate                            chan struct{}
 }
 
 func NewTwojLimit(username, password string) *TwojLimit {
-	return &TwojLimit{username: username, password: password, base: "https://www.twojlimit.pl/api/rest/", client: apiClient()}
+	return &TwojLimit{username: username, password: password, base: "https://www.twojlimit.pl/api/rest/", client: apiClient(), gate: make(chan struct{}, 1)}
 }
 func truth(v json.RawMessage) bool {
 	return len(v) > 0 && !bytes.Equal(v, []byte("null")) && !bytes.Equal(v, []byte("false")) && !bytes.Equal(v, []byte("0")) && !bytes.Equal(v, []byte(`"0"`)) && !bytes.Equal(v, []byte(`""`))
@@ -116,7 +116,7 @@ func (p *TwojLimit) post(ctx context.Context, endpoint string, v url.Values) (ma
 		} else {
 			log.Printf("TwojLimit %s rejected the request", endpoint)
 		}
-		return nil, errRejected
+		return out, errRejected
 	}
 	return out, nil
 }
@@ -187,36 +187,62 @@ func printable(s string, limit int) string {
 	return b.String()
 }
 
-// Only an answer that refuses the credentials justifies the login cooldown.
-func loginRejected(e error) bool {
+func loginResult(result map[string]json.RawMessage, err error) (string, webhookEvent) {
+	rejected := webhookEvent{Event: "authentication.rejected", Message: "TwojLimit login rejected. Check your credentials and account status."}
 	var status *upstreamHTTPError
-	if errors.As(e, &status) {
-		return status.status == 401 || status.status == 403 || status.status == 429
+	if errors.As(err, &status) {
+		switch status.status {
+		case http.StatusTooManyRequests:
+			return "", webhookEvent{Event: "authentication.rate_limited", Message: "TwojLimit temporarily limited login requests."}
+		case http.StatusUnauthorized, http.StatusForbidden:
+			return "", rejected
+		}
 	}
-	return errors.Is(e, errRejected)
+	if err != nil && !errors.Is(err, errRejected) {
+		// Transient outages and cancelled requests do not start a cooldown.
+		return "", webhookEvent{}
+	}
+	switch string(result["logged"]) {
+	case "false", `"false"`, "0", `"0"`:
+		return "", rejected
+	case "true", `"true"`, "1", `"1"`:
+		var token string
+		if err == nil && json.Unmarshal(result["authtoken"], &token) == nil && strings.TrimSpace(token) != "" {
+			return token, webhookEvent{}
+		}
+	}
+	return "", webhookEvent{Event: "authentication.unconfirmed", Message: "TwojLimit returned an inconclusive login response."}
 }
+
 func (p *TwojLimit) call(ctx context.Context, endpoint string, v url.Values) (map[string]json.RawMessage, error) {
 	return p.callWithReservation(ctx, endpoint, v, nil)
 }
 
 func (p *TwojLimit) callWithReservation(ctx context.Context, endpoint string, v url.Values, reserve func() error) (map[string]json.RawMessage, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	// A background balance check must be able to time out while waiting for a search.
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case p.gate <- struct{}{}:
+		defer func() { <-p.gate }()
+	}
 	if time.Now().Before(p.blocked) {
 		return nil, errors.New("TwojLimit authentication cooldown")
 	}
 	if p.token == "" || time.Now().After(p.expires) {
 		result, e := p.post(ctx, "login", url.Values{"login": {p.username}, "password": {p.password}, "device": {"twojlimitarr"}, "version": {"704"}})
-		if e != nil && !loginRejected(e) {
-			// Outages and cancelled requests say nothing about the credentials; the next call may log in again.
-			return nil, e
-		}
-		if e != nil || !truth(result["logged"]) || json.Unmarshal(result["authtoken"], &p.token) != nil || p.token == "" {
+		token, event := loginResult(result, e)
+		if event.Event != "" {
 			p.token = ""
 			p.blocked = time.Now().Add(loginCooldown)
-			log.Printf("TwojLimit login rejected; provider calls paused for %s", loginCooldown)
+			p.Webhooks.notify(event)
+			log.Printf("%s Provider calls paused for %s", event.Message, loginCooldown)
 			return nil, errors.New("TwojLimit authentication failed")
 		}
+		if e != nil {
+			return nil, e
+		}
+		p.token = token
 		p.expires = time.Now().Add(20 * time.Minute)
 	}
 	v.Set("authtoken", p.token)
@@ -395,8 +421,8 @@ func (p *TwojLimit) logFileError(endpoint string, raw json.RawMessage) {
 	if !p.DetailedLogs || !truth(raw) {
 		return
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.gate <- struct{}{}
+	defer func() { <-p.gate }()
 	log.Printf("TwojLimit %s refused the file: %s", endpoint, p.redact(raw))
 }
 

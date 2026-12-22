@@ -108,7 +108,7 @@ func (q *Queue) resolve(ctx context.Context, id string, src *Source, allowFallba
 			return "", fail("file exceeds the entire daily transfer limit")
 		}
 		if q.limits.Reserve > 0 && charge > 0 {
-			balance, err := q.provider.Balance(ctx)
+			balance, err := q.Webhooks.readBalance(ctx, q.provider)
 			if err != nil {
 				return "", fail("could not verify TwojLimit transfer balance")
 			}
@@ -141,11 +141,15 @@ func (q *Queue) resolve(ctx context.Context, id string, src *Source, allowFallba
 	if reservationErr != nil {
 		return "", reservationErr
 	}
+	submitted := attempt != 0 || server != nil && !server.Submitted.IsZero()
+	if submitted {
+		q.Webhooks.refreshBalance()
+	}
 	if err != nil {
 		if errors.Is(err, errServerRequired) && !q.serverDownloads {
 			return "", fail("TwojLimit requires a server download; enable SERVER_DOWNLOADS_ENABLED")
 		}
-		if attempt != 0 || server != nil && !server.Submitted.IsZero() {
+		if submitted {
 			return "", fail("transfer charge uncertain; check TwojLimit before retrying")
 		}
 		return "", fail("TwojLimit could not resolve selected download")

@@ -83,11 +83,15 @@ func TestWaitForDownloadRequestWindow(t *testing.T) {
 				q.dailyBytes = int64(len(testData))
 			}
 			midnight := time.Date(2026, 10, 26, 0, 0, 0, 0, zone)
+			q.Webhooks = NewWebhooks(Config{WebhookURL: "https://receiver.test", WebhookLowBalance: gib})
 			now := midnight.Add(-apiTimeout)
 			q.now = func() time.Time { return now }
 			q.Process(t.Context(), id)
 			if j := job(t, a, id); j.Status != "Paused" || j.RetryAt != midnight.Unix() || p.resolves.Load() != 0 {
 				t.Fatalf("expected a wait until midnight, got %s %d", j.Status, j.RetryAt)
+			}
+			if len(q.Webhooks.events) != 0 || len(q.Webhooks.refresh) != 0 {
+				t.Fatal("budget wait triggered a notification or balance check")
 			}
 			var n int
 			if err := a.Store.db.QueryRow("SELECT (SELECT count(*) FROM budget)+(SELECT count(*) FROM transfer_attempts)").Scan(&n); err != nil || n != 0 {
@@ -231,6 +235,7 @@ func TestDirectRestartAfterFallback(t *testing.T) {
 				a = hostApp(a)
 				id := addJob(t, a)
 				q := a.Queue
+				q.Webhooks = NewWebhooks(Config{WebhookURL: "https://receiver.test"})
 				switch mode {
 				case "UTC":
 					q.dailyBytes = gib
@@ -277,22 +282,36 @@ func TestDirectRestartAfterFallback(t *testing.T) {
 				if ctx.Err() == nil {
 					t.Fatal("interruption was not reached")
 				}
-				// Exercise startup recovery too, as if the process exited before cleanup.
-				if err := a.Store.Mutate(id, func(j *Job) error { j.Status = "Downloading"; j.Error = ""; return nil }); err != nil {
-					t.Fatal(err)
+				// Keep the real shutdown state for UTC. Simulate a crash in the other modes.
+				if mode != "UTC" {
+					if err := a.Store.Mutate(id, func(j *Job) error {
+						j.Status, j.Error, j.RecoveryPending = "Downloading", "", false
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
 				}
-				reopenStore(t, a)
+				for range 2 {
+					reopenStore(t, a)
+					if err := a.Store.NotifyRecovered(q.Webhooks); err != nil {
+						t.Fatal(err)
+					}
+				}
 				q.Process(t.Context(), id)
 				j := job(t, a, id)
 				if posts != 1 {
 					t.Fatalf("got %d paid requests across restart", posts)
 				}
 				if stage == "preflight" {
-					if j.Status != "Completed" {
+					if j.Status != "Completed" || len(q.Webhooks.events) != 0 {
 						t.Fatal("unsubmitted job did not recover", j.Status, j.Error)
 					}
 				} else if j.Status != "Failed" || !strings.Contains(j.Error, "check TwojLimit") {
 					t.Fatal("submitted job was not held for review", j.Status, j.Error)
+				} else if len(q.Webhooks.events) != 1 {
+					t.Fatal("expected one recovery alert across two restarts")
+				} else if event := <-q.Webhooks.events; event.Event != "download.failed" || event.JobID != id || !strings.Contains(event.Message, "Check TwojLimit") {
+					t.Fatal("wrong recovery alert", event)
 				}
 			})
 		}

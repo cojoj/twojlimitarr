@@ -211,6 +211,7 @@ func TestServerDownloadPauseAndRestart(t *testing.T) {
 		f := newServerFixture(t)
 		a := f.a
 		q := a.Queue
+		q.Webhooks = NewWebhooks(Config{WebhookURL: "https://receiver.test"})
 		q.now = time.Now
 		f.list = func() string {
 			if f.starts == 0 {
@@ -246,6 +247,9 @@ func TestServerDownloadPauseAndRestart(t *testing.T) {
 		}
 		defer store.Close()
 		a.Store, q.store = store, store
+		if err := store.NotifyRecovered(q.Webhooks); err != nil || len(q.Webhooks.events) != 0 {
+			t.Fatal("resumable server download triggered an alert", err)
+		}
 		f.list = func() string { return serverList(serverRow(`"finish"`)) }
 		if j := f.process(t); j.Status != "Completed" || f.starts != 1 || f.checks != 1 || f.gets != 1 {
 			t.Fatal(j.Status, j.Error)
