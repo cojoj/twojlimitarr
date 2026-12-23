@@ -19,7 +19,11 @@ While the repository is private, the **Private image** workflow publishes only f
 
 ## Releases
 
-Run **Release** manually. Use a new `MAJOR.MINOR.PATCH` version. Keep the example version in the README and Compose file in sync with the intended release. Test a dry run first.
+Run **Release** manually. Use a new `MAJOR.MINOR.PATCH` version. Update the example version in the README, Compose file and workflow default together.
+
+Add `.github/releases/MAJOR.MINOR.PATCH.md` without a `v` prefix. Follow [0.8.0](.github/releases/0.8.0.md) for a short feature heading and a few user-facing highlights. Explain any required settings, migrations or rollback steps. The workflow adds a comparison with the previous stable release, versioned installation links, the image and its verified digest.
+
+Test a dry run first and review the highlights and installation links in the **prepare** job summary. The links resolve once the release exists. Dry runs warn if the file is missing. Publishing requires nonempty notes before the build starts.
 
 With `publish=false` (the default), the workflow uses read-only repository permissions, reruns checks, builds Linux AMD64/ARM64 images and uploads the OCI image and installation assets only. It creates no Git tag, release or registry image. The generated `compose.yaml` pins the selected version. Admin-authenticated `/health` and `--version` report that version.
 
