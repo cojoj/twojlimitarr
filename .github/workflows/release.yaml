@@ -45,6 +45,22 @@ jobs:
           pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
           [[ "$VERSION" =~ $pattern ]] || { echo "Version must be MAJOR.MINOR.PATCH." >&2; exit 1; }
           echo "image=ghcr.io/${REPOSITORY,,}:$VERSION" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Preview release notes
+        env:
+          VERSION: ${{ inputs.version }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+          GH_REPO: ${{ github.repository }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          if [[ "$PUBLISH" != true ]] && ! grep -qxF "## $VERSION" CHANGELOG.md; then
+            echo "::warning::Add a section for $VERSION to CHANGELOG.md before publishing."
+            exit 0
+          fi
+          bash .github/release-notes.sh --preview >> "$GITHUB_STEP_SUMMARY"
   checks:
     needs: prepare
     uses: ./.github/workflows/ci.yaml
@@ -141,6 +157,7 @@ jobs:
           audience: ${{ inputs.audience }}
           token: ${{ github.token }}
       - name: Require a new release version
+        id: releases
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -150,6 +167,7 @@ jobs:
           python3 - <<'PYTHON'
           import json, os, re
           version = tuple(map(int, os.environ["VERSION"].split(".")))
+          previous = None
           with open(os.environ["RUNNER_TEMP"] + "/releases.json") as source:
               pages = json.load(source)
           assert isinstance(pages, list) and pages, "Incomplete release list"
@@ -160,7 +178,13 @@ jobs:
                       continue
                   tag = release["tag_name"]
                   assert re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag), "Unexpected release tag"
-                  assert version > tuple(map(int, tag[1:].split("."))), "Version must be newer than every published release"
+                  released = tuple(map(int, tag[1:].split(".")))
+                  assert version > released, "Version must be newer than every published release"
+                  if previous is None or released > previous:
+                      previous = released
+          if previous is not None:
+              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                  print("previous_tag=v" + ".".join(map(str, previous)), file=out)
           PYTHON
       - name: Push the exact prepared image
         id: image
@@ -203,10 +227,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           DIGEST: ${{ steps.image.outputs.digest }}
+          PREVIOUS_TAG: ${{ steps.releases.outputs.previous_tag }}
         run: |
           set -euo pipefail
-          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "Invalid image digest." >&2; exit 1; }
-          gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" --latest --title "TwojLimitarr $VERSION" --notes "Image: $IMAGE. Digest: $DIGEST. Download compose.yaml, set your values, and follow the README."
+          bash .github/release-notes.sh > "$RUNNER_TEMP/notes.md"
+          gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" --latest --title "TwojLimitarr $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
           image="${IMAGE%:*}"
           docker buildx imagetools create --tag "$image:latest" "$image@$DIGEST"
           tagged=$(docker buildx imagetools inspect "$image:latest" --format '{{json .Manifest}}' | jq -er .digest)

@@ -1,0 +1,97 @@
+# Changelog
+
+## 0.8.0
+
+### Live download speed and queue estimates
+
+The SABnzbd queue now shows live download speed and estimated time remaining for each job and the entire queue. No configuration changes are needed.
+
+- **Speed** reflects bytes written locally over roughly the last ten seconds. Each download attempt starts with a fresh measurement.
+- **Time remaining** includes jobs ahead of yours, even those on other pages or in other categories. Failed and manually paused jobs are excluded.
+
+If you see `0:00:00` while TwojLimit prepares a file or a transfer stalls, the estimate is temporarily unavailable. The job stays in the queue.
+
+## 0.7.0
+
+### Webhook alerts for downloads and account issues
+
+TwojLimitarr can now send a JSON notification to a service such as n8n when a download needs attention or TwojLimit login fails.
+
+- **Download alerts** include the queue job ID so you can find the affected file. On restart, TwojLimitarr also reports interrupted direct requests that may have consumed transfer.
+- **Low balance alerts** let you choose when to get a warning. Set `WEBHOOK_LOW_BALANCE_GIB` to your preferred threshold.
+
+Notifications are off by default. Set `WEBHOOK_URL_FILE` or `WEBHOOK_URL` to enable them. Delivery is best effort, and downloads continue if the receiver is offline.
+
+## 0.6.0
+
+### Preferred file hosts and automatic fallback
+
+- **Choose which hosts appear first** with `PREFERRED_HOSTS`. Other hosts stay in the results.
+- **Try another mirror** with `HOST_FALLBACK_ENABLED=true`. If a host explicitly reports a file as unavailable, TwojLimitarr can check up to two alternatives before spending transfer. Once a host is selected, retries stay on that host.
+- **Keep RSS dates stable** when mirrors change. A new mirror for an existing result keeps the original discovery date.
+
+Both host settings are optional. Mirrors are matched by filename, size, category and library IDs. Their contents can still differ.
+
+#### Before upgrading
+
+Let downloads finish, stop the adapter and back up the entire `state` directory. Startup migrates the database to schema 5 even with RSS disabled. You’ll need that backup to roll back. If an earlier direct download is paused after the upgrade, check your TwojLimit balance before retrying.
+
+## 0.5.0
+
+### Find releases by Polish and original titles
+
+Sonarr and Radarr library searches and RSS now try several versions of a title. For example, a search for **Żółty Dom** can find `Zolty.Dom.2026.mkv`.
+
+- **Movies** use Radarr’s Polish and original titles automatically.
+- **Series** use Sonarr’s titles and season-specific aliases. An optional `TMDB_ACCESS_TOKEN_FILE` can fill in missing translations.
+
+TwojLimitarr combines up to four queries and removes duplicate files before showing results. Plain text searches outside your library still use exactly what you type.
+
+## 0.4.0
+
+### Radarr library search and server downloads
+
+- **Search by IMDb or TMDB ID** when Radarr is connected. TwojLimitarr checks that a matched movie is still monitored and missing before spending transfer.
+- **Discover missing movies through RSS** alongside Sonarr episodes. If RSS is already on, connecting Radarr starts movie discovery using your existing `RSS_SINCE` date.
+- **Download from hosts that require a server copy** with `SERVER_DOWNLOADS_ENABLED=true`. TwojLimitarr checks your account for a matching copy first. After a restart it picks up where it left off without submitting a second request.
+
+Radarr access and server downloads are optional. Existing title and year searches still work without a Radarr connection.
+
+## 0.3.1
+
+### SQLite upgrades in read-only containers
+
+Fixed a startup failure (`disk I/O error (6410)`) when SQLite needs temporary files to migrate a populated database. The Compose and Docker CLI examples now mount a writable 64 MiB `/tmp` while keeping the root filesystem read-only.
+
+**Existing installations** need the writable mount too. Pulling the new image alone leaves the old mounts in place. See the [0.3.1 upgrade steps](https://github.com/cojoj/twojlimitarr/releases/tag/v0.3.1) before recreating the container.
+
+## 0.3.0
+
+### Daily transfer limits and balance protection
+
+- Set `DAILY_TRANSFER_LIMIT_GIB` to cap quoted transfer costs per Warsaw calendar day. Jobs that fit a full day’s budget can wait until midnight while smaller downloads continue.
+- Set `MIN_TRANSFER_REMAINING_GIB` to keep a reserve in your standard transfer balance. Both settings are off by default.
+
+**Before upgrading**, back up the entire `state` directory. Startup migrates SQLite to schema 4 even with limits disabled. Review the [0.3.0 upgrade notes](https://github.com/cojoj/twojlimitarr/releases/tag/v0.3.0) if you use `DAILY_TRANSFER_BYTES` or a read-only container.
+
+## 0.2.0
+
+### Separate API keys and short-lived links
+
+- Give indexers and download clients separate keys to limit what each can do. Result links and tickets now expire after one hour.
+- Check free space before downloading and set optional file size, queue and daily transfer limits.
+- Keep filenames out of default logs and expose only status to anonymous health checks.
+
+**Upgrading from 0.1.1** requires a backup before the schema 3 migration. Rotate `ADAPTER_API_KEY`, update connected clients and repeat pending searches. Review the [0.2.0 upgrade notes](https://github.com/cojoj/twojlimitarr/releases/tag/v0.2.0) for changes to media probing and permissions.
+
+## 0.1.1
+
+### Search and download from TwojLimit
+
+Connect Prowlarr, Sonarr or Radarr to your TwojLimit account. Add TwojLimitarr as a Newznab indexer for search and a SABnzbd client for downloads.
+
+- Search for TV episodes by season and episode number, or for movies by title and year.
+- Connect your Sonarr library to look up TVDB IDs and discover missing episodes through RSS.
+- Pause, resume or retry downloads from your client. The queue survives restarts.
+
+Downloads are off by default. Enabling them can consume transfer before a file finishes downloading.
