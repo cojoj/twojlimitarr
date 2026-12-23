@@ -17,8 +17,7 @@ type rateBucket struct {
 	bytes int64
 }
 
-// The queue transfers one file at a time. A new HTTP response starts a new
-// measurement, even when it resumes the same file.
+// A new HTTP response starts a new measurement, even on resume.
 type transferMeter struct {
 	mu      sync.Mutex
 	id      string
@@ -105,24 +104,69 @@ func (j Job) queuedBytes() int64 {
 	return j.Size - j.Downloaded
 }
 
-// Overlay live bytes on this request's SQLite snapshot. The active transfer
-// finishes first even if an earlier job was just resumed.
-func (m *transferMeter) apply(jobs []Job) (rate, activeLeft float64) {
-	id, offset, rate := m.snapshot()
-	if id == "" {
-		return 0, 0
-	}
+type queueProgress struct {
+	rate, seconds float64
+	slots         map[string]float64
+}
+
+// Estimate the whole queue before filtering by category or page. Active
+// downloads keep their workers even if an earlier job was just resumed.
+func (q *Queue) progress(jobs []Job) queueProgress {
+	p := queueProgress{slots: make(map[string]float64)}
+	workers := make([]queueEstimate, 0, q.workers)
 	for i, j := range jobs {
-		if j.ID != id || j.Status != "Downloading" || j.Archived {
+		if j.Archived || j.Status != "Downloading" {
 			continue
 		}
-		jobs[i].Downloaded = offset
-		if offset < j.Size {
-			return rate, float64(j.Size - offset)
+		q.actionMu.Lock()
+		active := q.active[j.ID]
+		q.actionMu.Unlock()
+		var w queueEstimate
+		if active != nil {
+			if id, offset, rate := active.meter.snapshot(); id == j.ID {
+				jobs[i].Downloaded = offset
+				if offset < j.Size {
+					w.rate, w.bytes = rate, float64(j.Size-offset)
+					p.rate += rate
+					p.slots[id] = w.seconds()
+				}
+			}
 		}
-		break
+		workers = append(workers, w)
 	}
-	return 0, 0
+	if p.rate == 0 {
+		return p
+	}
+	// A staging or stalled job has no predictable finish time.
+	for _, w := range workers {
+		if w.rate == 0 {
+			return p
+		}
+	}
+	for len(workers) < q.workers {
+		workers = append(workers, queueEstimate{rate: p.rate / float64(len(workers))})
+	}
+	now := q.now()
+	for _, j := range jobs {
+		if !j.runnable(now) {
+			continue
+		}
+		next := &workers[0]
+		for i := 1; i < len(workers); i++ {
+			if workers[i].seconds() < next.seconds() {
+				next = &workers[i]
+			}
+		}
+		next.wait += queuePollInterval
+		next.bytes += float64(j.queuedBytes())
+		if j.Status == "Queued" {
+			p.slots[j.ID] = next.seconds()
+		}
+	}
+	for _, w := range workers {
+		p.seconds = max(p.seconds, w.seconds())
+	}
+	return p
 }
 
 func speedText(rate float64) string {
@@ -144,15 +188,19 @@ func speedText(rate float64) string {
 }
 
 type queueEstimate struct {
-	bytes float64
-	wait  time.Duration
+	rate, bytes float64
+	wait        time.Duration
 }
 
-func (e queueEstimate) timeLeft(rate float64) string {
-	if rate <= 0 {
-		return "0:00:00"
+func (e queueEstimate) seconds() float64 {
+	if e.rate == 0 {
+		return 0
 	}
-	seconds := math.Ceil(e.bytes/rate + e.wait.Seconds())
+	return e.bytes/e.rate + e.wait.Seconds()
+}
+
+func timeLeft(seconds float64) string {
+	seconds = math.Ceil(seconds)
 	// Keep even extreme advertised sizes within the Arr clients' TimeSpan range.
 	const maxSeconds = math.MaxInt64 / 10_000_000
 	if seconds > maxSeconds {

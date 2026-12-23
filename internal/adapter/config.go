@@ -22,6 +22,7 @@ type Config struct {
 	SearchKey, DownloadKey                             string
 	AllowDownloadDelete, DetailedLogs                  bool
 	MaxFileBytes, DailyBytes, MaxQueue                 int64
+	MaxConcurrentDownloads                             int
 	Retention                                          time.Duration
 	DownloadsEnabled, RSSEnabled                       bool
 	ServerDownloadsEnabled                             bool
@@ -130,6 +131,14 @@ func LoadConfig() (Config, error) {
 		return c, errors.New("RETENTION_DAYS exceeds 36500")
 	}
 	c.Retention = time.Duration(days) * 24 * time.Hour
+	switch env("MAX_CONCURRENT_DOWNLOADS", "1") {
+	case "1":
+		c.MaxConcurrentDownloads = 1
+	case "2":
+		c.MaxConcurrentDownloads = 2
+	default:
+		return c, errors.New("MAX_CONCURRENT_DOWNLOADS must be 1 or 2")
+	}
 	c.DownloadsEnabled, err = flag("DOWNLOADS_ENABLED")
 	if err != nil {
 		return c, err

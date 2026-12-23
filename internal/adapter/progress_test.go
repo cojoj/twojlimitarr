@@ -507,7 +507,7 @@ func TestSABSpeedAndTimeFormat(t *testing.T) {
 		}
 	}
 	for bytes, want := range map[float64]string{0: "0:00:00", 0.1: "0:00:01", 60: "0:01:00", 3661: "1:01:01", 86400: "1:00:00:00", 183845: "2:03:04:05", 1 << 62: "0:00:00"} {
-		if got := (queueEstimate{bytes: bytes}).timeLeft(1); got != want {
+		if got := timeLeft(bytes); got != want {
 			t.Errorf("%v bytes: got %q want %q", bytes, got, want)
 		}
 	}
