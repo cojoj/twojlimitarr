@@ -24,6 +24,12 @@ func main() {
 	}
 }
 func run() error {
+	if len(os.Args) == 4 && os.Args[1] == "--extract" {
+		if err := limitDecoder(); err != nil {
+			return err
+		}
+		return adapter.DecodeArchive(os.Args[2], os.Args[3])
+	}
 	if len(os.Args) >= 4 && os.Args[1] == "--probe" {
 		return runProbe(os.Args[2], os.Args[3:])
 	}

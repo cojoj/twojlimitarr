@@ -82,6 +82,6 @@ func (index tvIndex) episode(filename string) (int, int, int) {
 }
 
 func (index tvIndex) matches(src Source) bool {
-	id, season, ep := index.episode(src.Filename)
+	id, season, ep := index.episode(src.mediaName())
 	return id > 0 && id == src.SeriesID && season == src.Season && ep == src.Episode
 }

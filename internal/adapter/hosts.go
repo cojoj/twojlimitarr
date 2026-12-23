@@ -60,6 +60,17 @@ func (m mirror) rank(hosts []string) int {
 func (s Source) primary() mirror { return mirror{s.URL, s.Host} }
 
 func (s Source) sharesFile(other Source) bool {
+	if len(s.Parts) > 0 || len(other.Parts) > 0 {
+		// A pre-upgrade reference may identify just one volume of this set.
+		urls := map[string]bool{s.URL: true}
+		for _, p := range s.Parts {
+			urls[p.URL] = true
+		}
+		for _, m := range s.Mirrors {
+			urls[m.URL] = true
+		}
+		return urls[other.URL] || slices.ContainsFunc(other.Parts, func(p SearchRow) bool { return urls[p.URL] }) || slices.ContainsFunc(other.Mirrors, func(m mirror) bool { return urls[m.URL] })
+	}
 	if s.Filename != other.Filename || s.Size != other.Size {
 		return false
 	}
@@ -128,6 +139,13 @@ func (a *App) hostResults(rows []Source) ([]Source, error) {
 	groups := make(map[releaseKey]int)
 	out := make([]Source, 0, min(len(rows), 100))
 	for _, s := range rows {
+		// Never splice volumes from different hosts, even for equal totals.
+		if len(s.Parts) > 0 {
+			if len(out) < 100 {
+				out = append(out, s)
+			}
+			continue
+		}
 		key := s.releaseKey()
 		if i, ok := groups[key]; ok {
 			out[i].addMirror(s.primary(), a.Config.PreferredHosts)

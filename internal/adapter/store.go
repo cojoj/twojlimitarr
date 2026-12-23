@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -68,7 +69,7 @@ func OpenStore(path string) (*Store, error) {
 	if err = db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table'").Scan(&count); err != nil {
 		return fail(err)
 	}
-	if (count > 0 && app != 1414285127) || version > 6 {
+	if (count > 0 && app != 1414285127) || version > 7 {
 		return fail(errors.New("state database belongs to another application or schema; use a new Go state path"))
 	}
 	_, err = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA application_id=1414285127; PRAGMA secure_delete=ON;
@@ -236,6 +237,9 @@ func (s *Store) add(v Source, paused bool, category string, limit int64) (string
 			return "", err
 		}
 		if previous.sharesFile(v) {
+			if !slices.Equal(previous.Parts, v.Parts) {
+				return "", errors.New("archive volumes overlap another download")
+			}
 			return job.ID, nil
 		}
 	}
@@ -435,6 +439,12 @@ func (s *Store) initSecurity(version int, jobs []Job) error {
    confirm_at INTEGER NOT NULL DEFAULT 0);
  INSERT OR IGNORE INTO transfer_balance(id) VALUES(1);
  PRAGMA user_version=6;`); e != nil {
+			return e
+		}
+	}
+	// Older adapters cannot safely resume a job whose source is a set of volumes.
+	if version < 7 {
+		if _, e = tx.Exec("PRAGMA user_version=7"); e != nil {
 			return e
 		}
 	}

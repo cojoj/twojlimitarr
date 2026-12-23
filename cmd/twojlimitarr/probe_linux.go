@@ -57,3 +57,7 @@ func runProbe(binary string, args []string) error {
 	}
 	return unix.Exec(binary, append([]string{binary}, args...), []string{})
 }
+
+func limitDecoder() error {
+	return unix.Setrlimit(unix.RLIMIT_AS, &unix.Rlimit{Cur: 2 << 30, Max: 2 << 30})
+}

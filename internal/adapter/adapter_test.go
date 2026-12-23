@@ -95,7 +95,7 @@ func fixture(t *testing.T) (*App, *fakeProvider, *fakeCatalog) {
 	// Keep unrelated tests outside the daily rollover window.
 	q.now = func() time.Time { return time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC) }
 	q.freeSpace = func() (uint64, error) { return 1 << 40, nil }
-	q.validate = func(ctx context.Context, path string) error {
+	q.validate = func(ctx context.Context, path, _ string) error {
 		b, e := os.ReadFile(path)
 		if e != nil {
 			return e
@@ -415,7 +415,7 @@ func TestInvalidMediaResponsesRemainPaused(t *testing.T) {
 				return resp, nil
 			})}
 			if scenario == "invalid-media" {
-				a.Queue.validate = func(context.Context, string) error { return fail("downloaded file failed media validation") }
+				a.Queue.validate = func(context.Context, string, string) error { return fail("downloaded file failed media validation") }
 			}
 			if scenario == "disk-full" {
 				a.Queue.freeSpace = func() (uint64, error) { return 0, nil }

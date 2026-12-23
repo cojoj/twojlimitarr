@@ -1,0 +1,228 @@
+package adapter
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// Numbered raw media requires a second, equally sized file for publication.
+func (s Source) joinedSize() int64 {
+	if len(s.Parts) > 0 && (videoFile(s.Filename) || audioFile(s.Filename)) {
+		return s.Size
+	}
+	return 0
+}
+
+func (s Source) checkArchive(enabled bool) error {
+	if len(s.Parts) == 0 {
+		if enabled {
+			if archive, media := archiveMatch(s.Filename); archive != nil || media != nil {
+				return errors.New("archive settings changed; search again")
+			}
+		}
+		return nil
+	}
+	if !enabled {
+		return errors.New("archive extraction is disabled")
+	}
+	if s.joinedSize() > maxExtractedBytes {
+		return errors.New("download exceeds file limit")
+	}
+	return nil
+}
+
+func (q *Queue) currentVolume(id string, s Source) (Source, error) {
+	if len(s.Parts) == 0 {
+		return s, nil
+	}
+	j, err := q.store.Job(id)
+	if err != nil || j.SourceID != s.ID || j.Volume < 0 || j.Volume >= len(s.Parts) {
+		return Source{}, errInterrupted
+	}
+	return s.volume(j.Volume), nil
+}
+
+func (q *Queue) processArchive(ctx context.Context, j Job, s Source, folder string, meter *transferMeter) error {
+	if len(s.Parts) > maxVolumes || j.Volume < 0 || j.Volume > len(s.Parts) || j.Size != s.Size || q.maxFileBytes > 0 && s.Size > q.maxFileBytes {
+		return fail("invalid archive or download exceeds file limit")
+	}
+	stage := filepath.Join(folder, ".archive")
+	if j.Extracted != "" {
+		if !safeName(j.Extracted) {
+			return fail("invalid extracted filename")
+		}
+		if info, err := q.root.Lstat(filepath.Join(folder, j.Extracted)); err == nil {
+			if !info.Mode().IsRegular() || info.Size() != j.ExtractedSize {
+				return fail("unexpected extracted file")
+			}
+			return q.root.RemoveAll(stage)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if e := q.root.Mkdir(stage, 0700); e != nil && !errors.Is(e, os.ErrExist) {
+		return e
+	}
+	info, e := q.root.Lstat(stage)
+	if e != nil || !info.IsDir() {
+		return fail("invalid archive staging directory")
+	}
+	paths := make([]string, len(s.Parts))
+	var offset int64
+	for i, p := range s.Parts {
+		paths[i] = filepath.Join(stage, fmt.Sprintf("volume-%02d", i))
+		if i < j.Volume {
+			offset += p.Size
+		}
+	}
+	if offset != j.VolumeOffset {
+		return fail("invalid archive progress")
+	}
+	for i, path := range paths {
+		info, err := q.root.Lstat(path)
+		if err == nil {
+			if !info.Mode().IsRegular() || info.Size() != s.Parts[i].Size {
+				return fail("unexpected archive volume")
+			}
+			if i < j.Volume {
+				continue
+			}
+		} else {
+			if !errors.Is(err, os.ErrNotExist) || i < j.Volume {
+				return fail("missing completed archive volume")
+			}
+			if err = q.downloadVolume(ctx, j, &s, path, meter); err != nil {
+				return err
+			}
+		}
+		// Persist the next volume and clear the previous charge and validator
+		// together. A crash after rename can finish this step without a new POST.
+		if err = q.changePartial(ctx, j.ID, func(current *Job) error {
+			current.Volume = i + 1
+			current.VolumeVerified = false
+			current.VolumeOffset += s.Parts[i].Size
+			current.Downloaded = current.VolumeOffset
+			current.Validator, current.Server, current.AttemptID = "", nil, 0
+			j = *current
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	if err := q.recheck(ctx, j.ID, &s); err != nil {
+		return fail(err.Error())
+	}
+	return q.publishArchive(ctx, j.ID, s, folder, stage, paths)
+}
+
+func (q *Queue) downloadVolume(ctx context.Context, j Job, s *Source, path string, meter *transferMeter) error {
+	partial := path + ".part"
+	info, err := q.root.Lstat(partial)
+	if err == nil {
+		if !info.Mode().IsRegular() || info.Size() > s.Parts[j.Volume].Size {
+			return fail("invalid partial archive volume")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	if j.VolumeVerified {
+		if info == nil || info.Size() != s.Parts[j.Volume].Size {
+			return fail("missing or incomplete verified archive volume")
+		}
+		return q.root.Rename(partial, path)
+	}
+
+	if j.Volume == 0 && j.Server == nil {
+		if err := q.checkLaterVolumes(ctx, *s); err != nil {
+			return err
+		}
+	}
+	if err = q.download(ctx, j, s, partial, false, meter); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return q.root.Rename(partial, path)
+}
+
+func (q *Queue) checkLaterVolumes(ctx context.Context, s Source) error {
+	var server serverProvider
+	var files []serverFile
+	for i := 1; i < len(s.Parts); i++ {
+		file := s.volume(i)
+		quote, err := q.provider.Check(ctx, file)
+		if err != nil || quote.Server && !q.serverDownloads {
+			return fail("archive volume unavailable or requires server downloads")
+		}
+		if quote.Server {
+			// Share one snapshot for preflight. Submission always rechecks.
+			if server == nil {
+				server, files, err = q.listServerFiles(ctx)
+				if err != nil {
+					return err
+				}
+			}
+			existing, err := matchServerFile(files, file, "")
+			if err != nil {
+				return err
+			}
+			if existing != nil {
+				if _, err := existing.ready(); err != nil {
+					return err
+				}
+				continue
+			}
+		}
+		if _, err := q.transferCost(quote); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (q *Queue) publishArchive(ctx context.Context, id string, s Source, folder, stage string, paths []string) error {
+	temp := filepath.Join(stage, "extracted")
+	if err := q.root.Remove(temp); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	defer q.root.Remove(temp)
+	ext, size, err := q.extract(ctx, id, s, paths, temp)
+	if err != nil {
+		return err
+	}
+	if (s.CategoryID()/1000 == 2 || s.CategoryID()/1000 == 5) && !videoFile(ext) {
+		return fail("archive does not contain a video")
+	}
+	name := s.jobName()
+	if videoFile(name) || audioFile(name) {
+		name = strings.TrimSuffix(name, filepath.Ext(name))
+	}
+	name += ext
+	if !safeName(name) {
+		return fail("invalid extracted filename")
+	}
+	media := Source{Filename: name}
+	if err = q.validateFile(ctx, media, filepath.Join(q.directory, temp)); err != nil {
+		return err
+	}
+	target := filepath.Join(folder, name)
+	if _, err = q.root.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+		return fail("extracted target already exists")
+	}
+	if err = q.changePartial(ctx, id, func(current *Job) error {
+		current.Extracted, current.ExtractedSize = name, size
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err = q.root.Rename(temp, target); err != nil {
+		return err
+	}
+	return q.root.RemoveAll(stage)
+}

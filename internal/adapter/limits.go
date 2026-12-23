@@ -85,13 +85,31 @@ func (q *Queue) resolve(ctx context.Context, id string, src *Source, allowFallba
 	return q.waitForServer(ctx, id, src, server)
 }
 
+func (q *Queue) transferCost(quote FileQuote) (int64, error) {
+	if q.limits == (TransferLimits{}) {
+		return 0, nil
+	}
+	if quote.Charge == nil || *quote.Charge < 0 {
+		return 0, fail("TwojLimit did not provide a valid transfer cost")
+	}
+	if q.limits.Daily > 0 && *quote.Charge > q.limits.Daily {
+		return 0, fail("file exceeds the entire daily transfer limit")
+	}
+	return *quote.Charge, nil
+}
+
 func (q *Queue) submit(ctx context.Context, id string, src *Source, allowFallback bool) (string, *ServerTransfer, error) {
 	if err := ctx.Err(); err != nil {
 		return "", nil, err
 	}
-	quote, err := q.provider.Check(ctx, *src)
+	file, err := q.currentVolume(id, *src)
+	if err != nil {
+		return "", nil, err
+	}
+	quote, err := q.provider.Check(ctx, file)
 	if allowFallback && errors.Is(err, errFileUnavailable) && len(src.Mirrors) > 0 {
 		*src, quote, err = q.checkMirrors(ctx, id, *src)
+		file = *src
 		if errors.Is(err, errFileUnavailable) {
 			return "", nil, fail("TwojLimit rejected all matching hosts")
 		}
@@ -99,34 +117,31 @@ func (q *Queue) submit(ctx context.Context, id string, src *Source, allowFallbac
 	if err != nil {
 		return "", nil, fail("TwojLimit could not check selected download")
 	}
+	if len(src.Parts) > 0 && quote.Server && !q.serverDownloads {
+		return "", nil, fail("archive volume requires server downloads")
+	}
 	var server *ServerTransfer
 	var staging serverProvider
 	if quote.Server && q.serverDownloads {
-		staging, server, err = q.prepareServer(ctx, *src)
+		staging, server, err = q.prepareServer(ctx, file)
 		if err != nil {
 			return "", nil, err
 		}
 		if server.ID != "" {
 			// A stored copy needs no new charge, but still counts against a local byte cap.
-			if _, err := q.reserveDownload(ctx, id, src.Size, 0, server); err != nil {
+			if _, err := q.reserveDownload(ctx, id, file.Size, 0, server); err != nil {
 				return "", nil, err
 			}
 			return "", server, nil
 		}
 	}
-	var charge int64
-	if q.limits != (TransferLimits{}) {
-		if quote.Charge == nil || *quote.Charge < 0 {
-			return "", nil, fail("TwojLimit did not provide a valid transfer cost")
-		}
-		charge = *quote.Charge
-		if q.limits.Daily > 0 && charge > q.limits.Daily {
-			return "", nil, fail("file exceeds the entire daily transfer limit")
-		}
-		if q.limits.Reserve > 0 && charge > 0 {
-			if err := q.checkBalance(ctx, charge); err != nil {
-				return "", nil, err
-			}
+	charge, err := q.transferCost(quote)
+	if err != nil {
+		return "", nil, err
+	}
+	if q.limits.Reserve > 0 && charge > 0 {
+		if err := q.checkBalance(ctx, charge); err != nil {
+			return "", nil, err
 		}
 	}
 
@@ -143,7 +158,7 @@ func (q *Queue) submit(ctx context.Context, id string, src *Source, allowFallbac
 		if reservationErr = q.checkSpace(); reservationErr != nil {
 			return reservationErr
 		}
-		attempt, reservationErr = q.reserveDownload(ctx, id, src.Size, charge, server)
+		attempt, reservationErr = q.reserveDownload(ctx, id, file.Size, charge, server)
 		return reservationErr
 	}
 	var raw string

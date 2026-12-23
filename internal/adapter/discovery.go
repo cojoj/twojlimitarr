@@ -213,12 +213,15 @@ func (d *Discovery) Releases() ([]Source, error) {
 	seen := map[feedKey]int{}
 	grouped := d.app.Config.HostFallbackEnabled
 	for _, s := range rows {
+		if s.checkArchive(d.app.Config.ArchiveExtractionEnabled) != nil {
+			continue
+		}
 		m, ok := d.eligible[s.Key()]
 		if !ok || pending[s.Key()] || (m != nil && !m.matchesSource(s)) || (m == nil && !d.tv.matches(s)) {
 			continue
 		}
 		key := feedKey{releaseKey: s.releaseKey()}
-		if !grouped {
+		if !grouped || len(s.Parts) > 0 {
 			key.url = s.URL
 		}
 		if i, ok := seen[key]; ok {

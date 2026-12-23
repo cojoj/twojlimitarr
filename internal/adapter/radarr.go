@@ -150,7 +150,7 @@ func (m movie) matchesSource(src Source) bool {
 	return m.ID == src.MovieID && m.TMDB == src.TMDB && m.releaseName(src.Filename) == src.releaseName()
 }
 
-func (r *Radarr) eligible(ctx context.Context, src Source) error {
+func (r *Radarr) eligible(ctx context.Context, src Source, member string) error {
 	if r == nil {
 		return errRadarrCheck
 	}
@@ -162,10 +162,18 @@ func (r *Radarr) eligible(ctx context.Context, src Source) error {
 	if !m.missing() {
 		return errMovieUnavailable
 	}
-	if !m.matchesSource(src) {
+	matches := func(candidate movie) bool {
+		if member == "" {
+			return candidate.matchesSource(src)
+		}
+		// The member has no stored import name. Normalize its release group
+		// independently while keeping the original library identity.
+		return candidate.ID == src.MovieID && candidate.TMDB == src.TMDB && candidate.releaseName(member) != ""
+	}
+	if !matches(m) {
 		// The translation may arrive after an import or monitoring change.
 		latest, err := r.polishMovies(ctx, m.TMDB, 8<<20)
-		if err != nil || len(latest) != 1 || !latest[0].matchesSource(src) || (latest[0].MovieFileID == nil && latest[0].HasFile == nil) {
+		if err != nil || len(latest) != 1 || !matches(latest[0]) || (latest[0].MovieFileID == nil && latest[0].HasFile == nil) {
 			return errRadarrCheck
 		}
 		if !latest[0].missing() {

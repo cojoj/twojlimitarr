@@ -38,7 +38,9 @@ type Source struct {
 	Host       string    `json:"host"`
 	Mirrors    []mirror  `json:"mirrors,omitempty"`
 	Published  time.Time `json:"published"`
-	lastSeen   int64
+
+	Parts    []SearchRow `json:"parts,omitempty"`
+	lastSeen int64
 }
 
 func (s Source) releaseName() string {
@@ -100,6 +102,12 @@ type Job struct {
 	RetryAt    int64           `json:",omitempty"`
 	AttemptID  int64           `json:",omitempty"`
 	Server     *ServerTransfer `json:",omitempty"`
+
+	Volume         int    `json:",omitempty"`
+	VolumeVerified bool   `json:",omitempty"`
+	VolumeOffset   int64  `json:",omitempty"`
+	Extracted      string `json:",omitempty"`
+	ExtractedSize  int64  `json:",omitempty"`
 
 	RecoveryPending bool `json:",omitempty"`
 }

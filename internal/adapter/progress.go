@@ -98,8 +98,9 @@ func (j Job) queuedBytes() int64 {
 	if j.Downloaded >= j.Size {
 		return 0
 	}
-	if j.Validator == "" {
-		return j.Size
+	// A verified volume can be promoted without a range request.
+	if !j.VolumeVerified && j.Validator == "" {
+		return j.Size - j.VolumeOffset
 	}
 	return j.Size - j.Downloaded
 }

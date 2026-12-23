@@ -39,6 +39,7 @@ func NewApp(c Config, s *Store, p Provider, cat Catalog, q *Queue) *App {
 	q.detailedLogs = c.DetailedLogs
 	q.limits = c.Limits
 	q.serverDownloads = c.ServerDownloadsEnabled
+	q.archives = c.ArchiveExtractionEnabled
 	q.hostFallback = c.HostFallbackEnabled
 	a := &App{requests: make(chan struct{}, 32), Config: c, Store: s, Provider: p, Catalog: cat, Queue: q, cache: map[string]cachedSearch{}}
 	if c.RadarrURL != "" {
@@ -129,7 +130,7 @@ func (a *App) searchEpisodes(ctx context.Context, index tvIndex, show Series, se
 		queries = append([]string{stripParens.Replace(requested)}, queries...)
 	}
 	return a.searchTitles(ctx, "tv:"+strconv.Itoa(show.ID)+":", queries, suffix, func(src *Source) bool {
-		id, seasonNumber, episodeNumber := index.episode(src.Filename)
+		id, seasonNumber, episodeNumber := index.episode(src.mediaName())
 		if id != show.ID || season != anySeason && season != seasonNumber || ep > 0 && ep != episodeNumber {
 			return false
 		}
@@ -234,15 +235,8 @@ func (a *App) search(ctx context.Context, key, query string, accept func(*Source
 	}
 	rows := []Source{}
 	seen := map[string]bool{}
-	for _, row := range results[:min(len(results), 100)] {
-		if !safeName(row.Filename) || row.Size <= 0 {
-			continue
-		}
-		if !validSourceURL(row.URL) {
-			continue
-		}
-		src := Source{Filename: row.Filename, Size: row.Size, URL: row.URL, Host: row.Host, Category: classify(row.Filename)}
-		if !accept(&src) {
+	for _, src := range searchSources(results[:min(len(results), 100)], a.Config.ArchiveExtractionEnabled) {
+		if src.joinedSize() > maxExtractedBytes || !accept(&src) {
 			continue
 		}
 		src, err = a.Store.SaveSource(src)

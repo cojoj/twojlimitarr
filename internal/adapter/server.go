@@ -60,7 +60,7 @@ func (p *TwojLimit) serverFiles(ctx context.Context) ([]serverFile, error) {
 }
 
 // TwojLimit can quote the full cost even for a finished server copy.
-func (q *Queue) prepareServer(ctx context.Context, src Source) (serverProvider, *ServerTransfer, error) {
+func (q *Queue) listServerFiles(ctx context.Context) (serverProvider, []serverFile, error) {
 	p, ok := q.provider.(serverProvider)
 	if !ok {
 		return nil, nil, fail("server downloads unavailable")
@@ -68,6 +68,14 @@ func (q *Queue) prepareServer(ctx context.Context, src Source) (serverProvider, 
 	files, err := p.serverFiles(ctx)
 	if err != nil {
 		return nil, nil, fail("could not check files on TwojLimit server")
+	}
+	return p, files, nil
+}
+
+func (q *Queue) prepareServer(ctx context.Context, src Source) (serverProvider, *ServerTransfer, error) {
+	p, files, err := q.listServerFiles(ctx)
+	if err != nil {
+		return nil, nil, err
 	}
 	file, err := matchServerFile(files, src, "")
 	if err != nil {
@@ -128,6 +136,10 @@ func (q *Queue) waitForServer(ctx context.Context, id string, src *Source, serve
 	if !ok || !q.serverDownloads {
 		return "", fail("server download requires SERVER_DOWNLOADS_ENABLED")
 	}
+	volume, err := q.currentVolume(id, *src)
+	if err != nil {
+		return "", err
+	}
 	failures := 0
 	deadline := q.now().Add(2 * time.Hour)
 	for poll := 0; q.now().Before(deadline); poll++ {
@@ -150,7 +162,7 @@ func (q *Queue) waitForServer(ctx context.Context, id string, src *Source, serve
 			continue
 		}
 		failures = 0
-		file, err := matchServerFile(files, *src, server.ID)
+		file, err := matchServerFile(files, volume, server.ID)
 		if err != nil {
 			return "", err
 		}
