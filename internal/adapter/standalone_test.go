@@ -322,7 +322,7 @@ func TestStandaloneDedupCategoryPersistenceAndLegacyState(t *testing.T) {
 	}
 	var version int
 	s.db.QueryRow("PRAGMA user_version").Scan(&version)
-	if version != 6 {
+	if version != 7 {
 		t.Fatal("schema version not upgraded")
 	}
 }
@@ -456,7 +456,7 @@ func TestStandaloneTransferValidation(t *testing.T) {
 		t.Run(tc.name+tc.contentType+fmt.Sprint(tc.size), func(t *testing.T) {
 			a, p := standalone(t)
 			p.rows = []SearchRow{{Filename: tc.name, Size: tc.size, URL: "https://files.example.test/fixture"}}
-			a.Queue.validate = func(context.Context, string) error {
+			a.Queue.validate = func(context.Context, string, string) error {
 				t.Error("non-media passed to ffprobe")
 				return errors.New("unexpected probe")
 			}
@@ -524,7 +524,7 @@ func TestAudioProbeRequiresAudioAndPositiveDuration(t *testing.T) {
 		if err := os.WriteFile(bin, []byte(body), 0700); err != nil {
 			t.Fatal(err)
 		}
-		if err := validateMedia(exec.CommandContext(context.Background(), bin), "fixture.flac.part"); (err == nil) != tc.ok {
+		if err := validateMedia(exec.CommandContext(context.Background(), bin), "fixture.flac"); (err == nil) != tc.ok {
 			t.Fatal(tc, err)
 		}
 	}

@@ -43,6 +43,7 @@ type Queue struct {
 	enabled         bool
 	serverDownloads bool
 	hostFallback    bool
+	archives        bool
 	maxFileBytes    int64
 	dailyBytes      int64
 	limits          TransferLimits
@@ -51,7 +52,7 @@ type Queue struct {
 	detailedLogs    bool
 	root            *os.Root
 	client          *http.Client
-	validate        func(context.Context, string) error
+	validate        func(ctx context.Context, path, filename string) error
 	freeSpace       func() (uint64, error)
 	workers         int
 	submitting      chan struct{}
@@ -84,7 +85,7 @@ func NewQueue(s *Store, p Provider, c Catalog, dir, ffprobe string, enabled bool
 	q.space = make(map[string]*int64)
 	q.submitting = make(chan struct{}, 1)
 	if ffprobe != "" {
-		q.validate = func(ctx context.Context, path string) error {
+		q.validate = func(ctx context.Context, path, filename string) error {
 			relative, err := filepath.Rel(dir, path)
 			if err != nil {
 				return err
@@ -102,7 +103,7 @@ func NewQueue(s *Store, p Provider, c Catalog, dir, ffprobe string, enabled bool
 			defer cancel()
 			cmd := exec.CommandContext(ctx, "/proc/self/exe", "--probe", ffprobe, "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,mpegts,mpeg,asf,mp3,flac,wav,ogg,aac,aiff", "-show_entries", "stream=codec_type:format=duration", "-of", "json", "/proc/self/fd/3")
 			cmd.ExtraFiles = []*os.File{file}
-			return validateMedia(cmd, path)
+			return validateMedia(cmd, filename)
 		}
 	}
 	q.freeSpace = func() (uint64, error) {
@@ -162,7 +163,7 @@ func (q *Queue) recheck(ctx context.Context, id string, src *Source) error {
 
 func (q *Queue) eligible(ctx context.Context, src Source) error {
 	if src.MovieID != 0 {
-		return q.radarr.eligible(ctx, src)
+		return q.radarr.eligible(ctx, src, "")
 	}
 	if src.SeriesID == 0 {
 		return nil
@@ -209,7 +210,7 @@ func (q *Queue) eligible(ctx context.Context, src Source) error {
 // Media probing is optional; without it a download is accepted on the transfer checks alone.
 func (q *Queue) validateFile(ctx context.Context, src Source, path string) error {
 	if q.validate != nil && (videoFile(src.Filename) || audioFile(src.Filename)) {
-		return q.validate(ctx, path)
+		return q.validate(ctx, path, src.Filename)
 	}
 	return nil
 }
@@ -242,6 +243,9 @@ func (q *Queue) Add(ctx context.Context, id string, paused bool, category string
 	s, e := q.store.Source(id)
 	if e != nil {
 		return "", e
+	}
+	if err := s.checkArchive(q.archives); err != nil {
+		return "", err
 	}
 	if q.unmatchedMovie(s) {
 		// Plain searches and previously issued references can also point to a library movie.
@@ -429,6 +433,9 @@ func (q *Queue) process(ctx context.Context, id string, firstAttempt bool, meter
 	if e != nil {
 		return e
 	}
+	if err := s.checkArchive(q.archives); err != nil {
+		return fail(err.Error())
+	}
 	if err := q.eligible(ctx, s); err != nil {
 		return fail(err.Error())
 	}
@@ -441,6 +448,9 @@ func (q *Queue) process(ctx context.Context, id string, firstAttempt bool, meter
 	folder := filepath.Join(j.DownloadCategory(), id)
 	if e = q.root.MkdirAll(folder, 0700); e != nil {
 		return e
+	}
+	if len(s.Parts) > 0 {
+		return q.processArchive(ctx, j, s, folder, meter)
 	}
 	target := filepath.Join(folder, s.releaseName())
 	// Keep the partial path stable if Radarr identifies a generic grab later.
@@ -469,22 +479,38 @@ func (q *Queue) process(ctx context.Context, id string, firstAttempt bool, meter
 	if q.maxFileBytes > 0 && s.Size > q.maxFileBytes {
 		return fail("download exceeds file limit")
 	}
-	if _, e = q.preflight(ctx, j, s, part); e != nil {
+	if e = q.download(ctx, j, &s, part, q.hostFallback && firstAttempt && errors.Is(partErr, os.ErrNotExist), meter); e != nil {
+		return e
+	}
+	if e = q.validateFile(ctx, s, filepath.Join(q.directory, part)); e != nil {
+		return e
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return q.root.Rename(part, filepath.Join(folder, s.releaseName()))
+}
+
+func (q *Queue) download(ctx context.Context, j Job, s *Source, part string, fallback bool, meter *transferMeter) error {
+	id := j.ID
+	file := s.volume(j.Volume)
+	if _, e := q.preflight(ctx, j, *s, part); e != nil {
 		return e
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	if q.detailedLogs {
-		log.Printf("job %s downloading: %s", id, printable(s.Filename, 240))
+		log.Printf("job %s downloading: %s", id, printable(file.Filename, 240))
 	} else {
 		log.Printf("job %s downloading", id)
 	}
 	var raw string
+	var e error
 	if j.Server != nil {
-		raw, e = q.waitForServer(ctx, id, &s, j.Server)
+		raw, e = q.waitForServer(ctx, id, s, j.Server)
 	} else {
-		raw, e = q.resolve(ctx, id, &s, q.hostFallback && firstAttempt && errors.Is(partErr, os.ErrNotExist))
+		raw, e = q.resolve(ctx, id, s, fallback)
 	}
 	if e != nil {
 		return e
@@ -496,7 +522,7 @@ func (q *Queue) process(ctx context.Context, id string, firstAttempt bool, meter
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		e = q.transfer(ctx, id, s, raw, part, meter)
+		e = q.transfer(ctx, id, *s, raw, part, meter)
 		if e == nil {
 			break
 		}
@@ -514,13 +540,7 @@ func (q *Queue) process(ctx context.Context, id string, firstAttempt bool, meter
 	if e != nil {
 		return e
 	}
-	if e = q.validateFile(ctx, s, filepath.Join(q.directory, part)); e != nil {
-		return e
-	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	return q.root.Rename(part, filepath.Join(folder, s.releaseName()))
+	return nil
 }
 
 // Serialize each destructive change with pause and delete. The worker keeps
@@ -534,7 +554,8 @@ func (q *Queue) changePartial(ctx context.Context, id string, change func(*Job) 
 	})
 }
 
-func (q *Queue) preflight(ctx context.Context, j Job, s Source, part string) (int64, error) {
+func (q *Queue) preflight(ctx context.Context, j Job, source Source, part string) (int64, error) {
+	s := source.volume(j.Volume)
 	var offset int64
 	if info, e := q.root.Lstat(part); e == nil {
 		if !info.Mode().IsRegular() {
@@ -549,7 +570,7 @@ func (q *Queue) preflight(ctx context.Context, j Job, s Source, part string) (in
 	}
 	// Reclaim an unusable partial and reserve the full restart together,
 	// so another worker cannot take that space between the two steps.
-	discard := j.Validator == "" && offset > 0 && offset < s.Size
+	discard := offset > 0 && ((j.Validator == "" && offset < s.Size) || (len(source.Parts) > 0 && offset == s.Size))
 	q.spaceMu.Lock()
 	defer q.spaceMu.Unlock()
 	if ctx.Err() != nil {
@@ -560,7 +581,7 @@ func (q *Queue) preflight(ctx context.Context, j Job, s Source, part string) (in
 			if err := q.root.Remove(part); err != nil {
 				return fail("cannot discard non-resumable partial download")
 			}
-			current.Downloaded = 0
+			current.Downloaded = j.VolumeOffset
 			return nil
 		})
 		if err != nil {
@@ -568,7 +589,7 @@ func (q *Queue) preflight(ctx context.Context, j Job, s Source, part string) (in
 		}
 		offset = 0
 	}
-	remaining := s.Size - offset
+	remaining := j.Size - j.VolumeOffset - offset + source.joinedSize()
 	q.space[j.ID] = &remaining
 	err := q.checkSpaceLocked()
 	if err != nil {
@@ -597,12 +618,13 @@ func (q *Queue) checkSpaceLocked() error {
 	return nil
 }
 
-func (q *Queue) transfer(ctx context.Context, id string, s Source, raw, part string, meter *transferMeter) error {
+func (q *Queue) transfer(ctx context.Context, id string, source Source, raw, part string, meter *transferMeter) error {
 	j, e := q.store.Job(id)
 	if e != nil {
 		return e
 	}
-	offset, e := q.preflight(ctx, j, s, part)
+	s := source.volume(j.Volume)
+	offset, e := q.preflight(ctx, j, source, part)
 	if e != nil {
 		return e
 	}
@@ -648,7 +670,9 @@ func (q *Queue) transfer(ctx context.Context, id string, s Source, raw, part str
 		return fail("unexpected encoded download")
 	}
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-	if strings.Contains(ct, "html") || ((videoFile(s.Filename) || audioFile(s.Filename)) && (strings.Contains(ct, "text/") || strings.Contains(ct, "json"))) || (strings.Contains(ct, "json") && !strings.HasSuffix(strings.ToLower(s.Filename), ".json")) {
+	media := videoFile(source.Filename) || audioFile(source.Filename)
+	if strings.Contains(ct, "html") || (media && strings.Contains(ct, "text/")) ||
+		(strings.Contains(ct, "json") && !strings.HasSuffix(strings.ToLower(source.Filename), ".json")) {
 		return fail("download returned a page instead of media")
 	}
 	if resp.ContentLength >= 0 && resp.ContentLength != s.Size-offset {
@@ -674,10 +698,10 @@ func (q *Queue) transfer(ctx context.Context, id string, s Source, raw, part str
 	e = q.changePartial(ctx, id, func(current *Job) error {
 		var err error
 		f, err = q.root.OpenFile(part, flags, 0600)
-		current.Validator, current.Downloaded = validator, offset
+		current.Validator, current.Downloaded = validator, j.VolumeOffset+offset
 		return err
 	})
-	remaining := s.Size - offset
+	remaining := j.Size - j.VolumeOffset - offset + source.joinedSize()
 	if f != nil {
 		q.space[id] = &remaining
 		defer f.Close()
@@ -686,12 +710,12 @@ func (q *Queue) transfer(ctx context.Context, id string, s Source, raw, part str
 	if e != nil {
 		return e
 	}
-	meter.start(id, offset)
+	meter.start(id, j.VolumeOffset+offset)
 	saved := offset
 	defer func() {
 		// Keep the last partial second visible after a pause or transport retry.
 		if offset != saved {
-			_ = q.store.Mutate(id, func(j *Job) error { j.Downloaded = offset; return nil })
+			_ = q.store.Mutate(id, func(j *Job) error { j.Downloaded = j.VolumeOffset + offset; return nil })
 		}
 		meter.stop()
 	}()
@@ -704,6 +728,12 @@ func (q *Queue) transfer(ctx context.Context, id string, s Source, raw, part str
 		n, readErr := resp.Body.Read(buffer)
 		if n > 0 {
 			if int64(n) > s.Size-offset {
+				if len(source.Parts) > 0 {
+					if err := f.Truncate(0); err != nil {
+						return err
+					}
+					offset = 0
+				}
 				return fail("download exceeded advertised size")
 			}
 			// Each writer owns its counter. A disk sample must observe the
@@ -716,9 +746,9 @@ func (q *Queue) transfer(ctx context.Context, id string, s Source, raw, part str
 				return fail("could not write download")
 			}
 			offset += int64(n)
-			meter.record(offset)
+			meter.record(j.VolumeOffset + offset)
 			if time.Since(last) >= time.Second {
-				if e = q.store.Mutate(id, func(j *Job) error { j.Downloaded = offset; return nil }); e != nil {
+				if e = q.store.Mutate(id, func(j *Job) error { j.Downloaded = j.VolumeOffset + offset; return nil }); e != nil {
 					return e
 				}
 				saved = offset
@@ -736,13 +766,19 @@ func (q *Queue) transfer(ctx context.Context, id string, s Source, raw, part str
 	if e = f.Sync(); e != nil {
 		return e
 	}
-	if e = q.store.Mutate(id, func(j *Job) error { j.Downloaded = offset; return nil }); e != nil {
-		return e
-	}
-	saved = offset
 	if offset != s.Size {
 		return errTransport
 	}
+	// A full-length .part can still have a broken final chunk. Record clean
+	// EOF and sync before a pause or restart can promote an archive volume.
+	if e = q.store.Mutate(id, func(j *Job) error {
+		j.Downloaded = j.VolumeOffset + offset
+		j.VolumeVerified = len(source.Parts) > 0
+		return nil
+	}); e != nil {
+		return e
+	}
+	saved = offset
 	return nil
 }
 func (q *Queue) Action(id, action string, deleteData bool) error {
@@ -807,7 +843,7 @@ func (b *boundedBuffer) Write(p []byte) (int, error) {
 	}
 	return b.buf.Write(p)
 }
-func validateMedia(cmd *exec.Cmd, path string) error {
+func validateMedia(cmd *exec.Cmd, filename string) error {
 	var out boundedBuffer
 	cmd.Env = []string{}
 	cmd.Stdout = &out
@@ -827,17 +863,17 @@ func validateMedia(cmd *exec.Cmd, path string) error {
 		return fail("downloaded file failed media validation")
 	}
 	duration, e := strconv.ParseFloat(info.Format.Duration, 64)
-	video := false
+	found := false
 	want := "video"
-	if audioFile(strings.TrimSuffix(path, ".part")) {
+	if audioFile(filename) {
 		want = "audio"
 	}
 	for _, s := range info.Streams {
 		if s.Type == want {
-			video = true
+			found = true
 		}
 	}
-	if e != nil || duration <= 0 || math.IsNaN(duration) || math.IsInf(duration, 0) || !video {
+	if e != nil || duration <= 0 || math.IsNaN(duration) || math.IsInf(duration, 0) || !found {
 		return fail("downloaded file failed media validation")
 	}
 	return nil

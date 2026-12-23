@@ -25,7 +25,7 @@ type Config struct {
 	MaxConcurrentDownloads                             int
 	Retention                                          time.Duration
 	DownloadsEnabled, RSSEnabled                       bool
-	ServerDownloadsEnabled                             bool
+	ServerDownloadsEnabled, ArchiveExtractionEnabled   bool
 	PreferredHosts                                     []string
 	HostFallbackEnabled                                bool
 	RSSSince                                           time.Time
@@ -147,6 +147,9 @@ func LoadConfig() (Config, error) {
 		return c, err
 	}
 	if c.HostFallbackEnabled, err = flag("HOST_FALLBACK_ENABLED"); err != nil {
+		return c, err
+	}
+	if c.ArchiveExtractionEnabled, err = flag("ARCHIVE_EXTRACTION_ENABLED"); err != nil {
 		return c, err
 	}
 	c.ServerDownloadsEnabled, err = flag("SERVER_DOWNLOADS_ENABLED")

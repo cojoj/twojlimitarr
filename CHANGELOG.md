@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.10.0
+
+### Archive extraction and multipart downloads
+
+Set `ARCHIVE_EXTRACTION_ENABLED=true` to extract a single media file from ZIP, RAR and 7z archives, or join numbered media files. The default stays off.
+
+- Multipart results appear as one job with combined progress. Each volume has its own transfer checks and potential charge. Completed volumes survive a pause or restart.
+- Sets must have consecutive parts on one host and a shorter final part. The provider does not supply a manifest. Missing parts, encryption or unsupported contents can still cause failure after a charge.
+- Extraction runs in a separate process. Only the selected media file reaches the completed job folder. Keep space for the volumes and output together.
+
+#### Before upgrading
+
+Let downloads finish, check for pending charges, stop the adapter and back up the entire `state` directory. Startup upgrades SQLite to schema 7 even with extraction disabled. Older versions cannot resume multipart jobs. Restore the matching state backup to roll back.
+
 ## 0.9.0
 
 ### Concurrent downloads
