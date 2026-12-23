@@ -35,6 +35,7 @@ type App struct {
 
 func NewApp(c Config, s *Store, p Provider, cat Catalog, q *Queue) *App {
 	q.maxFileBytes, q.dailyBytes, q.maxQueue = c.MaxFileBytes, c.DailyBytes, c.MaxQueue
+	q.workers = max(1, c.MaxConcurrentDownloads)
 	q.detailedLogs = c.DetailedLogs
 	q.limits = c.Limits
 	q.serverDownloads = c.ServerDownloadsEnabled

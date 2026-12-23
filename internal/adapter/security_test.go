@@ -262,12 +262,25 @@ func TestSecurityConfig(t *testing.T) {
 		t.Setenv(key+"_FILE", "")
 		t.Setenv(key, strings.Repeat(key, 4))
 	}
-	for _, key := range []string{"TMDB_ACCESS_TOKEN", "TMDB_ACCESS_TOKEN_FILE", "SONARR_URL", "SONARR_API_KEY", "SONARR_API_KEY_FILE", "RADARR_URL", "RADARR_API_KEY", "RADARR_API_KEY_FILE", "RSS_ENABLED", "RETENTION_DAYS", "DETAILED_LOGS", "ALLOW_DOWNLOAD_DELETE", "MAX_FILE_BYTES", "MAX_QUEUE_SIZE", "DAILY_TRANSFER_BYTES"} {
+	for _, key := range []string{"TMDB_ACCESS_TOKEN", "TMDB_ACCESS_TOKEN_FILE", "SONARR_URL", "SONARR_API_KEY", "SONARR_API_KEY_FILE", "RADARR_URL", "RADARR_API_KEY", "RADARR_API_KEY_FILE", "RSS_ENABLED", "RETENTION_DAYS", "DETAILED_LOGS", "ALLOW_DOWNLOAD_DELETE", "MAX_FILE_BYTES", "MAX_QUEUE_SIZE", "MAX_CONCURRENT_DOWNLOADS", "DAILY_TRANSFER_BYTES"} {
 		t.Setenv(key, "")
 	}
-	if c, e := LoadConfig(); e != nil || c.SearchKey == "" || c.DownloadKey == "" || c.DetailedLogs || c.AllowDownloadDelete || c.Retention != 30*24*time.Hour {
+	if c, e := LoadConfig(); e != nil || c.SearchKey == "" || c.DownloadKey == "" || c.DetailedLogs || c.AllowDownloadDelete || c.MaxConcurrentDownloads != 1 || c.Retention != 30*24*time.Hour {
 		t.Fatal("unsafe defaults", e)
 	}
+	t.Run("concurrent downloads", func(t *testing.T) {
+		for _, invalid := range []string{"0", "-1", "3", "two"} {
+			t.Setenv("MAX_CONCURRENT_DOWNLOADS", invalid)
+			if _, err := LoadConfig(); err == nil {
+				t.Fatalf("allowed concurrency %q", invalid)
+			}
+		}
+		t.Setenv("MAX_CONCURRENT_DOWNLOADS", "2")
+		c, err := LoadConfig()
+		if err != nil || c.MaxConcurrentDownloads != 2 {
+			t.Fatal("two downloads should be allowed", err)
+		}
+	})
 	for k, v := range map[string]string{"SEARCH_API_KEY": os.Getenv("ADAPTER_API_KEY"), "DOWNLOAD_API_KEY": "short", "DAILY_TRANSFER_BYTES": "-1", "MAX_FILE_BYTES": "ten", "MAX_QUEUE_SIZE": "-3", "RETENTION_DAYS": "36501", "ALLOW_DOWNLOAD_DELETE": "maybe"} {
 		t.Run(k, func(t *testing.T) {
 			t.Setenv(k, v)

@@ -53,11 +53,17 @@ type Queue struct {
 	client          *http.Client
 	validate        func(context.Context, string) error
 	freeSpace       func() (uint64, error)
-	processMu       sync.Mutex
-	meter           transferMeter
+	workers         int
+	submitting      chan struct{}
 	actionMu        sync.Mutex
-	activeID        string
-	cancel          context.CancelFunc
+	active          map[string]*activeDownload
+	spaceMu         sync.RWMutex
+	space           map[string]*int64
+}
+
+type activeDownload struct {
+	cancel context.CancelFunc
+	meter  transferMeter
 }
 
 func NewQueue(s *Store, p Provider, c Catalog, dir, ffprobe string, enabled bool) (*Queue, error) {
@@ -73,6 +79,10 @@ func NewQueue(s *Store, p Provider, c Catalog, dir, ffprobe string, enabled bool
 		return nil, e
 	}
 	q := &Queue{store: s, provider: p, catalog: c, directory: dir, enabled: enabled, root: root, client: downloadClient(), now: time.Now}
+	q.workers = 1
+	q.active = make(map[string]*activeDownload)
+	q.space = make(map[string]*int64)
+	q.submitting = make(chan struct{}, 1)
 	if ffprobe != "" {
 		q.validate = func(ctx context.Context, path string) error {
 			relative, err := filepath.Rel(dir, path)
@@ -262,6 +272,14 @@ func (j Job) runnable(now time.Time) bool {
 }
 
 func (q *Queue) Run(ctx context.Context) {
+	var workers sync.WaitGroup
+	for range q.workers {
+		workers.Go(func() { q.worker(ctx) })
+	}
+	workers.Wait()
+}
+
+func (q *Queue) worker(ctx context.Context) {
 	for {
 		if ctx.Err() != nil {
 			return
@@ -270,8 +288,7 @@ func (q *Queue) Run(ctx context.Context) {
 			jobs, e := q.store.Jobs()
 			if e == nil {
 				for _, j := range jobs {
-					if j.runnable(q.now()) {
-						q.Process(ctx, j.ID)
+					if j.runnable(q.now()) && q.Process(ctx, j.ID) {
 						break
 					}
 				}
@@ -284,15 +301,20 @@ func (q *Queue) Run(ctx context.Context) {
 		}
 	}
 }
-func (q *Queue) Process(parent context.Context, id string) {
-	q.processMu.Lock()
-	defer q.processMu.Unlock()
+
+// Workers may see the same queue snapshot. Only the worker that claims
+// the job stops scanning, and a cancelled attempt owns its slot until exit.
+func (q *Queue) Process(parent context.Context, id string) bool {
 	if !q.enabled || parent.Err() != nil {
-		return
+		return false
 	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	q.actionMu.Lock()
+	if q.active[id] != nil || len(q.active) >= q.workers {
+		q.actionMu.Unlock()
+		return false
+	}
 	var firstAttempt bool
 	e := q.store.Mutate(id, func(j *Job) error {
 		if !j.runnable(q.now()) {
@@ -311,16 +333,18 @@ func (q *Queue) Process(parent context.Context, id string) {
 	})
 	if e != nil {
 		q.actionMu.Unlock()
-		return
+		return false
 	}
-	q.activeID = id
-	q.cancel = cancel
+	active := &activeDownload{cancel: cancel}
+	q.active[id] = active
 	q.actionMu.Unlock()
-	e = q.process(ctx, id, firstAttempt)
+	e = q.process(ctx, id, firstAttempt, &active.meter)
+	q.spaceMu.Lock()
+	delete(q.space, id)
+	q.spaceMu.Unlock()
 	q.actionMu.Lock()
 	defer q.actionMu.Unlock()
-	q.activeID = ""
-	q.cancel = nil
+	delete(q.active, id)
 	var failure string
 	saveErr := q.store.Mutate(id, func(j *Job) error {
 		if j.Status != "Downloading" {
@@ -329,7 +353,7 @@ func (q *Queue) Process(parent context.Context, id string) {
 		if ctx.Err() != nil {
 			return q.store.recoverDownload(j, q.Webhooks != nil)
 		}
-		var pause *dailyPause
+		var pause *budgetPause
 		if errors.As(e, &pause) {
 			j.Status, j.Error, j.RetryAt = "Paused", pause.Error(), pause.until
 			log.Printf("job %s paused: %s", id, j.Error)
@@ -355,6 +379,7 @@ func (q *Queue) Process(parent context.Context, id string) {
 	if err == nil && j.Status == "Deleted" && j.DeleteData {
 		_ = q.removeFiles(id)
 	}
+	return true
 }
 func safeDownloadError(e error) string {
 	if errors.Is(e, errTransport) {
@@ -395,7 +420,7 @@ type downloadError struct{ message string }
 
 func (e *downloadError) Error() string { return e.message }
 func fail(s string) error              { return &downloadError{s} }
-func (q *Queue) process(ctx context.Context, id string, firstAttempt bool) error {
+func (q *Queue) process(ctx context.Context, id string, firstAttempt bool, meter *transferMeter) error {
 	j, e := q.store.Job(id)
 	if e != nil {
 		return e
@@ -444,7 +469,7 @@ func (q *Queue) process(ctx context.Context, id string, firstAttempt bool) error
 	if q.maxFileBytes > 0 && s.Size > q.maxFileBytes {
 		return fail("download exceeds file limit")
 	}
-	if _, e = q.preflight(j, s, part); e != nil {
+	if _, e = q.preflight(ctx, j, s, part); e != nil {
 		return e
 	}
 	if ctx.Err() != nil {
@@ -471,7 +496,7 @@ func (q *Queue) process(ctx context.Context, id string, firstAttempt bool) error
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		e = q.transfer(ctx, id, s, raw, part)
+		e = q.transfer(ctx, id, s, raw, part, meter)
 		if e == nil {
 			break
 		}
@@ -497,7 +522,19 @@ func (q *Queue) process(ctx context.Context, id string, firstAttempt bool) error
 	}
 	return q.root.Rename(part, filepath.Join(folder, s.releaseName()))
 }
-func (q *Queue) preflight(j Job, s Source, part string) (int64, error) {
+
+// Serialize each destructive change with pause and delete. The worker keeps
+// exclusive ownership of the job until Process returns, even on quick resume.
+func (q *Queue) changePartial(ctx context.Context, id string, change func(*Job) error) error {
+	return q.store.Mutate(id, func(j *Job) error {
+		if ctx.Err() != nil || j.Status != "Downloading" || j.Archived {
+			return errInterrupted
+		}
+		return change(j)
+	})
+}
+
+func (q *Queue) preflight(ctx context.Context, j Job, s Source, part string) (int64, error) {
 	var offset int64
 	if info, e := q.root.Lstat(part); e == nil {
 		if !info.Mode().IsRegular() {
@@ -510,24 +547,62 @@ func (q *Queue) preflight(j Job, s Source, part string) (int64, error) {
 	if offset > s.Size || s.Size <= 0 {
 		return 0, fail("partial file exceeds advertised size")
 	}
-	if j.Validator == "" {
+	// Reclaim an unusable partial and reserve the full restart together,
+	// so another worker cannot take that space between the two steps.
+	discard := j.Validator == "" && offset > 0 && offset < s.Size
+	q.spaceMu.Lock()
+	defer q.spaceMu.Unlock()
+	if ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	if discard {
+		err := q.changePartial(ctx, j.ID, func(current *Job) error {
+			if err := q.root.Remove(part); err != nil {
+				return fail("cannot discard non-resumable partial download")
+			}
+			current.Downloaded = 0
+			return nil
+		})
+		if err != nil {
+			return 0, err
+		}
 		offset = 0
 	}
-	free, e := q.freeSpace()
-	if e != nil {
-		return 0, fail("could not check free download space")
+	remaining := s.Size - offset
+	q.space[j.ID] = &remaining
+	err := q.checkSpaceLocked()
+	if err != nil {
+		delete(q.space, j.ID)
 	}
-	if free < uint64(s.Size-offset)+1<<30 {
-		return 0, fail("insufficient free download space")
-	}
-	return offset, nil
+	return offset, err
 }
-func (q *Queue) transfer(ctx context.Context, id string, s Source, raw, part string) error {
+
+func (q *Queue) checkSpace() error {
+	q.spaceMu.Lock()
+	defer q.spaceMu.Unlock()
+	return q.checkSpaceLocked()
+}
+
+func (q *Queue) checkSpaceLocked() error {
+	free, err := q.freeSpace()
+	if err != nil {
+		return fail("could not check free download space")
+	}
+	for _, reserved := range q.space {
+		free -= min(free, uint64(*reserved))
+	}
+	if free < gib {
+		return fail("insufficient free download space")
+	}
+	return nil
+}
+
+func (q *Queue) transfer(ctx context.Context, id string, s Source, raw, part string, meter *transferMeter) error {
 	j, e := q.store.Job(id)
 	if e != nil {
 		return e
 	}
-	offset, e := q.preflight(j, s, part)
+	offset, e := q.preflight(ctx, j, s, part)
 	if e != nil {
 		return e
 	}
@@ -537,6 +612,11 @@ func (q *Queue) transfer(ctx context.Context, id string, s Source, raw, part str
 	}
 	req.Header.Set("Accept-Encoding", "identity")
 	req.Header.Set("User-Agent", "TwojLimitarr/"+Version)
+	// A broken final chunk can leave every advertised byte on disk.
+	// Restart on the same URL to avoid an unsatisfiable range.
+	if offset >= s.Size || j.Validator == "" {
+		offset = 0
+	}
 	if offset > 0 {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 		req.Header.Set("If-Range", j.Validator)
@@ -581,28 +661,39 @@ func (q *Queue) transfer(ctx context.Context, id string, s Source, raw, part str
 	if offset > 0 && validator != j.Validator {
 		return fail("file changed during resumed download")
 	}
-	if e = q.store.Mutate(id, func(j *Job) error { j.Validator = validator; j.Downloaded = offset; return nil }); e != nil {
-		return e
-	}
 	flags := os.O_CREATE | os.O_WRONLY
 	if offset > 0 {
 		flags |= os.O_APPEND
 	} else {
 		flags |= os.O_TRUNC
 	}
-	f, e := q.root.OpenFile(part, flags, 0600)
+	// If Range was ignored, truncation releases the old partial's bytes.
+	// Reserve them again before another worker can claim the freed space.
+	q.spaceMu.Lock()
+	var f *os.File
+	e = q.changePartial(ctx, id, func(current *Job) error {
+		var err error
+		f, err = q.root.OpenFile(part, flags, 0600)
+		current.Validator, current.Downloaded = validator, offset
+		return err
+	})
+	remaining := s.Size - offset
+	if f != nil {
+		q.space[id] = &remaining
+		defer f.Close()
+	}
+	q.spaceMu.Unlock()
 	if e != nil {
 		return e
 	}
-	defer f.Close()
-	q.meter.start(id, offset)
+	meter.start(id, offset)
 	saved := offset
 	defer func() {
 		// Keep the last partial second visible after a pause or transport retry.
 		if offset != saved {
 			_ = q.store.Mutate(id, func(j *Job) error { j.Downloaded = offset; return nil })
 		}
-		q.meter.stop()
+		meter.stop()
 	}()
 	buffer := make([]byte, 256*1024)
 	last := time.Now()
@@ -615,12 +706,17 @@ func (q *Queue) transfer(ctx context.Context, id string, s Source, raw, part str
 			if int64(n) > s.Size-offset {
 				return fail("download exceeded advertised size")
 			}
+			// Each writer owns its counter. A disk sample must observe the
+			// write and the corresponding reduction together.
+			q.spaceMu.RLock()
 			written, e := f.Write(buffer[:n])
+			remaining -= int64(written)
+			q.spaceMu.RUnlock()
 			if e != nil || written != n {
 				return fail("could not write download")
 			}
 			offset += int64(n)
-			q.meter.record(offset)
+			meter.record(offset)
 			if time.Since(last) >= time.Second {
 				if e = q.store.Mutate(id, func(j *Job) error { j.Downloaded = offset; return nil }); e != nil {
 					return e
@@ -669,8 +765,10 @@ func (q *Queue) Action(id, action string, deleteData bool) error {
 				return errors.New("job cannot be paused")
 			}
 			// Publish the last write with the pause, before the reader shuts down.
-			if active, offset, _ := q.meter.snapshot(); active == id {
-				j.Downloaded = offset
+			if active := q.active[id]; active != nil {
+				if current, offset, _ := active.meter.snapshot(); current == id {
+					j.Downloaded = offset
+				}
 			}
 			j.Status = "Paused"
 			j.RetryAt = 0
@@ -691,9 +789,9 @@ func (q *Queue) Action(id, action string, deleteData bool) error {
 		return e
 	}
 	log.Printf("job %s: %s", id, action)
-	if q.activeID == id {
+	if active := q.active[id]; active != nil {
 		if action == "delete" || action == "pause" {
-			q.cancel()
+			active.cancel()
 		}
 	} else if action == "delete" && deleteData {
 		return q.removeFiles(id)

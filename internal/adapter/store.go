@@ -68,7 +68,7 @@ func OpenStore(path string) (*Store, error) {
 	if err = db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table'").Scan(&count); err != nil {
 		return fail(err)
 	}
-	if (count > 0 && app != 1414285127) || version > 5 {
+	if (count > 0 && app != 1414285127) || version > 6 {
 		return fail(errors.New("state database belongs to another application or schema; use a new Go state path"))
 	}
 	_, err = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA application_id=1414285127; PRAGMA secure_delete=ON;
@@ -422,6 +422,19 @@ func (s *Store) initSecurity(version int, jobs []Job) error {
  ALTER TABLE releases ADD COLUMN last_seen INTEGER NOT NULL DEFAULT 0;
  UPDATE releases SET last_seen=first_seen;
  PRAGMA user_version=5;`); e != nil {
+			return e
+		}
+	}
+	if version < 6 {
+		if _, e = tx.Exec(`
+ CREATE TABLE IF NOT EXISTS transfer_balance(
+   id INTEGER PRIMARY KEY CHECK(id=1),
+   reported INTEGER,
+   available INTEGER CHECK(available BETWEEN 0 AND reported),
+   pending INTEGER NOT NULL DEFAULT 0,
+   confirm_at INTEGER NOT NULL DEFAULT 0);
+ INSERT OR IGNORE INTO transfer_balance(id) VALUES(1);
+ PRAGMA user_version=6;`); e != nil {
 			return e
 		}
 	}

@@ -28,7 +28,7 @@ Copy [compose.yaml](compose.yaml) into an empty directory. The example assumes t
 ```yaml
 services:
   twojlimitarr:
-    image: ghcr.io/cojoj/twojlimitarr:0.8.0
+    image: ghcr.io/cojoj/twojlimitarr:0.9.0
     user: "1000:1000"
     read_only: true
     tmpfs:
@@ -121,7 +121,7 @@ docker run -d \
   -v "$PWD/downloads:/downloads" \
   -p 127.0.0.1:8486:8486 \
   --restart unless-stopped \
-  ghcr.io/cojoj/twojlimitarr:0.8.0
+  ghcr.io/cojoj/twojlimitarr:0.9.0
 ```
 
 ## Parameters
@@ -168,13 +168,19 @@ Two rules keep this working:
 - Use this download client only with this indexer, and this indexer only with this download client. The result TwojLimitarr hands out is a signed reference, not a Usenet NZB: an ordinary SABnzbd cannot use it, and TwojLimitarr cannot use ordinary NZB files.
 - A failed download shows as **paused**, not failed, so the Arr app does not grab a replacement and spend more of your transfer. See [Troubleshooting](#troubleshooting).
 
+### Concurrent downloads
+
+By default the adapter runs one job at a time. Set `MAX_CONCURRENT_DOWNLOADS: "2"` in the Compose environment and recreate the container to run two jobs at full speed. Each job uses one slot through server preparation, transfer, retries and validation. Pausing or deleting a job frees its slot once the transfer stops. The other job keeps running.
+
+The adapter checks available disk space against both jobs' remaining bytes and keeps 1 GiB free. It submits paid requests one at a time and shares daily limits across both slots. The [minimum balance check](#transfer-limits) keeps track of quoted charges across idle periods and restarts. Provider and file host limits still apply.
+
 ### Download speed and time remaining
 
 The SABnzbd queue reports the local download rate and estimated time remaining automatically. The adapter measures bytes written over roughly the last ten seconds. Each download attempt starts a fresh speed measurement. If the server provided no usable ETag or Last-Modified header, the estimate counts the full file because the download must restart. If the server ignores a resume request, progress also restarts at zero.
 
-Each queued job's estimate includes the active transfer, earlier queued work and the one-second wait between jobs, even across category filters and pages. Failed jobs and manual pauses are excluded. Once a daily limit resets, jobs due for automatic retry count toward later estimates, even while their status still shows paused. Estimates assume the current speed holds and exclude time spent waiting for TwojLimit to prepare files, validating media or importing into a library.
+Queue speed is the sum of measured rates. Each active job uses its own rate for its estimate. Each queued job is assigned to the slot expected to finish first, with a one-second wait between jobs. An idle slot uses the other slot's rate. The queue estimate includes the last job to finish across all categories and pages. Failed jobs and manual pauses are excluded. Jobs due for automatic retry count toward later estimates, even while their status still shows paused. Estimates assume the current speed holds and exclude time spent waiting for TwojLimit to prepare files, validating media or importing into a library.
 
-The queue shows zero speed and `0:00:00` when no estimate is available, including the first second of a transfer, server-side preparation, retry delays and ten seconds without a write. A stalled job stays in the queue. The existing network timeout and retry rules still apply.
+During the first second of a transfer, server-side preparation, retry delays or ten seconds without a write, that job contributes zero speed. Its estimate and the estimates for queued jobs and the whole queue show `0:00:00` until every active job has a measured rate. A stalled job stays in the queue. The existing network timeout and retry rules still apply.
 
 For API clients, `/api?mode=queue&output=json` returns a display string in `queue.speed`, KiB per second in `queue.kbpersec`, and durations in `queue.timeleft` and each slot's `timeleft`. Durations use `H:MM:SS` or `D:HH:MM:SS` for a day or more.
 
@@ -229,7 +235,7 @@ When TwojLimit marks a file for server download (`sdownload=1`), the adapter che
 
 If there is no match, the adapter applies the configured transfer limits before submitting a single server request. Other files use direct downloads. The adapter never automatically switches modes after a failed request.
 
-- While TwojLimit fetches the file, the queue shows **Downloading**. Local progress starts when the server copy is ready. This occupies the single download slot. The adapter checks every ten seconds and waits up to two hours. It checks the library again before transferring a matched item.
+- While TwojLimit fetches the file, the queue shows **Downloading**. Local progress starts when the server copy is ready. This occupies one download slot. The adapter checks every ten seconds and waits up to two hours. It checks the library again before transferring a matched item.
 - Pausing or removing a job stops local work. TwojLimit can still finish the request and charge your account. The adapter leaves the server copy in your account until you remove it or it expires.
 - Resuming, retrying or restarting a submitted server job only checks the existing request and resumes the local download. If the file expired or the server job failed, inspect your account before removing the job and grabbing it again. A new grab can cost transfer.
 
@@ -244,6 +250,10 @@ Both GiB settings are off by default. Add either or both under the service's `en
 ```
 
 This example caps daily requests at 10 GiB and aims to keep 50 GiB in reserve. TwojLimitarr checks disk space and TwojLimit's quoted cost before asking for a download. For a nonzero charge, the reserve check reads the current standard balance, assumes the full cost comes from it and leaves an extra 0.01 GiB for rounding. This can pause a download even when Premium or bonus transfer is available. Another client spending at the same time can reduce the balance below the reserve.
+
+With `MIN_TRANSFER_REMAINING_GIB` enabled, SQLite stores the confirmed balance, any pending increase and the amount the adapter estimates is still available. Each paid request subtracts its quote before submission. A later reading that reflects the same debit does not subtract it again. If TwojLimit never charges an uncertain request or uses bonus transfer, the estimate can stay below your actual balance.
+
+A job that needs a balance increase pauses automatically. After at least 30 seconds the adapter retries with a fresh quote and balance. It credits only the increase supported by both readings. Jobs covered by the existing estimate can continue. This protects against a single stale reading. Repeated stale readings can still look like a top-up.
 
 Choose one daily limit. `DAILY_TRANSFER_LIMIT_GIB` uses quoted charges and Warsaw time. `DAILY_TRANSFER_BYTES` uses advertised file sizes and UTC. Enabling both prevents startup. They keep separate totals, so switching mid-day can leave earlier spending uncounted. The minimum balance setting works with either.
 
@@ -295,11 +305,12 @@ Delivery is best effort. The receiver has five seconds to return HTTP 2xx. The a
 
 ### Transfer and privacy settings
 
-Add optional settings to the service environment. The three limits default to zero (unlimited).
+Add optional settings to the service environment. File size, queue size and daily byte limits default to zero (unlimited).
 
 | Setting | Behavior |
 | --- | --- |
 | `MAX_FILE_BYTES` | Reject larger advertised files. |
+| `MAX_CONCURRENT_DOWNLOADS` | Run one job (default) or two jobs concurrently. Other values prevent startup. |
 | `MAX_QUEUE_SIZE` | Limit active jobs, including paused and failed jobs. Duplicate grabs reuse the existing job. |
 | `DAILY_TRANSFER_BYTES` | Reserve the full advertised size after the file check and login, just before requesting the download link. The ledger survives restarts and resets at midnight UTC. |
 | `RETENTION_DAYS` | Defaults to 30. Hourly cleanup removes stale, unreferenced sources, archived jobs and expired discovery records. Set to 0 to disable cleanup. |
@@ -376,7 +387,7 @@ Start with `docker compose logs twojlimitarr` (or `docker logs twojlimitarr` for
 | Search fails | Check the error category and temporarily enable detailed logging if needed. After a rejected login, TwojLimitarr waits 15 minutes before trying again. |
 | Grab is rejected | Check that `DOWNLOADS_ENABLED` is `true` and search again. For library matches, verify that Sonarr or Radarr is reachable, the item is monitored and it has no file. |
 | TwojLimit requires a server download (error 1001) | Review [server downloads](#server-downloads), enable `SERVER_DOWNLOADS_ENABLED` and recreate the container. Check the original attempt in your account before retrying. |
-| Download shows as paused | Check the log for the job ID and reason. A [quoted cost budget wait](#transfer-limits) retries at midnight in Warsaw. For other pauses, fix the cause and retry with the command below. |
+| Download shows as paused | Check the log for the job ID and reason. A [daily budget wait](#transfer-limits) retries at midnight in Warsaw. A pending balance increase is checked again after 30 seconds. For other pauses, fix the cause and retry with the command below. |
 | Import fails | Same downloads folder in both containers, same user, or a Remote Path Mapping. |
 
 To retry a failed download:
@@ -395,7 +406,7 @@ SQLite may need temporary files during a migration. If you use an older Compose 
 
 If startup fails with `disk I/O error (6410)`, check that `/tmp` is writable. The example allows up to 64 MiB. Increase it if your database needs more space.
 
-Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.8.0`, then run:
+Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.9.0`, then run:
 
 ```sh
 docker compose pull
@@ -403,6 +414,8 @@ docker compose up -d --wait
 ```
 
 `latest` follows tested releases. The `main` tag only updates during private development. To follow releases automatically, use `:latest` and configure your container manager to pull and recreate the container when the image changes.
+
+Version 0.9.0 upgrades the database to schema 6 to persist the minimum balance estimate. This migration runs even when limits are disabled. The first reserve check starts with the reported balance. Check for pending charges before upgrading and keep the pre-upgrade backup for rollback to 0.8.0 or earlier.
 
 Version 0.6.0 upgrades the database to schema 5 to track the latest RSS results separately from their original discovery dates. This migration runs even with RSS disabled. Versions 0.3.0 through 0.5.0 use schema 4 and require the pre-upgrade backup for rollback.
 

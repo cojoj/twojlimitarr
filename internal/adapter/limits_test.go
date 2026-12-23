@@ -115,6 +115,8 @@ func TestMidnightDuringBudgetCommit(t *testing.T) {
 				t.Fatal(err)
 			}
 			q := a.Queue
+			// Enough balance for one submission, including the rounding margin.
+			q.limits.Reserve = 100*gib - (gib+99)/100 - int64(len(testData))
 			if zone == warsaw {
 				q.limits.Daily = gib
 			} else {
@@ -603,7 +605,7 @@ func TestConcurrentReservations(t *testing.T) {
 		t.Run(fmt.Sprint(i), func(t *testing.T) {
 			t.Parallel()
 			_, err := reserveTransfer(a.Store.db, t.Name(), 1, 4, now)
-			var pause *dailyPause
+			var pause *budgetPause
 			if err == nil {
 				allowed.Add(1)
 			} else if errors.As(err, &pause) {
@@ -618,4 +620,18 @@ func TestConcurrentReservations(t *testing.T) {
 			t.Errorf("allowed=%d blocked=%d", allowed.Load(), blocked.Load())
 		}
 	})
+}
+
+func TestTransferMigrationFromSchemaFive(t *testing.T) {
+	a, p, _ := fixture(t)
+	id := addJob(t, a)
+	if _, err := a.Store.db.Exec("DROP TABLE transfer_balance; PRAGMA user_version=5"); err != nil {
+		t.Fatal(err)
+	}
+	reopenStore(t, a)
+	a.Queue.limits.Reserve = gib
+	a.Queue.Process(t.Context(), id)
+	if job(t, a, id).Status != "Completed" || p.resolves.Load() != 1 {
+		t.Fatal("queued job could not use the reserve after upgrading schema 5")
+	}
 }

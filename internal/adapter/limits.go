@@ -56,66 +56,76 @@ var warsaw = func() *time.Location {
 	return loc
 }()
 
-type dailyPause struct {
-	until    int64
-	rollover bool
+type budgetPause struct {
+	until   int64
+	message string
 }
 
-func (p *dailyPause) Error() string {
-	if p.rollover {
-		return "waiting for the next budget day before requesting a download"
-	}
-	return "daily transfer limit reached; retrying at midnight in Warsaw"
-}
+func (p *budgetPause) Error() string { return p.message }
+
+const rolloverMessage = "waiting for the next budget day before requesting a download"
 
 func nextMidnight(local time.Time) time.Time {
 	return time.Date(local.Year(), local.Month(), local.Day()+1, 0, 0, 0, 0, local.Location())
 }
 
 func (q *Queue) resolve(ctx context.Context, id string, src *Source, allowFallback bool) (string, error) {
+	// Serialize the balance check through submission, never the server
+	// polling or the local transfer. A cancelled waiter must not spend.
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case q.submitting <- struct{}{}:
+	}
+	raw, server, err := q.submit(ctx, id, src, allowFallback)
+	<-q.submitting
+	if err != nil || server == nil {
+		return raw, err
+	}
+	return q.waitForServer(ctx, id, src, server)
+}
+
+func (q *Queue) submit(ctx context.Context, id string, src *Source, allowFallback bool) (string, *ServerTransfer, error) {
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
 	quote, err := q.provider.Check(ctx, *src)
 	if allowFallback && errors.Is(err, errFileUnavailable) && len(src.Mirrors) > 0 {
 		*src, quote, err = q.checkMirrors(ctx, id, *src)
 		if errors.Is(err, errFileUnavailable) {
-			return "", fail("TwojLimit rejected all matching hosts")
+			return "", nil, fail("TwojLimit rejected all matching hosts")
 		}
 	}
 	if err != nil {
-		return "", fail("TwojLimit could not check selected download")
+		return "", nil, fail("TwojLimit could not check selected download")
 	}
 	var server *ServerTransfer
 	var staging serverProvider
 	if quote.Server && q.serverDownloads {
 		staging, server, err = q.prepareServer(ctx, *src)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		if server.ID != "" {
 			// A stored copy needs no new charge, but still counts against a local byte cap.
 			if _, err := q.reserveDownload(ctx, id, src.Size, 0, server); err != nil {
-				return "", err
+				return "", nil, err
 			}
-			return q.waitForServer(ctx, id, src, server)
+			return "", server, nil
 		}
 	}
 	var charge int64
 	if q.limits != (TransferLimits{}) {
 		if quote.Charge == nil || *quote.Charge < 0 {
-			return "", fail("TwojLimit did not provide a valid transfer cost")
+			return "", nil, fail("TwojLimit did not provide a valid transfer cost")
 		}
 		charge = *quote.Charge
 		if q.limits.Daily > 0 && charge > q.limits.Daily {
-			return "", fail("file exceeds the entire daily transfer limit")
+			return "", nil, fail("file exceeds the entire daily transfer limit")
 		}
 		if q.limits.Reserve > 0 && charge > 0 {
-			balance, err := q.Webhooks.readBalance(ctx, q.provider)
-			if err != nil {
-				return "", fail("could not verify TwojLimit transfer balance")
-			}
-			// Leave room for rounding in the provider's displayed standard balance.
-			const margin = (gib + 99) / 100
-			if balance < q.limits.Reserve || balance-q.limits.Reserve-margin < charge {
-				return "", fail("download would breach the minimum remaining transfer")
+			if err := q.checkBalance(ctx, charge); err != nil {
+				return "", nil, err
 			}
 		}
 	}
@@ -129,6 +139,10 @@ func (q *Queue) resolve(ctx context.Context, id string, src *Source, allowFallba
 				return reservationErr
 			}
 		}
+		// Waiting for the submission slot, login or library may take minutes.
+		if reservationErr = q.checkSpace(); reservationErr != nil {
+			return reservationErr
+		}
 		attempt, reservationErr = q.reserveDownload(ctx, id, src.Size, charge, server)
 		return reservationErr
 	}
@@ -139,7 +153,7 @@ func (q *Queue) resolve(ctx context.Context, id string, src *Source, allowFallba
 		raw, err = q.provider.Download(ctx, quote.Hash, reserve)
 	}
 	if reservationErr != nil {
-		return "", reservationErr
+		return "", nil, reservationErr
 	}
 	submitted := attempt != 0 || server != nil && !server.Submitted.IsZero()
 	if submitted {
@@ -147,22 +161,70 @@ func (q *Queue) resolve(ctx context.Context, id string, src *Source, allowFallba
 	}
 	if err != nil {
 		if errors.Is(err, errServerRequired) && !q.serverDownloads {
-			return "", fail("TwojLimit requires a server download; enable SERVER_DOWNLOADS_ENABLED")
+			return "", nil, fail("TwojLimit requires a server download; enable SERVER_DOWNLOADS_ENABLED")
 		}
 		if submitted {
-			return "", fail("transfer charge uncertain; check TwojLimit before retrying")
+			return "", nil, fail("transfer charge uncertain; check TwojLimit before retrying")
 		}
-		return "", fail("TwojLimit could not resolve selected download")
+		return "", nil, fail("TwojLimit could not resolve selected download")
 	}
 	if attempt != 0 {
 		if _, err := q.store.db.Exec("UPDATE transfer_attempts SET accepted=1 WHERE id=?", attempt); err != nil {
-			return "", fail("could not record download acceptance; check TwojLimit before retrying")
+			return "", nil, fail("could not record download acceptance; check TwojLimit before retrying")
 		}
 	}
-	if server != nil {
-		return q.waitForServer(ctx, id, src, server)
+	return raw, server, nil
+}
+
+// The submission gate protects the entire read, reconciliation and reservation.
+// Only a second, separated reading may raise the spending estimate.
+func (q *Queue) checkBalance(ctx context.Context, charge int64) error {
+	reading, err := q.Webhooks.readBalance(ctx, q.provider)
+	if err != nil {
+		return fail("could not verify TwojLimit transfer balance")
 	}
-	return raw, nil
+	var reported, available, pending, confirmAt int64
+	err = q.store.db.QueryRowContext(ctx, `SELECT coalesce(reported,?1), coalesce(available,?1), pending, confirm_at
+		FROM transfer_balance WHERE id=1`, reading).Scan(&reported, &available, &pending, &confirmAt)
+	if err != nil {
+		return fail("could not reconcile TwojLimit transfer balance")
+	}
+	if reading <= reported {
+		// The estimate already includes our own submitted charges.
+		reported, available = reading, min(available, reading)
+		pending, confirmAt = 0, 0
+	} else {
+		now := q.now()
+		if pending == 0 {
+			pending, confirmAt = reading, now.Add(30*time.Second).Unix()
+			if now.Nanosecond() != 0 {
+				confirmAt++ // RetryAt has whole-second precision.
+			}
+		}
+		pending = min(pending, reading)
+		if now.Unix() >= confirmAt {
+			available += pending - reported
+			reported = pending
+			pending, confirmAt = 0, 0
+		}
+	}
+	_, err = q.store.db.ExecContext(ctx, `UPDATE transfer_balance SET reported=?,available=?,pending=?,confirm_at=? WHERE id=1`,
+		reported, available, pending, confirmAt)
+	if err != nil {
+		return fail("could not reconcile TwojLimit transfer balance")
+	}
+	// Leave room for rounding in the provider's displayed standard balance.
+	const margin = (gib + 99) / 100
+	covers := func(balance int64) bool {
+		return balance >= q.limits.Reserve && balance-q.limits.Reserve-margin >= charge
+	}
+	if covers(available) {
+		return nil
+	}
+	if pending > reported && covers(available+(pending-reported)) {
+		return &budgetPause{until: confirmAt, message: "waiting to confirm an increase in TwojLimit transfer balance"}
+	}
+	return fail("download would breach the minimum remaining transfer")
 }
 
 // Reserve only after waiting for the provider and its login. A retry starts
@@ -193,7 +255,7 @@ func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int
 		cutoff = nextMidnight(now.UTC())
 	}
 	if !cutoff.IsZero() && !now.Add(apiTimeout).Before(cutoff) {
-		return 0, &dailyPause{until: cutoff.Unix(), rollover: true}
+		return 0, &budgetPause{until: cutoff.Unix(), message: rolloverMessage}
 	}
 	if err := reserveUTC(tx, now, size, q.dailyBytes); err != nil {
 		return 0, err
@@ -204,6 +266,14 @@ func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int
 		j.AttemptID, err = reserveTransfer(tx, id, charge, q.limits.Daily, now)
 		if err != nil {
 			return 0, err
+		}
+	}
+	// The estimate must survive idle workers, failed responses and restarts.
+	project := q.limits.Reserve > 0 && charge > 0
+	if project {
+		var remaining int64
+		if err := tx.QueryRow("UPDATE transfer_balance SET available=available-? WHERE id=1 RETURNING available", charge).Scan(&remaining); err != nil {
+			return 0, fail("could not reserve transfer balance")
 		}
 	}
 	if server != nil {
@@ -219,13 +289,19 @@ func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int
 	}
 	// Recheck after a potentially slow commit.
 	if !cutoff.IsZero() && !q.now().Add(apiTimeout).Before(cutoff) {
+		if project {
+			// No POST will be sent for this reservation.
+			if _, err := s.db.Exec("UPDATE transfer_balance SET available=available+? WHERE id=1", charge); err != nil {
+				return 0, fail("could not release transfer balance")
+			}
+		}
 		if server != nil {
 			j.Server = nil
 			if err := writeJob(s.db, j); err != nil {
 				return 0, fail("could not defer server download")
 			}
 		}
-		return 0, &dailyPause{until: cutoff.Unix(), rollover: true}
+		return 0, &budgetPause{until: cutoff.Unix(), message: rolloverMessage}
 	}
 	return j.AttemptID, nil
 }
@@ -247,7 +323,7 @@ func reserveTransfer(db sqlWriter, id string, charge, daily int64, now time.Time
 		return 0, err
 	}
 	if count == 0 {
-		return 0, &dailyPause{until: nextMidnight(local).Unix()}
+		return 0, &budgetPause{until: nextMidnight(local).Unix(), message: "daily transfer limit reached; retrying at midnight in Warsaw"}
 	}
 	return result.LastInsertId()
 }

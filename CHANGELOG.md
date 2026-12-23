@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.9.0
+
+### Concurrent downloads
+
+Set `MAX_CONCURRENT_DOWNLOADS=2` to run two jobs at once. The default stays at one. A second job can download while TwojLimit prepares a server copy for the first.
+
+- **Queue progress** shows combined speed and an independent time estimate for each transfer. Pausing or removing one job leaves the other running.
+- **Disk space and transfer limits** are shared across both jobs. If a download depends on a higher balance, the adapter waits at least 30 seconds and checks again before spending.
+
+#### Before upgrading
+
+Let downloads finish, check for pending charges, stop the adapter and back up the entire `state` directory. Startup migrates SQLite to schema 6 to preserve balance estimates across restarts, even if you keep one download slot. Restore that backup to roll back.
+
 ## 0.8.0
 
 ### Live download speed and queue estimates

@@ -269,30 +269,13 @@ func (a *App) Sab(ctx context.Context, p url.Values, upload []byte) (any, error)
 			return nil, errors.New("could not read jobs")
 		}
 		slots := []any{}
-		var rate, activeLeft float64
-		var now time.Time
+		var progress queueProgress
 		if mode == "queue" {
-			now = a.Queue.now()
-			rate, activeLeft = a.Queue.meter.apply(jobs)
+			progress = a.Queue.progress(jobs)
 		}
-		remaining := queueEstimate{bytes: activeLeft}
 		for _, j := range jobs {
 			if j.Archived {
 				continue
-			}
-			// Earlier jobs still occupy the download slot when filtered or paginated.
-			var untilDone queueEstimate
-			if mode == "queue" {
-				switch {
-				case j.Status == "Downloading":
-					untilDone.bytes = activeLeft
-				case j.runnable(now):
-					remaining.wait += queuePollInterval
-					remaining.bytes += float64(j.queuedBytes())
-					if j.Status == "Queued" {
-						untilDone = remaining
-					}
-				}
 			}
 			if !matchesDownloadCategory(j.DownloadCategory(), p) {
 				continue
@@ -314,7 +297,7 @@ func (a *App) Sab(ctx context.Context, p url.Values, upload []byte) (any, error)
 				v["mb"] = mb(j.Size)
 				v["mbleft"] = mb(max(int64(0), j.Size-j.Downloaded))
 				v["percentage"] = fmt.Sprint(int(float64(j.Downloaded) / float64(j.Size) * 100))
-				v["timeleft"] = untilDone.timeLeft(rate)
+				v["timeleft"] = timeLeft(progress.slots[j.ID])
 				v["priority"] = "Normal"
 			} else {
 				folder, e := a.Queue.Folder(j.ID)
@@ -346,15 +329,15 @@ func (a *App) Sab(ctx context.Context, p url.Values, upload []byte) (any, error)
 			end = min(total, start+limit)
 		}
 		status := "Idle"
-		if rate > 0 {
+		if progress.rate > 0 {
 			status = "Downloading"
 		}
 		free, _ := a.Queue.freeSpace()
 		result := map[string]any{"slots": slots[start:end], "paused": false, "status": status, "noofslots": total, "speed": "0", "diskspace1": fmt.Sprint(float64(free) / (1 << 30))}
 		if mode == "queue" {
-			result["speed"] = speedText(rate)
-			result["kbpersec"] = fmt.Sprintf("%.2f", rate/1024)
-			result["timeleft"] = remaining.timeLeft(rate)
+			result["speed"] = speedText(progress.rate)
+			result["kbpersec"] = fmt.Sprintf("%.2f", progress.rate/1024)
+			result["timeleft"] = timeLeft(progress.seconds)
 		}
 		return map[string]any{mode: result}, nil
 	default:
