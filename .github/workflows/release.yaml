@@ -56,8 +56,8 @@ jobs:
           PUBLISH: ${{ inputs.publish }}
         run: |
           set -euo pipefail
-          if [[ "$PUBLISH" != true && ! -f ".github/releases/$VERSION.md" ]]; then
-            echo "::warning::Add .github/releases/$VERSION.md before publishing."
+          if [[ "$PUBLISH" != true ]] && ! grep -qxF "## $VERSION" CHANGELOG.md; then
+            echo "::warning::Add a section for $VERSION to CHANGELOG.md before publishing."
             exit 0
           fi
           bash .github/release-notes.sh --preview >> "$GITHUB_STEP_SUMMARY"

@@ -8,6 +8,8 @@ TwojLimitarr connects a [TwojLimit](https://www.twojlimit.pl) account to Prowlar
 
 It has no web interface. Use Prowlarr alone to search and download, or connect Sonarr and Radarr for library imports. Prowlarr is optional when connecting those apps directly.
 
+See the [changelog](CHANGELOG.md) for highlights and upgrade notes by version.
+
 ## Supported architectures
 
 | Architecture | Available |

@@ -2,9 +2,24 @@
 # Render the release body separately from the downloadable installation assets.
 set -euo pipefail
 
-notes=".github/releases/$VERSION.md"
-if [[ ! -f "$notes" ]] || ! grep -q '[^[:space:]]' "$notes"; then
-  echo "Add release highlights to $notes." >&2
+# Each level-two heading starts a section. Promote its subheadings for GitHub.
+notes=$(awk -v heading="## $VERSION" '
+  /^##[[:space:]]/ {
+    selected = ($0 == heading)
+    if (selected) matches++
+    next
+  }
+  selected {
+    if (/^###/) sub(/^#/, "")
+    print
+  }
+  END { if (matches != 1) exit 1 }
+' CHANGELOG.md) || {
+  echo "Expected exactly one '## $VERSION' heading in CHANGELOG.md." >&2
+  exit 1
+}
+if [[ ! "$notes" =~ [^[:space:]] ]]; then
+  echo "Add release highlights under '## $VERSION' in CHANGELOG.md." >&2
   exit 1
 fi
 if [[ ${1:-} != --preview && ! ${DIGEST:-} =~ ^sha256:[a-f0-9]{64}$ ]]; then
@@ -16,7 +31,7 @@ repo="$GITHUB_SERVER_URL/$GH_REPO"
 assets="$repo/releases/download/v$VERSION"
 readme="$repo/blob/v$VERSION/README.md"
 
-cat "$notes"
+printf '%s\n' "${notes#$'\n'}"
 if [[ -n ${PREVIOUS_TAG:-} ]]; then
   printf '\n[Full changelog](%s/compare/%s...v%s)\n' "$repo" "$PREVIOUS_TAG" "$VERSION"
 fi
