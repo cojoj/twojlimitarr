@@ -120,14 +120,16 @@ func (q *Queue) writeExtracted(ctx context.Context, id string, s Source, r *bufi
 	return ext, size, nil
 }
 
-var episodeX = regexp.MustCompile(`(?i)\b([0-9]{1,2})x([0-9]{1,3})\b`)
+var episodeX = regexp.MustCompile(`(?i)\b[0-9]{1,2}(?:x[0-9]{1,3})+(?:v[0-9]+)?\b`)
 var episodeToken = regexp.MustCompile(`(?i)\bS[0-9]+E[0-9]+`)
 var separatedEpisode = regexp.MustCompile(`(?i)\bS([0-9]+)[ .-]+E([0-9]+)`)
 
 func normalizeEpisodeTokens(name string) string {
 	name = strings.ReplaceAll(name, "_", ".")
 	name = separatedEpisode.ReplaceAllString(name, "S${1}E${2}")
-	return episodeX.ReplaceAllString(name, "S${1}E${2}")
+	return episodeX.ReplaceAllStringFunc(name, func(token string) string {
+		return "S" + strings.ReplaceAll(strings.ToUpper(token), "X", "E")
+	})
 }
 
 // A neutral basename carries no identity. Check explicit episode numbers

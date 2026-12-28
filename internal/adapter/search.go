@@ -40,6 +40,7 @@ func NewApp(c Config, s *Store, p Provider, cat Catalog, q *Queue) *App {
 	q.detailedLogs = c.DetailedLogs
 	q.limits = c.Limits
 	q.serverDownloads = c.ServerDownloadsEnabled
+	q.seasonPacks = c.SeasonPacksEnabled
 	q.archives = c.ArchiveExtractionEnabled
 	q.hostFallback = c.HostFallbackEnabled
 	a := &App{
@@ -75,6 +76,7 @@ func (a *App) searchTV(ctx context.Context, p url.Values) ([]Source, error) {
 		season = anySeason
 	}
 	ep, _ := number(p, "ep")
+	packs := a.Config.SeasonPacksEnabled && season > 0 && !p.Has("ep") && !episodeToken.MatchString(normalizeEpisodeTokens(title))
 	if m := episodePattern.FindStringSubmatch(title + "."); m != nil {
 		title = strings.TrimRight(m[1], " ._-")
 		s, _ := strconv.Atoi(m[2])
@@ -108,10 +110,10 @@ func (a *App) searchTV(ctx context.Context, p url.Values) ([]Source, error) {
 	if len(matches) != 1 {
 		return []Source{}, nil
 	}
-	return a.searchEpisodes(ctx, index, matches[0], season, ep, title)
+	return a.searchEpisodes(ctx, index, matches[0], season, ep, title, packs)
 }
 
-func (a *App) searchEpisodes(ctx context.Context, index tvIndex, show Series, season, ep int, requested string) ([]Source, error) {
+func (a *App) searchEpisodes(ctx context.Context, index tvIndex, show Series, season, ep int, requested string, packs bool) ([]Source, error) {
 	suffix := ""
 	if season != anySeason {
 		suffix += " S" + pad(season)
@@ -134,16 +136,28 @@ func (a *App) searchEpisodes(ctx context.Context, index tvIndex, show Series, se
 	if known && key != normalize(show.Title) {
 		queries = append([]string{stripParens.Replace(requested)}, queries...)
 	}
-	return a.searchTitles(ctx, "tv:"+strconv.Itoa(show.ID)+":", queries, suffix, func(src *Source) bool {
-		id, seasonNumber, episodeNumber := index.episode(src.mediaName())
-		if id != show.ID || season != anySeason && season != seasonNumber || ep > 0 && ep != episodeNumber {
+	prefix := "tv:" + strconv.Itoa(show.ID) + ":" + strconv.Itoa(show.TVDB) + ":"
+	rows, err := a.collectTitles(ctx, prefix, queries, suffix, func(src *Source) bool {
+		owner, seasonNumber, episodeNumber := index.episode(src.mediaName())
+		if owner.id != show.ID || season != anySeason && season != seasonNumber || ep > 0 && ep != episodeNumber {
 			return false
 		}
-		src.SeriesID, src.Season, src.Episode = show.ID, seasonNumber, episodeNumber
+		src.SeriesID, src.TVDB = show.ID, show.TVDB
+		src.Season, src.Episode = seasonNumber, episodeNumber
 		return true
 	}, func(src Source) bool {
 		return !known || season != anySeason || index.owner(key, src.Season) == show.ID
-	})
+	}, packs)
+	if err != nil {
+		return nil, err
+	}
+	if packs && len(rows) > 1 {
+		rows, err = a.withSeasonPacks(ctx, index, show, season, rows)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return a.hostResults(rows)
 }
 
 var stripParens = strings.NewReplacer("(", "", ")", "")
@@ -174,7 +188,7 @@ func titleQueries(titles []string, suffix string) []string {
 	return queries
 }
 
-func (a *App) searchTitles(ctx context.Context, prefix string, titles []string, suffix string, accept func(*Source) bool, include func(Source) bool) ([]Source, error) {
+func (a *App) collectTitles(ctx context.Context, prefix string, titles []string, suffix string, accept func(*Source) bool, include func(Source) bool, packs bool) ([]Source, error) {
 	var rows []Source
 	files := map[string]bool{}
 	for _, query := range titleQueries(titles, suffix) {
@@ -198,7 +212,7 @@ func (a *App) searchTitles(ctx context.Context, prefix string, titles []string, 
 			if key := src.FileKey(); !files[key] {
 				files[key] = true
 				rows = append(rows, src)
-				if len(rows) == 100 && len(a.Config.PreferredHosts) == 0 && !a.Config.HostFallbackEnabled {
+				if !packs && len(rows) == 100 && len(a.Config.PreferredHosts) == 0 && !a.Config.HostFallbackEnabled {
 					return rows, nil
 				}
 			}
@@ -207,7 +221,7 @@ func (a *App) searchTitles(ctx context.Context, prefix string, titles []string, 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return a.hostResults(rows)
+	return rows, nil
 }
 
 var errSaveResults = errors.New("could not save search results")

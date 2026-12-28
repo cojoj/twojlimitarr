@@ -28,7 +28,7 @@ Copy [compose.yaml](compose.yaml) into an empty directory. The example assumes t
 ```yaml
 services:
   twojlimitarr:
-    image: ghcr.io/cojoj/twojlimitarr:0.11.0
+    image: ghcr.io/cojoj/twojlimitarr:0.12.0
     user: "1000:1000"
     read_only: true
     tmpfs:
@@ -121,7 +121,7 @@ docker run -d \
   -v "$PWD/downloads:/downloads" \
   -p 127.0.0.1:8486:8486 \
   --restart unless-stopped \
-  ghcr.io/cojoj/twojlimitarr:0.11.0
+  ghcr.io/cojoj/twojlimitarr:0.12.0
 ```
 
 ## Parameters
@@ -190,6 +190,7 @@ For API clients, `/api?mode=queue&output=json` returns a display string in `queu
 | --- | --- |
 | `PREFERRED_HOSTS` | Comma-separated [file hosts](#preferred-file-hosts-and-fallback), in order of preference. Empty by default. |
 | `HOST_FALLBACK_ENABLED` | Group matching results and check up to two other hosts if a file is unavailable. Off by default. |
+| `SEASON_PACKS_ENABLED` | Offer [Sonarr season packs](#sonarr-season-packs) for fully missing seasons. Requires Sonarr. Off by default. |
 | `ARCHIVE_EXTRACTION_ENABLED` | [Extract archives and group multipart downloads](#archive-extraction-and-multipart-downloads). Off by default. |
 | `SERVER_DOWNLOADS_ENABLED` | Allow TwojLimit to store a temporary copy for files flagged for [server download](#server-downloads). Off by default. |
 | `DAILY_TRANSFER_LIMIT_GIB` | Limit the total transfer requested by this adapter per Warsaw calendar day. |
@@ -240,11 +241,34 @@ If there is no match, the adapter applies the configured transfer limits before 
 - Pausing or removing a job stops local work. TwojLimit can still finish the request and charge your account. The adapter leaves the server copy in your account until you remove it or it expires.
 - Resuming, retrying or restarting a submitted server job only checks the existing request and resumes the local download. If the file expired or the server job failed, inspect your account before removing the job and grabbing it again. A new grab can cost transfer.
 
+### Sonarr season packs
+
+Set `SEASON_PACKS_ENABLED: "true"` alongside `SONARR_URL` and `SONARR_API_KEY`, recreate the adapter and run a season search in Sonarr. For automatic import, enable downloads in TwojLimitarr, enable Completed Download Handling in Sonarr and make sure both apps see the [same download path](#usage).
+
+A season search can return a single `S01.COMPLETE` result alongside individual episodes. Sonarr chooses the release according to its quality rules. Single-episode searches and RSS continue to return individual episodes.
+
+- The series, season and every episode must be monitored. Sonarr must report 2–32 consecutive episodes starting at 1, all aired and missing. Specials are excluded.
+- TwojLimit must return one video per episode with matching filenames apart from the `S01E01` token, on one host and domain. Different releases, ambiguous duplicates, episode ranges and archives cannot be combined. A search can miss episodes beyond the provider’s 100-row window.
+- One pack occupies one download slot and blocks overlapping episode grabs until removed. The adapter checks every remaining file, the combined quote, free space and configured limits before spending. `MAX_FILE_BYTES` applies to the whole pack. Server-only episodes require `SERVER_DOWNLOADS_ENABLED`. Each new request can consume transfer separately.
+- The adapter rechecks the library, price and budget before each purchase. A price increase, a changed library or an unavailable file can stop a pack after some charges. Check your account before retrying. Completed episodes stay staged and retries recheck outstanding files. Removing a job with data deletes its staged episodes.
+
+With `FFPROBE_PATH` configured, the adapter checks each episode before requesting another one. If the probe fails, retrying checks the staged file again without a new purchase. Fix a temporary probe problem before retrying. For a corrupt file, review the charges and remove the failed job before selecting a different release.
+
+The overlap check covers names such as `S01E01E02`, `1x01x02` and `S01E01v2`. A pack keeps the aliases known when it was queued and learns new ones before each purchase. Disabling season packs stops new packs. Existing jobs still block duplicate grabs until you remove them.
+
+When Sonarr adds an alias that makes two queued jobs overlap, remove the redundant job before retrying the other. Only an identical pack for the same Sonarr series reuses an existing job ID. A changed set of files, host or quality conflicts with the original job until you remove it.
+
+If you remove and re-add a series in Sonarr, the adapter uses its TVDB ID to keep blocking duplicate grabs. Review any staged episodes and charges before removing the old job and starting a new one. Older tickets without a TVDB ID rely on matching titles and aliases.
+
+If the staging folder contains unexpected files, the adapter stops before requesting another download on retry. Inspect the hidden `.<job ID>.season` folder in the download category and move unrelated files elsewhere before retrying. Leave staged episodes and the current `.part` file in place.
+
+After validation, the adapter publishes the complete directory in one rename. Sonarr imports the individual filenames through its usual download client. Archive extraction is independent of season packs.
+
 ### Archive extraction and multipart downloads
 
-Set `ARCHIVE_EXTRACTION_ENABLED: "true"` and recreate the adapter. The default is off. With it off, search results and downloads keep their original filenames and each file is independent. Search again after changing the setting. If a volume already has a job, check its history and any charges before removing it to grab the full set.
+Set `ARCHIVE_EXTRACTION_ENABLED: "true"` and recreate the adapter. The default is off. With it off, individual archive volumes stay separate. Search again after changing the setting. If a volume already has a job, check its history and any charges before removing it to grab the full set.
 
-- **Single archives** can be ZIP, RAR or 7z. Choose releases containing one video or audio file. The adapter ignores non-media sidecars. It rejects ambiguous media selections, unsafe paths and links. The 7z reader reports both missing and zero checksums as zero, so the adapter requires a nonzero CRC32 for the selected 7z media file. This check happens after download. Password-protected archives, nested extraction and season packs are unsupported.
+- **Single archives** can be ZIP, RAR or 7z. Choose releases containing one video or audio file. The adapter ignores non-media sidecars. It rejects ambiguous media selections, unsafe paths and links. The 7z reader reports both missing and zero checksums as zero, so the adapter requires a nonzero CRC32 for the selected 7z media file. This check happens after download. Password-protected archives, nested extraction and multi-episode archives are unsupported.
 - **Multipart releases** can use `.part01.rar`, `.part02.rar` or the older `.rar`, `.r00` convention. Byte-split ZIP, 7z and media files can use numbered suffixes such as `.zip.001`, `.7z.001` or `.mkv.001`. Multi-disk ZIP sets are unsupported. A matching `.z01` or later disk in the same results hides the final `.zip` on that host.
 - **Completeness is inferred.** TwojLimit does not provide a part count in search results. The adapter groups up to 32 volumes from the same host and search response. The base name must match exactly, numbering must be consecutive, and the last volume must be smaller than the preceding equal-size volumes. This can hide valid sets. A standalone `.rar` can still turn out to be the first part of an incomplete set. Numbered raw media has no archive checksum.
 
@@ -451,7 +475,7 @@ SQLite may need temporary files during a migration. If you use an older Compose 
 
 If startup fails with `disk I/O error (6410)`, check that `/tmp` is writable. The example allows up to 64 MiB. Increase it if your database needs more space.
 
-Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.11.0`, then run:
+Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.12.0`, then run:
 
 ```sh
 docker compose pull
@@ -459,6 +483,8 @@ docker compose up -d --wait
 ```
 
 `latest` follows tested releases. The `main` tag only updates during private development. To follow releases automatically, use `:latest` and configure your container manager to pull and recreate the container when the image changes.
+
+Version 0.12.0 upgrades the database to schema 8 at startup, even with season packs disabled. Older adapters cannot safely resume a season job. To roll back, restore the matching pre-upgrade state backup.
 
 Version 0.10.0 upgrades the database to schema 7 even when archive extraction is off. Older versions cannot safely resume multipart jobs. Keep the pre-upgrade backup and restore it with the matching image if you roll back.
 

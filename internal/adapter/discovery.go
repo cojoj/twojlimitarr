@@ -110,7 +110,7 @@ func (d *Discovery) Refresh(ctx context.Context, now time.Time) (err error) {
 		if v.movie != nil {
 			movieCount++
 		}
-		if pending[v.Key()] || now.Sub(checked[v.Key()]) < time.Hour || count >= 10 {
+		if pending.covers(v.Source) || now.Sub(checked[v.Key()]) < time.Hour || count >= 10 {
 			continue
 		}
 		count++
@@ -121,7 +121,7 @@ func (d *Discovery) Refresh(ctx context.Context, now time.Time) (err error) {
 			stage = "movie search"
 			rows, e = d.app.searchMovie(ctx, v.movie, v.movie.Title, v.movie.Year)
 		} else {
-			rows, e = d.app.searchEpisodes(ctx, index, v.show, v.Season, v.Episode, "")
+			rows, e = d.app.searchEpisodes(ctx, index, v.show, v.Season, v.Episode, "", false)
 		}
 		if e != nil {
 			if err = d.app.Store.Record(v.Key(), nil, now); err != nil {
@@ -159,7 +159,7 @@ func (d *Discovery) Refresh(ctx context.Context, now time.Time) (err error) {
 		}
 		needed := map[int]bool{}
 		for _, src := range stored {
-			if _, ok := eligible[src.Key()]; ok && src.SeriesID > 0 && !pending[src.Key()] && !index.matches(src) {
+			if _, ok := eligible[src.Key()]; ok && src.SeriesID > 0 && !pending.covers(src) && !index.matches(src) {
 				needed[src.SeriesID] = true
 			}
 		}
@@ -217,7 +217,7 @@ func (d *Discovery) Releases() ([]Source, error) {
 			continue
 		}
 		m, ok := d.eligible[s.Key()]
-		if !ok || pending[s.Key()] || (m != nil && !m.matchesSource(s)) || (m == nil && !d.tv.matches(s)) {
+		if !ok || pending.covers(s) || (m != nil && !m.matchesSource(s)) || (m == nil && !d.tv.matches(s)) {
 			continue
 		}
 		key := feedKey{releaseKey: s.releaseKey()}

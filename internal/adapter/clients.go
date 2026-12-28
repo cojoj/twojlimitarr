@@ -491,7 +491,7 @@ func (s *Sonarr) Candidates(ctx context.Context, since, now time.Time) ([]Candid
 		if !ok || !v.Monitored || v.HasFile || e != nil || aired.Before(since) || aired.After(now) {
 			continue
 		}
-		c := Candidate{Source: Source{SeriesID: v.SeriesID, Season: v.Season, Episode: v.Episode}, show: show}
+		c := Candidate{Source: Source{SeriesID: v.SeriesID, TVDB: show.TVDB, Season: v.Season, Episode: v.Episode}, show: show}
 		if !seen[c.Key()] {
 			out = append(out, c)
 			seen[c.Key()] = true
