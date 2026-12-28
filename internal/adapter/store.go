@@ -94,7 +94,7 @@ func OpenStore(path string) (*Store, error) {
 			if err = s.recoverDownload(&j, true); err != nil {
 				return fail(err)
 			}
-			if err = writeJob(s.db, j); err != nil {
+			if err = s.saveTransition("Downloading", j); err != nil {
 				return fail(err)
 			}
 		}
@@ -282,10 +282,11 @@ func (s *Store) Mutate(id string, fn func(*Job) error) error {
 	if e != nil {
 		return e
 	}
+	previous := j.Status
 	if e = fn(&j); e != nil {
 		return e
 	}
-	return writeJob(s.db, j)
+	return s.saveTransition(previous, j)
 }
 
 type sqlWriter interface {
@@ -448,6 +449,13 @@ func (s *Store) initSecurity(version int, jobs []Job) error {
 			return e
 		}
 	}
+	// Independent aggregates. Older schema 7 adapters can ignore this table.
+	if _, e = tx.Exec(`CREATE TABLE IF NOT EXISTS transfer_stats(
+ day TEXT PRIMARY KEY, direct INTEGER NOT NULL, server INTEGER NOT NULL, reused INTEGER NOT NULL,
+ unpriced INTEGER NOT NULL, quoted INTEGER NOT NULL, completed INTEGER NOT NULL,
+ completed_bytes INTEGER NOT NULL, failed INTEGER NOT NULL)`); e != nil {
+		return e
+	}
 	if e = tx.QueryRow("SELECT secret FROM instance WHERE id=1").Scan(&s.signingKey); e != nil || len(s.signingKey) != 32 {
 		return errors.New("invalid state signing key")
 	}
@@ -493,6 +501,9 @@ func (s *Store) prune(cutoff time.Time) error {
 		if _, e = tx.Exec(stmt, cutoff.Unix()); e != nil {
 			return e
 		}
+	}
+	if _, e = tx.Exec("DELETE FROM transfer_stats WHERE day<?", cutoff.In(warsaw).Format(time.DateOnly)); e != nil {
+		return e
 	}
 	return tx.Commit()
 }

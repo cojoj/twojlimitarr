@@ -129,7 +129,7 @@ func (q *Queue) submit(ctx context.Context, id string, src *Source, allowFallbac
 		}
 		if server.ID != "" {
 			// A stored copy needs no new charge, but still counts against a local byte cap.
-			if _, err := q.reserveDownload(ctx, id, file.Size, 0, server); err != nil {
+			if _, err := q.reserveDownload(ctx, id, file.Size, 0, server, nil); err != nil {
 				return "", nil, err
 			}
 			return "", server, nil
@@ -158,7 +158,7 @@ func (q *Queue) submit(ctx context.Context, id string, src *Source, allowFallbac
 		if reservationErr = q.checkSpace(); reservationErr != nil {
 			return reservationErr
 		}
-		attempt, reservationErr = q.reserveDownload(ctx, id, file.Size, charge, server)
+		attempt, reservationErr = q.reserveDownload(ctx, id, file.Size, charge, server, quote.Charge)
 		return reservationErr
 	}
 	var raw string
@@ -244,7 +244,7 @@ func (q *Queue) checkBalance(ctx context.Context, charge int64) error {
 
 // Reserve only after waiting for the provider and its login. A retry starts
 // with no attempt ID until its own reservation and both ledgers commit.
-func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int64, server *ServerTransfer) (int64, error) {
+func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int64, server *ServerTransfer, quoted *int64) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -298,6 +298,9 @@ func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int
 	}
 	if err := writeJob(tx, j); err != nil {
 		return 0, fail("could not record transfer reservation")
+	}
+	if err := reservationStats(server, quoted).record(tx, now); err != nil {
+		return 0, fail("could not record transfer statistics")
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, fail("could not commit transfer reservation")

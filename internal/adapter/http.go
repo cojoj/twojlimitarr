@@ -31,8 +31,9 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := r.URL.Query()
+	transferAPI := r.URL.Path == balancePath || r.URL.Path == "/api/v1/transfers"
 	key := r.Header.Get("X-Api-Key")
-	if key == "" {
+	if key == "" && !transferAPI {
 		key = p.Get("apikey")
 	}
 	if r.URL.Path == "/health" && key == "" {
@@ -43,9 +44,14 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		limited(w)
 		return
 	}
+	// Slow balance refreshes and their waiters must leave Arr requests available.
+	slots := a.requests
+	if r.URL.Path == balancePath {
+		slots = a.balance.slots
+	}
 	select {
-	case a.requests <- struct{}{}:
-		defer func() { <-a.requests }()
+	case slots <- struct{}{}:
+		defer func() { <-slots }()
 	default:
 		limited(w)
 		return
@@ -63,9 +69,13 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		send(w, 401, map[string]any{"status": false, "error": "API Key Incorrect or invalid reference"}, "application/json")
 		return
 	}
-	if r.URL.Path == "/health" {
+	if r.URL.Path == "/health" || transferAPI {
 		if role != adminAccess {
 			forbidden(w)
+			return
+		}
+		if transferAPI {
+			a.serveTransfers(w, r)
 			return
 		}
 		a.health(w, true)

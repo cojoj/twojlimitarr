@@ -349,7 +349,7 @@ func (q *Queue) Process(parent context.Context, id string) bool {
 	q.actionMu.Lock()
 	defer q.actionMu.Unlock()
 	delete(q.active, id)
-	var failure string
+	var failure, outcome string
 	saveErr := q.store.Mutate(id, func(j *Job) error {
 		if j.Status != "Downloading" {
 			return nil
@@ -360,7 +360,7 @@ func (q *Queue) Process(parent context.Context, id string) bool {
 		var pause *budgetPause
 		if errors.As(e, &pause) {
 			j.Status, j.Error, j.RetryAt = "Paused", pause.Error(), pause.until
-			log.Printf("job %s paused: %s", id, j.Error)
+			outcome = "paused: " + j.Error
 			return nil
 		}
 		j.Finished = time.Now()
@@ -368,16 +368,21 @@ func (q *Queue) Process(parent context.Context, id string) bool {
 			j.Status = "Failed"
 			j.Error = safeDownloadError(e)
 			failure = j.Error
-			log.Printf("job %s failed and stays paused until retried: %s", id, j.Error)
+			outcome = "failed and stays paused until retried: " + j.Error
 		} else {
 			j.Status = "Completed"
 			j.Downloaded = j.Size
-			log.Printf("job %s completed in %s", id, j.Finished.Sub(j.Started).Round(time.Second))
+			outcome = "completed in " + j.Finished.Sub(j.Started).Round(time.Second).String()
 		}
 		return nil
 	})
-	if saveErr == nil && failure != "" {
-		q.Webhooks.notify(webhookEvent{Event: "download.failed", Message: failure, JobID: id})
+	if saveErr != nil {
+		log.Printf("job %s could not persist download state", id)
+	} else if outcome != "" {
+		log.Printf("job %s %s", id, outcome)
+		if failure != "" {
+			q.Webhooks.notify(webhookEvent{Event: "download.failed", Message: failure, JobID: id})
+		}
 	}
 	j, err := q.store.Job(id)
 	if err == nil && j.Status == "Deleted" && j.DeleteData {

@@ -28,6 +28,7 @@ type App struct {
 	Discovery *Discovery
 	requests  chan struct{}
 	failures  failureLimiter
+	balance   balanceCache
 	searches  minuteLimit
 	searchMu  sync.Mutex
 	cache     map[string]cachedSearch
@@ -41,7 +42,11 @@ func NewApp(c Config, s *Store, p Provider, cat Catalog, q *Queue) *App {
 	q.serverDownloads = c.ServerDownloadsEnabled
 	q.archives = c.ArchiveExtractionEnabled
 	q.hostFallback = c.HostFallbackEnabled
-	a := &App{requests: make(chan struct{}, 32), Config: c, Store: s, Provider: p, Catalog: cat, Queue: q, cache: map[string]cachedSearch{}}
+	a := &App{
+		Config: c, Store: s, Provider: p, Catalog: cat, Queue: q, cache: map[string]cachedSearch{},
+		requests: make(chan struct{}, 32),
+		balance:  balanceCache{slots: make(chan struct{}, 32), gate: make(chan struct{}, 1)},
+	}
 	if c.RadarrURL != "" {
 		a.radarr = NewRadarr(c.RadarrURL, c.RadarrKey)
 	}
