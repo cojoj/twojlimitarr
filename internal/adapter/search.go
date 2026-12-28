@@ -45,6 +45,7 @@ func NewApp(c Config, s *Store, p Provider, cat Catalog, q *Queue) *App {
 	q.radarrUpgrades = c.RadarrUpgrades
 	q.archives = c.ArchiveExtractionEnabled
 	q.hostFallback = c.HostFallbackEnabled
+	q.failureRecovery = c.FailureRecoveryEnabled
 	a := &App{
 		Config: c, Store: s, Provider: p, Catalog: cat, Queue: q, cache: map[string]cachedSearch{},
 		requests: make(chan struct{}, 32),
@@ -253,6 +254,24 @@ func validSourceURL(raw string) bool {
 }
 
 func (a *App) search(ctx context.Context, key, query string, accept func(*Source) bool) ([]Source, error) {
+	rows, err := a.providerSearch(ctx, key, query, accept)
+	if err != nil || len(rows) == 0 || !a.Config.FailureRecoveryEnabled {
+		return rows, err
+	}
+	unavailable, err := a.Store.unavailableFiles(a.Queue.recoveryTime())
+	if err != nil {
+		return nil, err
+	}
+	out := rows[:0]
+	for _, row := range rows {
+		if !unavailable.contains(row) {
+			out = append(out, row)
+		}
+	}
+	return out, nil
+}
+
+func (a *App) providerSearch(ctx context.Context, key, query string, accept func(*Source) bool) ([]Source, error) {
 	a.searchMu.Lock()
 	defer a.searchMu.Unlock()
 	now := time.Now()

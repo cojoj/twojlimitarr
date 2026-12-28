@@ -208,7 +208,7 @@ func (s *Store) Jobs() ([]Job, error) {
 	return out, rows.Err()
 }
 func (s *Store) Add(v Source, paused bool, category string) (string, error) {
-	return s.add(v, paused, category, 0, nil)
+	return s.add(v, paused, category, 0, nil, 0)
 }
 
 // Keep newly learned aliases on the job. The source is immutable because
@@ -232,7 +232,7 @@ func (s *Store) claimedSource(j Job) (Source, error) {
 	return src, err
 }
 
-func (s *Store) add(v Source, paused bool, category string, limit int64, index tvIndex) (string, error) {
+func (s *Store) add(v Source, paused bool, category string, limit int64, index tvIndex, recoveryTime int64) (string, error) {
 	if v.SeasonPack {
 		v.SeasonTitles = index.seasonTitles(v.SeriesID, v.Season, v.SeasonTitles)
 	}
@@ -244,6 +244,17 @@ func (s *Store) add(v Source, paused bool, category string, limit int64, index t
 	}
 	if !validDownloadCategory(cat) {
 		return "", errors.New("unsupported download category")
+	}
+	unavailable, err := s.unavailableFiles(recoveryTime)
+	if err != nil {
+		return "", err
+	}
+	if unavailable.contains(v) {
+		return "", errRecentlyUnavailable
+	}
+	var recoveryID string
+	if recoveryTime != 0 {
+		recoveryID = v.recoveryID(category)
 	}
 	jobs, err := s.Jobs()
 	if err != nil {
@@ -278,6 +289,11 @@ func (s *Store) add(v Source, paused bool, category string, limit int64, index t
 			if previous.Upgrade != v.Upgrade || previous.releaseKey() != v.releaseKey() || job.DownloadCategory() != cat {
 				return "", errUpgradeConflict
 			}
+		}
+		// Arr attributes a failure to the release it grabbed under this ID.
+		// A second release or a wildcard grab must not inherit that failure.
+		if recoveryTime != 0 && (shared || job.EpisodeKey == v.Key()) && job.RecoverySourceID != recoveryID {
+			return "", errGrabConflict
 		}
 		if shared {
 			if previous.SeasonPack || v.SeasonPack {
@@ -314,6 +330,7 @@ func (s *Store) add(v Source, paused bool, category string, limit int64, index t
 		status = "Paused"
 	}
 	j := Job{Category: cat, ID: id, SourceID: v.ID, EpisodeKey: v.Key(), Name: v.jobName(), Size: v.Size, Status: status, Created: time.Now()}
+	j.RecoverySourceID = recoveryID
 	j.SeasonTitles = v.SeasonTitles
 	data, _ := json.Marshal(j)
 	if _, e = s.db.Exec("INSERT INTO jobs(id,episode_key,status,archived,data) VALUES(?,?,?,?,?)", id, v.Key(), status, 0, data); e != nil {

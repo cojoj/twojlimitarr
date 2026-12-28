@@ -187,6 +187,14 @@ func printable(s string, limit int) string {
 	return b.String()
 }
 
+func loggedIn(raw json.RawMessage) bool {
+	switch string(raw) {
+	case "true", `"true"`, "1", `"1"`:
+		return true
+	}
+	return false
+}
+
 func loginResult(result map[string]json.RawMessage, err error) (string, webhookEvent) {
 	rejected := webhookEvent{Event: "authentication.rejected", Message: "TwojLimit login rejected. Check your credentials and account status."}
 	var status *upstreamHTTPError
@@ -205,9 +213,10 @@ func loginResult(result map[string]json.RawMessage, err error) (string, webhookE
 	switch string(result["logged"]) {
 	case "false", `"false"`, "0", `"0"`:
 		return "", rejected
-	case "true", `"true"`, "1", `"1"`:
+	}
+	if err == nil && loggedIn(result["logged"]) {
 		var token string
-		if err == nil && json.Unmarshal(result["authtoken"], &token) == nil && strings.TrimSpace(token) != "" {
+		if json.Unmarshal(result["authtoken"], &token) == nil && strings.TrimSpace(token) != "" {
 			return token, webhookEvent{}
 		}
 	}
@@ -324,15 +333,27 @@ func (p *TwojLimit) Balance(ctx context.Context) (int64, error) {
 
 var errFileUnavailable = errors.New("TwojLimit file is unavailable")
 
-func fileUnavailable(raw, detail json.RawMessage) bool {
+func fileUnavailable(raw, detail json.RawMessage, topMessage string) bool {
+	const tryAnotherLink = "Błąd połączenia z hostingiem - spróbuj wyszukać inny link"
 	var message string
 	// Only this observed code/message pair explicitly recommends another link.
 	if string(raw) == "3" {
-		return json.Unmarshal(detail, &message) == nil && message == "Błąd połączenia z hostingiem - spróbuj wyszukać inny link"
+		return json.Unmarshal(detail, &message) == nil && message == tryAnotherLink &&
+			(topMessage == "" || topMessage == tryAnotherLink)
 	}
-	if json.Unmarshal(raw, &message) != nil {
+	if json.Unmarshal(raw, &message) != nil || !unavailableMessage(message) {
 		return false
 	}
+	// Either message can indicate an account or rate-limit failure instead.
+	var extra string
+	if len(detail) != 0 && json.Unmarshal(detail, &extra) != nil {
+		return false
+	}
+	return (strings.TrimSpace(extra) == "" || unavailableMessage(extra)) &&
+		(topMessage == "" || unavailableMessage(topMessage))
+}
+
+func unavailableMessage(message string) bool {
 	switch strings.ToLower(strings.TrimSpace(message)) {
 	case "gone", "file not found", "file unavailable", "file is unavailable", "file offline":
 		return true
@@ -345,6 +366,15 @@ func (p *TwojLimit) Check(ctx context.Context, s Source) (FileQuote, error) {
 	if e != nil {
 		return FileQuote{}, e
 	}
+	// A session or account warning overrides both an offline link and a usable quote.
+	if logged, ok := result["logged"]; ok && !loggedIn(logged) {
+		return FileQuote{}, errors.New("unconfirmed TwojLimit session")
+	}
+	var message string
+	if raw, ok := result["message"]; ok && json.Unmarshal(raw, &message) != nil {
+		return FileQuote{}, errors.New("invalid TwojLimit file response")
+	}
+	message = strings.TrimSpace(message)
 	var f struct {
 		Error    json.RawMessage `json:"error"`
 		Message  json.RawMessage `json:"message"`
@@ -376,10 +406,13 @@ func (p *TwojLimit) Check(ctx context.Context, s Source) (FileQuote, error) {
 	}
 	if truth(f.Error) {
 		p.logFileError("files/check", f.Error)
-		if f.Hash == "" && fileUnavailable(f.Error, f.Message) {
+		if f.Hash == "" && fileUnavailable(f.Error, f.Message, message) {
 			return FileQuote{}, errFileUnavailable
 		}
 		return FileQuote{}, errors.New("invalid TwojLimit file error")
+	}
+	if message != "" && !strings.EqualFold(message, "success") {
+		return FileQuote{}, errors.New("unexpected TwojLimit file status")
 	}
 	if f.Hash == "" || name == "" {
 		return FileQuote{}, errors.New("incomplete TwojLimit file response")

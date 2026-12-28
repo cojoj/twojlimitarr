@@ -28,7 +28,7 @@ Copy [compose.yaml](compose.yaml) into an empty directory. The example assumes t
 ```yaml
 services:
   twojlimitarr:
-    image: ghcr.io/cojoj/twojlimitarr:0.13.0
+    image: ghcr.io/cojoj/twojlimitarr:0.14.0
     user: "1000:1000"
     read_only: true
     tmpfs:
@@ -121,7 +121,7 @@ docker run -d \
   -v "$PWD/downloads:/downloads" \
   -p 127.0.0.1:8486:8486 \
   --restart unless-stopped \
-  ghcr.io/cojoj/twojlimitarr:0.13.0
+  ghcr.io/cojoj/twojlimitarr:0.14.0
 ```
 
 ## Parameters
@@ -166,7 +166,7 @@ For either setup, start with a manual search. When the results look right, set `
 Two rules keep this working:
 
 - Use this download client only with this indexer, and this indexer only with this download client. The result TwojLimitarr hands out is a signed reference, not a Usenet NZB: an ordinary SABnzbd cannot use it, and TwojLimitarr cannot use ordinary NZB files.
-- A failed download shows as **paused**, not failed, so the Arr app does not grab a replacement and spend more of your transfer. See [Troubleshooting](#troubleshooting).
+- By default, failures show as **paused** to prevent automatic spending on replacements. [Automatic failure recovery](#automatic-failure-recovery) lets Arr try another release when the selected links are unavailable before submission.
 
 ### Concurrent downloads
 
@@ -190,6 +190,7 @@ For API clients, `/api?mode=queue&output=json` returns a display string in `queu
 | --- | --- |
 | `PREFERRED_HOSTS` | Comma-separated [file hosts](#preferred-file-hosts-and-fallback), in order of preference. Empty by default. |
 | `HOST_FALLBACK_ENABLED` | Group matching results and check up to two other hosts if a file is unavailable. Off by default. |
+| `ARR_FAILURE_RECOVERY_ENABLED` | Allow [automatic failure recovery](#automatic-failure-recovery) for unavailable episodes and movies. Requires a connected library and a daily GiB limit. Off by default. |
 | `SONARR_QUALITY_UPGRADES_ENABLED` | Allow [quality upgrades](#quality-upgrades) for individual episodes. Requires Sonarr and a daily GiB limit. Off by default. |
 | `RADARR_QUALITY_UPGRADES_ENABLED` | Allow [quality upgrades](#quality-upgrades) for movies. Requires Radarr and a daily GiB limit. Off by default. |
 | `SEASON_PACKS_ENABLED` | Offer [Sonarr season packs](#sonarr-season-packs) for fully missing seasons. Requires Sonarr. Off by default. |
@@ -224,6 +225,28 @@ Set either option independently. Replace the example hosts with TwojLimit hostin
 - **Fallback** groups results from one search with the same exact filename, byte count, category and library identifiers. It keeps one result with up to two alternative hosts. These are metadata matches. The files could still differ, so enable fallback only if you accept that risk.
 - **Before spending**, the adapter checks the selected file. It tries the next host only for explicit unavailability messages in `files/check`, such as `file not found`. Code 3 qualifies only with the Polish host connection error that recommends another link. Unknown errors and bare numeric codes stop the job. If the check reports a byte count, it must match the search result. The chosen host's transfer quote and download mode apply. Configure [transfer limits](#transfer-limits) to cap spending.
 - **After selection**, a timeout, failed download or uncertain charge stops the job without switching hosts. Retries, restarts and partial downloads stay on the selected host. Search again to pick up new mirrors.
+
+### Automatic failure recovery
+
+Connect [Sonarr](#sonarr-library) or [Radarr](#radarr-library) and configure the [download client](#sonarr-and-radarr) with category `tv` or `movies` respectively. Enable failed download handling and automatic search in the app if you want it to find a replacement. For interactive grabs, also check the app's separate setting for redownloading failures from interactive searches. Add these settings to the adapter and recreate the container.
+
+```yaml
+    environment:
+      ARR_FAILURE_RECOVERY_ENABLED: "true"
+      DAILY_TRANSFER_LIMIT_GIB: "10"
+```
+
+Recovery applies to new, library-matched single videos grabbed with an explicit matching Arr category. Prowlarr's `*`, omitted categories and older jobs keep manual retry. Repeating the same grab returns the same job ID. A different release or owner cannot reuse a recovery job's ID while it holds the title.
+
+On the first attempt, TwojLimit must explicitly report the selected link unavailable in `files/check`. A conflicting message stops recovery and host fallback. With [host fallback](#preferred-file-hosts-and-fallback) enabled, every attached mirror must also be unavailable. The adapter rechecks library eligibility and confirms that the job has no transfer reservation or partial data. It then moves the job to SABnzbd history as **Failed**, freeing the queue slot and title for a different grab.
+
+Sonarr or Radarr chooses the replacement. Its search settings, blocklist and available releases determine whether it finds one. A replacement through TwojLimitarr uses the same [shared daily budget and reserve](#transfer-limits) as any other grab, including upgrades. Other download clients are outside these limits.
+
+For one hour, searches and RSS hide rejected links and the queue rejects old tickets containing them. This survives restarts and history removal. Hostname capitalization and default ports make no difference. Paths and signed queries remain distinct. Reported jobs cannot be resumed. Arr can remove a reported failure from history with the download key. This only removes the history entry and requires no file deletion permission.
+
+Starting with recovery or downloads disabled, or with the corresponding library disconnected, permanently retires outstanding recovery requests for affected jobs. Turning the setting back on only enables recovery for new grabs. Disabling recovery also stops link filtering. Arr may already have acted on a failure it received earlier.
+
+Timeouts, ambiguous responses, possible charges, post-download errors and failed manual retries still require review. Standalone files, archives and season packs keep their existing failure handling.
 
 ### Server downloads
 
@@ -369,7 +392,7 @@ Every event includes a UTC timestamp and a short message. Route on `event`. The 
 
 | Event | When it fires | Additional fields |
 | --- | --- | --- |
-| `download.failed` | A download fails and needs manual intervention. An interrupted direct request that may have consumed transfer is reported on restart. Successful fallback, manual pauses and automatic budget waits stay quiet. | `job_id` matches the queue and logs. |
+| `download.failed` | A download fails, including a failure reported to Arr for recovery. An interrupted direct request that may have consumed transfer is reported on restart. Successful fallback, manual pauses and automatic budget waits stay quiet. | `job_id` matches the queue or history and logs. |
 | `authentication.rejected` | TwojLimit explicitly refuses login. Check credentials and account access. | None |
 | `authentication.rate_limited` | TwojLimit returns HTTP 429 on login. Wait before retrying. | None |
 | `authentication.unconfirmed` | TwojLimit replies without a clear login result or a usable session token. | None |
@@ -399,7 +422,7 @@ Add optional settings to the service environment. File size, queue size and dail
 | --- | --- |
 | `MAX_FILE_BYTES` | Reject larger advertised files, multipart totals and extracted media. |
 | `MAX_CONCURRENT_DOWNLOADS` | Run one job (default) or two jobs concurrently. Other values prevent startup. |
-| `MAX_QUEUE_SIZE` | Limit active jobs, including paused and failed jobs. Duplicate grabs reuse the existing job. |
+| `MAX_QUEUE_SIZE` | Limit active jobs, including failures waiting for manual retry. Jobs in history do not count. Duplicate grabs reuse the existing job. |
 | `DAILY_TRANSFER_BYTES` | Reserve the full advertised size after the file check and login, just before requesting the download link. The ledger survives restarts and resets at midnight UTC. |
 | `RETENTION_DAYS` | Defaults to 30. Hourly cleanup removes stale, unreferenced sources, archived jobs and expired discovery records. Set to 0 to disable cleanup. |
 | `DETAILED_LOGS` | Defaults to false. Enable temporarily to include filenames and redacted provider messages. |
@@ -480,7 +503,7 @@ Start with `docker compose logs twojlimitarr` (or `docker logs twojlimitarr` for
 | Download shows as paused | Check the log for the job ID and reason. A [daily budget wait](#transfer-limits) retries at midnight in Warsaw. A pending balance increase is checked again after 30 seconds. For other pauses, fix the cause and retry with the command below. |
 | Import fails | Same downloads folder in both containers, same user, or a Remote Path Mapping. |
 
-To retry a failed download:
+To retry a failed download that is still in the queue:
 
 ```sh
 curl -H "X-Api-Key: $ADAPTER_API_KEY" 'http://127.0.0.1:8486/api?mode=queue&name=resume&value=<job-id>'
@@ -496,7 +519,7 @@ SQLite may need temporary files during a migration. If you use an older Compose 
 
 If startup fails with `disk I/O error (6410)`, check that `/tmp` is writable. The example allows up to 64 MiB. Increase it if your database needs more space.
 
-Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.13.0`, then run:
+Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.14.0`, then run:
 
 ```sh
 docker compose pull

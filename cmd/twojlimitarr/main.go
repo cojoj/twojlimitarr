@@ -83,6 +83,9 @@ func run() error {
 		return fmt.Errorf("could not bind LISTEN_ADDR: %w", e)
 	}
 	defer listener.Close()
+	if err := q.RetireDisabledRecovery(); err != nil {
+		return fmt.Errorf("could not retire disabled failure recovery: %w", err)
+	}
 	if err := s.NotifyRecovered(hooks); err != nil {
 		return fmt.Errorf("could not clear interrupted download notifications: %w", err)
 	}

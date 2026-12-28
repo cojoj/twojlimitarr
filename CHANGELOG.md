@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.14.0
+
+### Opt-in automatic failure recovery
+
+Set `ARR_FAILURE_RECOVERY_ENABLED=true` with Sonarr or Radarr and a positive `DAILY_TRANSFER_LIMIT_GIB` to let Arr choose another release when every checked host explicitly rejects a single video before submission. The adapter reports the failed grab in SABnzbd history and suppresses rejected links for one hour.
+
+Replacements share the existing transfer limits. Only new grabs with the explicit matching `tv` or `movies` category qualify. Possible charges, partial downloads and ambiguous failures stay paused for review. Disabling recovery retires outstanding handoffs, including across restarts. Recovery defaults to off. No database migration is required.
+
 ## 0.13.0
 
 ### Opt-in Sonarr and Radarr quality upgrades

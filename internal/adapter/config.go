@@ -28,6 +28,7 @@ type Config struct {
 	ServerDownloadsEnabled, ArchiveExtractionEnabled   bool
 	PreferredHosts                                     []string
 	HostFallbackEnabled, SeasonPacksEnabled            bool
+	FailureRecoveryEnabled                             bool
 	SonarrUpgrades, RadarrUpgrades                     bool
 	RSSSince                                           time.Time
 	Limits                                             TransferLimits
@@ -173,6 +174,12 @@ func LoadConfig() (Config, error) {
 	c.Limits.Reserve, err = transferSetting("MIN_TRANSFER_REMAINING_GIB")
 	if err != nil {
 		return c, err
+	}
+	if c.FailureRecoveryEnabled, err = flag("ARR_FAILURE_RECOVERY_ENABLED"); err != nil {
+		return c, err
+	}
+	if c.FailureRecoveryEnabled && (c.Limits.Daily == 0 || c.SonarrURL == "" && c.RadarrURL == "") {
+		return c, errors.New("ARR_FAILURE_RECOVERY_ENABLED requires Sonarr or Radarr and DAILY_TRANSFER_LIMIT_GIB")
 	}
 	for _, opt := range []struct {
 		app     string
