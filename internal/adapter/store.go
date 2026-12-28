@@ -271,7 +271,15 @@ func (s *Store) add(v Source, paused bool, category string, limit int64, index t
 			}
 			return "", errSeasonOverlap
 		}
-		if previous.sharesFile(v) {
+		// A prior download for the same title cannot stand in for the
+		// replacement that Arr selected, even if it is still in history.
+		shared := previous.sharesFile(v)
+		if (v.isUpgrade() || previous.isUpgrade()) && (shared || previous.Key() == v.Key()) {
+			if previous.Upgrade != v.Upgrade || previous.releaseKey() != v.releaseKey() || job.DownloadCategory() != cat {
+				return "", errUpgradeConflict
+			}
+		}
+		if shared {
 			if previous.SeasonPack || v.SeasonPack {
 				return "", errSeasonOverlap
 			}

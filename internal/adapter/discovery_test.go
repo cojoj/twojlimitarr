@@ -45,13 +45,13 @@ func (c *retryCatalog) setError(err error) {
 	c.failure = err
 }
 
-func (c *retryCatalog) Candidates(ctx context.Context, since, now time.Time) ([]Candidate, []Series, error) {
+func (c *retryCatalog) Candidates(ctx context.Context, since, now time.Time, profiles qualityProfiles) ([]Candidate, []Series, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.failure != nil {
 		return nil, nil, c.failure
 	}
-	return c.fakeCatalog.Candidates(ctx, since, now)
+	return c.fakeCatalog.Candidates(ctx, since, now, profiles)
 }
 
 func captureDiscoveryLogs(t *testing.T) *discoveryLogBuffer {

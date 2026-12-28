@@ -22,7 +22,12 @@ func NewRadarr(base, key string) *Radarr {
 	return &Radarr{base: strings.TrimRight(base, "/") + "/api/v3/movie", key: key, client: apiClient(), listing: make(chan struct{}, 1)}
 }
 
+func (r *Radarr) get(ctx context.Context, path string, out any) error {
+	return requestJSON(ctx, r.client, http.MethodGet, strings.TrimSuffix(r.base, "/movie")+"/"+path, nil, r.key, out)
+}
+
 type movie struct {
+	ProfileID       int    `json:"qualityProfileId"`
 	ID              int    `json:"id"`
 	TMDB            int    `json:"tmdbId"`
 	IMDB            string `json:"imdbId"`
@@ -32,15 +37,15 @@ type movie struct {
 	AlternateTitles []struct {
 		Title string `json:"title"`
 	} `json:"alternateTitles"`
-	Year          int       `json:"year"`
-	SecondaryYear int       `json:"secondaryYear"`
-	Monitored     bool      `json:"monitored"`
-	HasFile       *bool     `json:"hasFile"`
-	MovieFileID   *int      `json:"movieFileId"`
-	MovieFile     *struct{} `json:"movieFile"`
-	Available     bool      `json:"isAvailable"`
-	Added         string    `json:"added"`
-	ReleaseDate   string    `json:"releaseDate"`
+	Year          int          `json:"year"`
+	SecondaryYear int          `json:"secondaryYear"`
+	Monitored     bool         `json:"monitored"`
+	HasFile       *bool        `json:"hasFile"`
+	MovieFileID   *int         `json:"movieFileId"`
+	MovieFile     *libraryFile `json:"movieFile"`
+	Available     bool         `json:"isAvailable"`
+	Added         string       `json:"added"`
+	ReleaseDate   string       `json:"releaseDate"`
 }
 
 func (m movie) missing() bool {
@@ -49,6 +54,22 @@ func (m movie) missing() bool {
 	return m.ID > 0 && m.TMDB > 0 && m.Monitored && m.MovieFile == nil &&
 		(m.MovieFileID != nil || m.HasFile != nil) &&
 		(m.MovieFileID == nil || *m.MovieFileID == 0) && (m.HasFile == nil || !*m.HasFile)
+}
+
+func (m movie) upgrade() upgradeTarget {
+	if !m.Monitored || m.ID <= 0 || m.TMDB <= 0 || m.ProfileID <= 0 ||
+		m.HasFile != nil && !*m.HasFile || m.MovieFileID == nil || *m.MovieFileID <= 0 ||
+		m.MovieFile == nil || m.MovieFile.ID != *m.MovieFileID || m.MovieFile.Quality.Quality.ID <= 0 {
+		return upgradeTarget{}
+	}
+	return upgradeTarget{ProfileID: m.ProfileID, FileID: *m.MovieFileID, QualityID: m.MovieFile.Quality.Quality.ID}
+}
+
+func (m movie) eligibleFor(src Source) bool {
+	if src.isUpgrade() {
+		return m.upgrade() == src.Upgrade
+	}
+	return m.missing()
 }
 
 func (m movie) bind(s *Source) {
@@ -154,12 +175,18 @@ func (r *Radarr) eligible(ctx context.Context, src Source, member string) error 
 	if r == nil {
 		return errRadarrCheck
 	}
+	if src.isUpgrade() && src.validateUpgrade(ctx, r) != nil {
+		return errUpgrade
+	}
 	var m movie
 	err := requestJSON(ctx, r.client, http.MethodGet, r.base+"/"+strconv.Itoa(src.MovieID), nil, r.key, &m)
 	if err != nil || m.ID != src.MovieID || m.TMDB != src.TMDB || (m.MovieFileID == nil && m.HasFile == nil) {
 		return errRadarrCheck
 	}
-	if !m.missing() {
+	if !m.eligibleFor(src) {
+		if src.isUpgrade() {
+			return errUpgrade
+		}
 		return errMovieUnavailable
 	}
 	matches := func(candidate movie) bool {
@@ -176,7 +203,7 @@ func (r *Radarr) eligible(ctx context.Context, src Source, member string) error 
 		if err != nil || len(latest) != 1 || !matches(latest[0]) || (latest[0].MovieFileID == nil && latest[0].HasFile == nil) {
 			return errRadarrCheck
 		}
-		if !latest[0].missing() {
+		if !latest[0].eligibleFor(src) {
 			return errMovieUnavailable
 		}
 	}
@@ -201,14 +228,14 @@ func (r *Radarr) identify(ctx context.Context, src Source) (Source, error) {
 	return src, nil
 }
 
-func (r *Radarr) candidates(ctx context.Context, since, now time.Time) ([]Candidate, error) {
+func (r *Radarr) candidates(ctx context.Context, since, now time.Time, allowed qualityProfiles) ([]Candidate, error) {
 	movies, err := r.movies(ctx, 0, false)
 	if err != nil {
 		return nil, err
 	}
 	var out []Candidate
 	for _, m := range movies {
-		if !m.missing() || !m.Available || !m.searchable() {
+		if (!m.missing() && !m.upgrade().belowCutoff(allowed)) || !m.Available || !m.searchable() {
 			continue
 		}
 		added, _ := time.Parse(time.RFC3339, m.Added)
@@ -216,7 +243,7 @@ func (r *Radarr) candidates(ctx context.Context, since, now time.Time) ([]Candid
 		if added.After(now) || released.After(now) || (added.Before(since) && released.Before(since)) {
 			continue
 		}
-		c := Candidate{movie: &m}
+		c := Candidate{movie: &m, Source: Source{Upgrade: m.upgrade()}}
 		m.bind(&c.Source)
 		out = append(out, c)
 	}

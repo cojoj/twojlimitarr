@@ -41,6 +41,8 @@ func NewApp(c Config, s *Store, p Provider, cat Catalog, q *Queue) *App {
 	q.limits = c.Limits
 	q.serverDownloads = c.ServerDownloadsEnabled
 	q.seasonPacks = c.SeasonPacksEnabled
+	q.sonarrUpgrades = c.SonarrUpgrades
+	q.radarrUpgrades = c.RadarrUpgrades
 	q.archives = c.ArchiveExtractionEnabled
 	q.hostFallback = c.HostFallbackEnabled
 	a := &App{
@@ -110,10 +112,25 @@ func (a *App) searchTV(ctx context.Context, p url.Values) ([]Source, error) {
 	if len(matches) != 1 {
 		return []Source{}, nil
 	}
-	return a.searchEpisodes(ctx, index, matches[0], season, ep, title, packs)
+	var targets upgradeTargets
+	if a.Config.SonarrUpgrades {
+		if !matches[0].Monitored {
+			return nil, nil
+		}
+		// A profile outage disables replacements but leaves confirmed missing episodes searchable.
+		profiles, err := a.Catalog.QualityProfiles(ctx)
+		if err != nil {
+			profiles = nil
+		}
+		targets, e = a.Catalog.UpgradeTargets(ctx, matches[0], profiles)
+		if e != nil {
+			return nil, errSonarrCheck
+		}
+	}
+	return a.searchEpisodes(ctx, index, matches[0], season, ep, title, packs, targets)
 }
 
-func (a *App) searchEpisodes(ctx context.Context, index tvIndex, show Series, season, ep int, requested string, packs bool) ([]Source, error) {
+func (a *App) searchEpisodes(ctx context.Context, index tvIndex, show Series, season, ep int, requested string, packs bool, targets upgradeTargets) ([]Source, error) {
 	suffix := ""
 	if season != anySeason {
 		suffix += " S" + pad(season)
@@ -121,7 +138,7 @@ func (a *App) searchEpisodes(ctx context.Context, index tvIndex, show Series, se
 	if ep > 0 {
 		suffix += "E" + pad(ep)
 	}
-	if show.ID <= 0 {
+	if show.ID <= 0 || !targets.includes(season, ep) {
 		return nil, nil
 	}
 	names := index.enrich(ctx, show, a.tvTitles)
@@ -147,7 +164,7 @@ func (a *App) searchEpisodes(ctx context.Context, index tvIndex, show Series, se
 		return true
 	}, func(src Source) bool {
 		return !known || season != anySeason || index.owner(key, src.Season) == show.ID
-	}, packs)
+	}, packs, targets)
 	if err != nil {
 		return nil, err
 	}
@@ -188,7 +205,7 @@ func titleQueries(titles []string, suffix string) []string {
 	return queries
 }
 
-func (a *App) collectTitles(ctx context.Context, prefix string, titles []string, suffix string, accept func(*Source) bool, include func(Source) bool, packs bool) ([]Source, error) {
+func (a *App) collectTitles(ctx context.Context, prefix string, titles []string, suffix string, accept func(*Source) bool, include func(Source) bool, packs bool, targets upgradeTargets) ([]Source, error) {
 	var rows []Source
 	files := map[string]bool{}
 	for _, query := range titleQueries(titles, suffix) {
@@ -202,6 +219,10 @@ func (a *App) collectTitles(ctx context.Context, prefix string, titles []string,
 				return nil, err
 			}
 			break
+		}
+		batch, err = a.bindUpgrades(batch, targets)
+		if err != nil {
+			return nil, err
 		}
 		for _, src := range batch {
 			// A caller's season-scoped alias must not narrow the shared cache

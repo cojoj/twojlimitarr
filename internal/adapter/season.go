@@ -75,7 +75,7 @@ type seasonRelease struct{ title, ext, host, domain string }
 func seasonIdentity(s Source) (seasonRelease, bool) {
 	name := s.Filename
 	m := episodePattern.FindStringSubmatch(name)
-	if m == nil || !videoFile(name) || len(s.Parts) > 0 || !safeName(name) || !validSourceURL(s.URL) || s.Size <= 0 {
+	if s.isUpgrade() || m == nil || !videoFile(name) || len(s.Parts) > 0 || !safeName(name) || !validSourceURL(s.URL) || s.Size <= 0 {
 		return seasonRelease{}, false
 	}
 	if multiEpisode.MatchString(name) || len(episodeToken.FindAllString(normalizeEpisodeTokens(name), 2)) != 1 {
@@ -187,6 +187,8 @@ func (q *Queue) checkSeason(ctx context.Context, s Source, show Series, index tv
 // A generic grab may contain several episodes (S01E01E02), even though
 // only single-episode releases qualify as pack members.
 var seasonEpisode = regexp.MustCompile(`(?i)^(.*?)\bS([0-9]{1,3})(?:E[0-9]{1,4})+(?:v[0-9]+)?\b`)
+
+var episodeRevision = regexp.MustCompile(`(?i)(\bS[0-9]+E[0-9]+)v[0-9]+\b`)
 
 func (s Source) genericEpisode() bool {
 	return s.SeriesID == 0 && s.MovieID == 0 && seasonEpisode.MatchString(normalizeEpisodeTokens(s.mediaName()))

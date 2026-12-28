@@ -45,6 +45,8 @@ type Queue struct {
 	hostFallback    bool
 	archives        bool
 	seasonPacks     bool
+	sonarrUpgrades  bool
+	radarrUpgrades  bool
 	maxFileBytes    int64
 	dailyBytes      int64
 	limits          TransferLimits
@@ -120,22 +122,45 @@ func (q *Queue) unmatchedMovie(src Source) bool {
 	return q.radarr != nil && src.MovieID == 0 && src.SeriesID == 0 && src.CategoryID() == 2000
 }
 
-// A generic release may have entered Radarr since admission. Claim its TMDB
-// key before spending so another release cannot race this job into the queue.
-func (q *Queue) recheck(ctx context.Context, id string, src *Source) error {
+// A year and an episode revision can make the same release look like a movie
+// and an episode. An empty Radarr match must still pass Sonarr validation.
+func (q *Queue) matchLibrary(ctx context.Context, src *Source) (tvIndex, error) {
 	if !q.unmatchedMovie(*src) {
-		index, err := q.checkLibrary(ctx, *src)
-		if err != nil || index == nil {
+		return q.checkLibrary(ctx, src)
+	}
+	movie, err := q.radarr.identify(ctx, *src)
+	if err != nil {
+		return nil, err
+	}
+	if movie.MovieID == 0 {
+		return q.checkLibrary(ctx, src)
+	}
+	if q.sonarrUpgrades && src.genericEpisode() {
+		if _, err := q.checkLibrary(ctx, src); err != nil {
+			return nil, err
+		}
+		if src.SeriesID != 0 {
+			return nil, errSonarrCheck
+		}
+	}
+	*src = movie
+	return q.checkLibrary(ctx, src)
+}
+
+// Claim a late library match before spending, including after a restart.
+func (q *Queue) recheck(ctx context.Context, id string, src *Source) error {
+	matched := *src
+	index, err := q.matchLibrary(ctx, &matched)
+	if err != nil {
+		return err
+	}
+	if index != nil {
+		if err := q.store.recheckSeasonClaim(id, matched, index); err != nil {
 			return err
 		}
-		return q.store.recheckSeasonClaim(id, *src, index)
 	}
-	matched, err := q.radarr.identify(ctx, *src)
-	if err != nil || matched.MovieID == 0 {
-		return err
-	}
-	if err := q.eligible(ctx, matched); err != nil {
-		return err
+	if matched.Key() == src.Key() {
+		return nil
 	}
 	if matched.releaseName() != src.releaseName() {
 		j, err := q.store.Job(id)
@@ -149,7 +174,7 @@ func (q *Queue) recheck(ctx context.Context, id string, src *Source) error {
 	}
 	matched, err = q.store.SaveSource(matched)
 	if err != nil {
-		return errRadarrCheck
+		return errors.New("could not save library match")
 	}
 	err = q.store.Mutate(id, func(j *Job) error {
 		if j.Status != "Downloading" || j.Archived || j.SourceID != src.ID {
@@ -160,22 +185,28 @@ func (q *Queue) recheck(ctx context.Context, id string, src *Source) error {
 		return nil
 	})
 	if err != nil {
-		return errors.New("could not claim Radarr movie; check for another queued release")
+		return errors.New("could not claim library item; check for another queued release")
 	}
 	*src = matched
 	return nil
 }
 
 func (q *Queue) eligible(ctx context.Context, src Source) error {
-	_, err := q.checkLibrary(ctx, src)
+	_, err := q.checkLibrary(ctx, &src)
 	return err
 }
 
 // Return the same title snapshot used for eligibility so the store can
 // check pack overlaps under its lock without making network calls.
-func (q *Queue) checkLibrary(ctx context.Context, src Source) (tvIndex, error) {
+func (q *Queue) checkLibrary(ctx context.Context, src *Source) (tvIndex, error) {
+	if src.isUpgrade() {
+		if q.limits.Daily <= 0 || len(src.Parts) != 0 || !videoFile(src.Filename) ||
+			!(src.MovieID > 0 && q.radarrUpgrades || src.SeriesID > 0 && q.sonarrUpgrades) {
+			return nil, errUpgrade
+		}
+	}
 	if src.MovieID != 0 {
-		return nil, q.radarr.eligible(ctx, src, "")
+		return nil, q.radarr.eligible(ctx, *src, "")
 	}
 	if src.SeriesID == 0 {
 		if !src.genericEpisode() {
@@ -186,7 +217,7 @@ func (q *Queue) checkLibrary(ctx context.Context, src Source) (tvIndex, error) {
 		if err != nil {
 			return nil, errSonarrCheck
 		}
-		if !active {
+		if !active && !q.sonarrUpgrades {
 			return nil, nil
 		}
 	}
@@ -197,8 +228,23 @@ func (q *Queue) checkLibrary(ctx context.Context, src Source) (tvIndex, error) {
 	if err != nil {
 		return nil, errSonarrCheck
 	}
-	if src.SeriesID == 0 {
-		return indexTV(shows, q.tvTitles), nil
+	index := indexTV(shows, q.tvTitles)
+	generic := src.SeriesID == 0
+	if generic {
+		// Plain search tickets cannot authorize upgrades of known episodes.
+		if !q.sonarrUpgrades {
+			return index, nil
+		}
+		name := normalizeEpisodeTokens(src.mediaName())
+		match := seasonEpisode.FindStringSubmatch(name)
+		if match == nil || len(index[normalize(match[1])]) == 0 {
+			return index, nil
+		}
+		owner, season, episode := index.episode(name)
+		if owner.id == 0 {
+			return nil, errSonarrCheck
+		}
+		src.SeriesID, src.TVDB, src.Season, src.Episode = owner.id, owner.tvdb, season, episode
 	}
 	var show *Series
 	for i := range shows {
@@ -215,22 +261,27 @@ func (q *Queue) checkLibrary(ctx context.Context, src Source) (tvIndex, error) {
 	if !show.Monitored {
 		return nil, errEpisodeUnavailable
 	}
-	index := indexTV(shows, q.tvTitles)
 	if src.SeasonPack {
-		return index, q.checkSeason(ctx, src, *show, index)
+		return index, q.checkSeason(ctx, *src, *show, index)
 	}
-	if !index.matches(src) {
+	if !index.matches(*src) {
 		index.enrich(ctx, *show, q.tvTitles)
-		if !index.matches(src) {
+		if !index.matches(*src) {
 			return nil, errSonarrCheck
 		}
 	}
-	ok, err := q.catalog.EpisodeMissing(ctx, src)
+	ok, err := q.catalog.EpisodeEligible(ctx, *src, *show)
 	if err != nil {
 		return nil, errSonarrCheck
 	}
 	if !ok {
+		if src.isUpgrade() {
+			return nil, errUpgrade
+		}
 		return nil, errEpisodeUnavailable
+	}
+	if generic {
+		return index, nil
 	}
 	return nil, nil
 }
@@ -278,22 +329,17 @@ func (q *Queue) Add(ctx context.Context, id string, paused bool, category string
 	if err := s.checkArchive(q.archives); err != nil {
 		return "", err
 	}
-	if q.unmatchedMovie(s) {
-		// Plain searches and previously issued references can also point to a library movie.
-		s, e = q.radarr.identify(ctx, s)
+	originalKey := s.Key()
+	index, e := q.matchLibrary(ctx, &s)
+	if e != nil {
+		return "", e
+	}
+	if s.Key() != originalKey {
+		// Persist a missing-only match separately from the original signed ticket.
+		s, e = q.store.SaveSource(s)
 		if e != nil {
 			return "", e
 		}
-		if s.MovieID != 0 {
-			s, e = q.store.SaveSource(s)
-			if e != nil {
-				return "", e
-			}
-		}
-	}
-	index, e := q.checkLibrary(ctx, s)
-	if e != nil {
-		return "", e
 	}
 	if !safeName(s.Filename) || !safeName(s.releaseName()) || s.Size <= 0 {
 		return "", errors.New("invalid download file")
