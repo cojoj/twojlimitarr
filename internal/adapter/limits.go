@@ -69,7 +69,7 @@ func nextMidnight(local time.Time) time.Time {
 	return time.Date(local.Year(), local.Month(), local.Day()+1, 0, 0, 0, 0, local.Location())
 }
 
-func (q *Queue) resolve(ctx context.Context, id string, src *Source, allowFallback bool) (string, error) {
+func (q *Queue) resolve(ctx context.Context, id string, src *Source, fresh bool) (string, error) {
 	// Serialize the balance check through submission, never the server
 	// polling or the local transfer. A cancelled waiter must not spend.
 	select {
@@ -77,7 +77,7 @@ func (q *Queue) resolve(ctx context.Context, id string, src *Source, allowFallba
 		return "", ctx.Err()
 	case q.submitting <- struct{}{}:
 	}
-	raw, server, err := q.submit(ctx, id, src, allowFallback)
+	raw, server, err := q.submit(ctx, id, src, fresh)
 	<-q.submitting
 	if err != nil || server == nil {
 		return raw, err
@@ -98,7 +98,7 @@ func (q *Queue) transferCost(quote FileQuote) (int64, error) {
 	return *quote.Charge, nil
 }
 
-func (q *Queue) submit(ctx context.Context, id string, src *Source, allowFallback bool) (string, *ServerTransfer, error) {
+func (q *Queue) submit(ctx context.Context, id string, src *Source, fresh bool) (string, *ServerTransfer, error) {
 	if err := ctx.Err(); err != nil {
 		return "", nil, err
 	}
@@ -107,11 +107,18 @@ func (q *Queue) submit(ctx context.Context, id string, src *Source, allowFallbac
 		return "", nil, err
 	}
 	quote, err := q.provider.Check(ctx, file)
-	if allowFallback && errors.Is(err, errFileUnavailable) && len(src.Mirrors) > 0 {
-		*src, quote, err = q.checkMirrors(ctx, id, *src)
-		file = *src
-		if errors.Is(err, errFileUnavailable) {
-			return "", nil, fail("TwojLimit rejected all matching hosts")
+	if fresh && errors.Is(err, errFileUnavailable) {
+		if len(src.Mirrors) == 0 && q.failureRecovery {
+			return "", nil, errHostsUnavailable
+		}
+		if len(src.Mirrors) > 0 && q.hostFallback {
+			file, quote, err = q.checkMirrors(ctx, id, *src)
+			if errors.Is(err, errFileUnavailable) {
+				return "", nil, errHostsUnavailable
+			}
+			if err == nil {
+				*src = file
+			}
 		}
 	}
 	if err != nil {

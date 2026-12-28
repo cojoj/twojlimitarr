@@ -43,6 +43,7 @@ type Queue struct {
 	enabled         bool
 	serverDownloads bool
 	hostFallback    bool
+	failureRecovery bool
 	archives        bool
 	seasonPacks     bool
 	sonarrUpgrades  bool
@@ -347,7 +348,7 @@ func (q *Queue) Add(ctx context.Context, id string, paused bool, category string
 	if q.maxFileBytes > 0 && s.Size > q.maxFileBytes {
 		return "", errors.New("download exceeds file limit")
 	}
-	return q.store.add(s, paused, category, q.maxQueue, index)
+	return q.store.add(s, paused, category, q.maxQueue, index, q.recoveryTime())
 }
 func (j Job) runnable(now time.Time) bool {
 	return !j.Archived && (j.Status == "Queued" || (j.Status == "Paused" && j.RetryAt > 0 && now.Unix() >= j.RetryAt))
@@ -402,7 +403,7 @@ func (q *Queue) Process(parent context.Context, id string) bool {
 		if !j.runnable(q.now()) {
 			return errInterrupted
 		}
-		firstAttempt = j.Started.IsZero() && j.AttemptID == 0 && j.Downloaded == 0 && j.Validator == ""
+		firstAttempt = j.Started.IsZero() && j.AttemptID == 0 && j.Downloaded == 0 && j.Validator == "" && j.Server == nil
 		j.Status = "Downloading"
 		j.RecoveryPending = false
 		j.RetryAt = 0
@@ -447,6 +448,12 @@ func (q *Queue) Process(parent context.Context, id string) bool {
 			j.Error = safeDownloadError(e)
 			failure = j.Error
 			outcome = "failed and stays paused until retried: " + j.Error
+			if e == errReleaseUnavailable && firstAttempt && q.store.neverSubmitted(*j) {
+				// Release the unique title claim in the same write as the failure.
+				j.Archived = true
+				j.UnavailableUntil = q.now().Add(time.Hour).Unix()
+				outcome = "reported failed to Arr: " + j.Error
+			}
 		} else {
 			j.Status = "Completed"
 			j.Downloaded = j.Size
@@ -566,7 +573,10 @@ func (q *Queue) process(ctx context.Context, id string, firstAttempt bool, meter
 	if q.maxFileBytes > 0 && s.Size > q.maxFileBytes {
 		return fail("download exceeds file limit")
 	}
-	if e = q.download(ctx, j, &s, part, q.hostFallback && firstAttempt && errors.Is(partErr, os.ErrNotExist), meter); e != nil {
+	if e = q.download(ctx, j, &s, part, firstAttempt && errors.Is(partErr, os.ErrNotExist), meter); e != nil {
+		if e == errHostsUnavailable && q.canReportFailure(ctx, j, s) && q.root.Remove(folder) == nil {
+			return errReleaseUnavailable
+		}
 		return e
 	}
 	if e = q.validateFile(ctx, s, filepath.Join(q.directory, part)); e != nil {
@@ -578,7 +588,7 @@ func (q *Queue) process(ctx context.Context, id string, firstAttempt bool, meter
 	return q.root.Rename(part, filepath.Join(folder, s.releaseName()))
 }
 
-func (q *Queue) download(ctx context.Context, j Job, s *Source, part string, fallback bool, meter *transferMeter) error {
+func (q *Queue) download(ctx context.Context, j Job, s *Source, part string, fresh bool, meter *transferMeter) error {
 	id := j.ID
 	file := s.volume(j.Volume)
 	if _, e := q.preflight(ctx, j, *s, part); e != nil {
@@ -597,7 +607,7 @@ func (q *Queue) download(ctx context.Context, j Job, s *Source, part string, fal
 	if j.Server != nil {
 		raw, e = q.waitForServer(ctx, id, s, j.Server)
 	} else {
-		raw, e = q.resolve(ctx, id, s, fallback)
+		raw, e = q.resolve(ctx, id, s, fresh)
 	}
 	if e != nil {
 		return e
@@ -875,11 +885,12 @@ func (q *Queue) Action(id, action string, deleteData bool) error {
 	q.actionMu.Lock()
 	defer q.actionMu.Unlock()
 	e := q.store.Mutate(id, func(j *Job) error {
-		if j.Archived {
+		if j.Archived && !(j.reportedFailure() && action == "delete") {
 			return errors.New("job is archived")
 		}
 		switch action {
 		case "delete":
+			deleteData = deleteData && !j.reportedFailure()
 			j.Status = "Deleted"
 			j.Archived = true
 			j.DeleteData = deleteData

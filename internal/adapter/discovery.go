@@ -267,6 +267,10 @@ func (d *Discovery) Releases() ([]Source, error) {
 	if e != nil {
 		return nil, e
 	}
+	unavailable, e := d.app.Store.unavailableFiles(d.app.Queue.recoveryTime())
+	if e != nil {
+		return nil, e
+	}
 	out := []Source{}
 	type feedKey struct {
 		releaseKey
@@ -275,7 +279,7 @@ func (d *Discovery) Releases() ([]Source, error) {
 	seen := map[feedKey]int{}
 	grouped := d.app.Config.HostFallbackEnabled
 	for _, s := range rows {
-		if s.checkArchive(d.app.Config.ArchiveExtractionEnabled) != nil {
+		if unavailable.contains(s) || s.checkArchive(d.app.Config.ArchiveExtractionEnabled) != nil {
 			continue
 		}
 		v, ok := d.eligible[s.Key()]

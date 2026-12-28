@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -272,20 +273,23 @@ func (a *App) Sab(ctx context.Context, p url.Values, upload []byte) (any, error)
 		var progress queueProgress
 		if mode == "queue" {
 			progress = a.Queue.progress(jobs)
+		} else {
+			// Arr polls only the first page of recent history.
+			sort.SliceStable(jobs, func(i, j int) bool { return jobs[i].Finished.After(jobs[j].Finished) })
 		}
 		for _, j := range jobs {
-			if j.Archived {
+			if j.Archived && !(j.reportedFailure() && a.Queue.recoveryAllowed(j)) {
 				continue
 			}
 			if !matchesDownloadCategory(j.DownloadCategory(), p) {
 				continue
 			}
-			active := j.Status == "Queued" || j.Status == "Downloading" || j.Status == "Paused" || j.Status == "Failed"
+			active := j.Status != "Completed" && !j.reportedFailure()
 			if (mode == "queue") != active {
 				continue
 			}
 			v := map[string]any{"nzo_id": j.ID, "status": j.Status, "cat": j.DownloadCategory(), "category": j.DownloadCategory()}
-			if j.Status == "Failed" {
+			if j.Status == "Failed" && active {
 				v["status"] = "Paused"
 			}
 			if j.Status == "Failed" || j.RetryAt > 0 {

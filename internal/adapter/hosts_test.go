@@ -344,6 +344,65 @@ func TestHostDiscoveryChanges(t *testing.T) {
 	}
 }
 
+func TestRecoveryConflictingFileCheck(t *testing.T) {
+	const gone = `{"file":{"error":"gone"}}`
+	quote := fmt.Sprintf(`{"file":{"hash":"chosen","filename_full":%q,"chargeuser":17}}`, testName)
+	for _, tc := range []struct{ name, reply string }{
+		{"rate limit", `{"message":"rate limit exceeded","file":{"error":"gone"}}`},
+		{"logged out", `{"logged":false,"file":{"error":"gone"}}`},
+		{"expired", `{"logged":"0","message":"login expired","file":{"error":"gone"}}`},
+		{"unknown login", `{"logged":"unknown","file":{"error":"gone"}}`},
+		{"null login", `{"logged":null,"file":{"error":"gone"}}`},
+		{"malformed message", `{"message":{"error":1},"file":{"error":"gone"}}`},
+		{"host warning", `{"message":"temporarily restricted","file":{"error":3,"message":"Błąd połączenia z hostingiem - spróbuj wyszukać inny link"}}`},
+		{"logged out with quote", `{"logged":0,` + quote[1:]},
+		{"warning with quote", `{"message":"rate limit exceeded",` + quote[1:]},
+	} {
+		for _, scenario := range []struct {
+			name    string
+			replies []string
+			checks  int
+		}{
+			{"primary", []string{tc.reply, quote}, 1},
+			{"last mirror", []string{gone, tc.reply}, 2},
+			{"single", []string{tc.reply}, 1},
+		} {
+			t.Run(tc.name+"/"+scenario.name, func(t *testing.T) {
+				f := recoveryFixture(t, true)
+				f.App = hostApp(f.App)
+				f.p.rows = hostRows(testName)[:len(scenario.replies)]
+				id, err := f.Queue.Add(t.Context(), f.result(t).ID, false, "tv")
+				if err != nil {
+					t.Fatal(err)
+				}
+				api := NewTwojLimit("fixture-user", "fixture-password")
+				api.token, api.expires = "session", time.Now().Add(time.Hour)
+				f.Queue.provider = api
+				checks := 0
+				api.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Path != "/api/rest/files/check" || checks >= len(scenario.replies) {
+						t.Fatalf("unexpected request %s after %d checks", r.URL.Path, checks)
+					}
+					checks++
+					return responseFor([]byte(scenario.replies[checks-1]), 200, nil), nil
+				})
+				f.Queue.Process(t.Context(), id)
+				if checks != scenario.checks {
+					t.Fatal("wrong number of checks", checks)
+				}
+				var reservations int
+				if err := f.Store.db.QueryRow("SELECT count(*) FROM transfer_attempts").Scan(&reservations); err != nil || reservations != 0 {
+					t.Fatal("unexpected transfer reservation", reservations, err)
+				}
+				rows := recoverySlots(t, f.App, "queue", "tv")
+				if len(rows) != 1 || rows[0]["status"] != "Paused" || rows[0]["nzo_id"] != id || len(recoverySlots(t, f.App, "history", "tv")) != 0 {
+					t.Fatal("ambiguous response should stay paused without Arr recovery", rows)
+				}
+			})
+		}
+	}
+}
+
 func TestHostFallback(t *testing.T) {
 	const gone = `{"file":{"error":"gone"}}`
 	const hostFailure = `{"file":{"error":3,"message":"Błąd połączenia z hostingiem - spróbuj wyszukać inny link"}}`
@@ -358,6 +417,14 @@ func TestHostFallback(t *testing.T) {
 	}{
 		{"available", quote, "", 1, 1, true},
 		{"mirror", gone, quote, 2, 1, true},
+		{"confirmed offline", `{"logged":true,"message":"File offline","file":{"error":"gone"}}`, `{"logged":"1","message":"success",` + quote[1:], 2, 1, true},
+		{"empty message", `{"logged":1,"message":" ","file":{"error":"gone"}}`, `{"logged":"true","message":null,` + quote[1:], 2, 1, true},
+		{"repeated host message", `{"message":"Błąd połączenia z hostingiem - spróbuj wyszukać inny link",` + hostFailure[1:], quote, 2, 1, true},
+		{"matching detail", `{"file":{"error":"gone","message":"File offline"}}`, quote, 2, 1, true},
+		{"conflicting detail", `{"file":{"error":"gone","message":"rate limit exceeded"}}`, quote, 1, 0, false},
+		{"unknown detail", `{"file":{"error":"file unavailable","message":"temporarily restricted"}}`, quote, 1, 0, false},
+		{"malformed detail", `{"file":{"error":"gone","message":42}}`, quote, 1, 0, false},
+		{"conflicting final mirror", gone, gone, 3, 0, false},
 		{"host connection failure", hostFailure, quote, 2, 1, true},
 		{"code without message", `{"file":{"error":3}}`, quote, 1, 0, false},
 		{"unrelated message", `{"file":{"error":3,"message":"authentication failed"}}`, quote, 1, 0, false},
@@ -399,9 +466,13 @@ func TestHostFallback(t *testing.T) {
 			a, p, c := fixture(t)
 			p.rows = hostRows(testName)
 			a = hostApp(a)
-			id := addJob(t, a)
 			q := a.Queue
 			q.limits.Daily = 17
+			q.failureRecovery = true
+			id, err := q.Add(t.Context(), source(t, a).ID, false, "tv")
+			if err != nil {
+				t.Fatal(err)
+			}
 			q.Webhooks = NewWebhooks(Config{WebhookURL: "https://receiver.test", WebhookLowBalance: gib})
 			q.hostFallback = tc.name != "disabled"
 			q.serverDownloads = tc.name == "server"
@@ -436,6 +507,9 @@ func TestHostFallback(t *testing.T) {
 						body = tc.second
 					case 3:
 						body = quote
+						if tc.name == "conflicting final mirror" {
+							body = `{"file":{"error":"file offline","message":"login expired"}}`
+						}
 					default:
 						t.Fatal("too many attempts")
 					}
@@ -487,6 +561,9 @@ func TestHostFallback(t *testing.T) {
 			j := job(t, a, id)
 			if (j.Status == "Completed") != tc.complete || posts != tc.posts || len(checked) != tc.checks {
 				t.Fatal(j.Status, j.Error, posts, checked)
+			}
+			if j.Archived != (tc.name == "exhausted") {
+				t.Fatal("only explicit unavailability across all hosts should reach Arr", j.Status, j.Error)
 			}
 			if (len(q.Webhooks.refresh) > 0) != (posts > 0) {
 				t.Fatal("balance refresh should follow a submission")

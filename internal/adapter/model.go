@@ -124,7 +124,9 @@ type Job struct {
 	Extracted      string   `json:",omitempty"`
 	ExtractedSize  int64    `json:",omitempty"`
 
-	RecoveryPending bool `json:",omitempty"`
+	RecoveryPending  bool   `json:",omitempty"`
+	RecoverySourceID string `json:",omitempty"`
+	UnavailableUntil int64  `json:",omitempty"`
 }
 type Series struct {
 	ProfileID     int    `json:"qualityProfileId"`
