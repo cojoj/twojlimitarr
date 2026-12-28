@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.11.0
+
+### Transfer statistics and balance API
+
+- `GET /api/v1/transfers?days=7` reports daily activity, totals, the current spending budget and the local reserve estimate. It works offline and records activity even with transfer limits disabled. Provider quotes can differ from actual charges.
+- `GET /api/v1/balance` returns the standard TwojLimit balance in bytes and the time it was checked. Readings are cached for one minute. Download checks still use fresh balances.
+
+Both endpoints require the admin key in the `X-Api-Key` header. No new settings are required. Back up state before upgrading. Startup adds a daily statistics table compatible with schema 7. Existing budgets carry over. Statistics cover only activity recorded while running v0.11.0 or later and follow `RETENTION_DAYS`.
+
 ## 0.10.0
 
 ### Archive extraction and multipart downloads

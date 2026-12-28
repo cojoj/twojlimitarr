@@ -6,7 +6,7 @@ TwojLimitarr connects a [TwojLimit](https://www.twojlimit.pl) account to Prowlar
 >
 > Downloads are off by default. Adding a file can consume your transfer allowance before the download finishes. Review your balance before retrying.
 
-It has no web interface. Use Prowlarr alone to search and download, or connect Sonarr and Radarr for library imports. Prowlarr is optional when connecting those apps directly.
+It has no web interface. Use Prowlarr alone to search and download, or connect Sonarr and Radarr for library imports. Prowlarr is optional when connecting those apps directly. Check usage and remaining transfer with the [transfer API](#transfer-api).
 
 See the [changelog](CHANGELOG.md) for highlights and upgrade notes by version.
 
@@ -28,7 +28,7 @@ Copy [compose.yaml](compose.yaml) into an empty directory. The example assumes t
 ```yaml
 services:
   twojlimitarr:
-    image: ghcr.io/cojoj/twojlimitarr:0.10.0
+    image: ghcr.io/cojoj/twojlimitarr:0.11.0
     user: "1000:1000"
     read_only: true
     tmpfs:
@@ -72,7 +72,7 @@ Use different random keys of at least 32 characters for the adapter. Generate ea
 | --- | --- | --- |
 | `SEARCH_API_KEY` | Newznab indexer | Search, RSS and reference retrieval |
 | `DOWNLOAD_API_KEY` | SABnzbd download client | Indexer access, queue and history, including job removal. File deletion requires `ALLOW_DOWNLOAD_DELETE=true` |
-| `ADAPTER_API_KEY` | Administrator | All operations, including detailed health and file deletion. Also works in both client fields for single-key installations |
+| `ADAPTER_API_KEY` | Administrator | All operations, including detailed health, transfer statistics, balance and file deletion. Also works in both client fields for single-key installations |
 
 When downloads are disabled, no role can change jobs or remove files. A search key still allows viewing RSS results derived from your configured library.
 
@@ -121,7 +121,7 @@ docker run -d \
   -v "$PWD/downloads:/downloads" \
   -p 127.0.0.1:8486:8486 \
   --restart unless-stopped \
-  ghcr.io/cojoj/twojlimitarr:0.10.0
+  ghcr.io/cojoj/twojlimitarr:0.11.0
 ```
 
 ## Parameters
@@ -281,6 +281,34 @@ Choose one daily limit. `DAILY_TRANSFER_LIMIT_GIB` uses quoted charges and Warsa
 - Restart recovery works even with limits off. The adapter records each direct request just before sending it. An interruption before that point returns the job to the queue. After that point, the job stays paused for review. Check your account before retrying. A server job can resume polling without requesting another charge.
 - With a daily limit, the adapter waits out the final 30 seconds before the reset so the download request has time to connect. Waiting jobs retry automatically after midnight with a fresh quote.
 
+### Transfer API
+
+Both endpoints return JSON and require the admin key in the `X-Api-Key` header. They accept GET only. Scoped client keys and query-string credentials do not grant access. The examples read the key from the existing environment and pass the header to curl on standard input.
+
+```sh
+printf 'X-Api-Key: %s\n' "$ADAPTER_API_KEY" | curl -fsS -H @- 'http://127.0.0.1:8486/api/v1/transfers?days=7'
+printf 'X-Api-Key: %s\n' "$ADAPTER_API_KEY" | curl -fsS -H @- http://127.0.0.1:8486/api/v1/balance
+```
+
+**`GET /api/v1/transfers`** reads SQLite without contacting TwojLimit. `days` defaults to 7 and accepts 1–90 calendar days including today in Europe/Warsaw. The response includes `from`, `through`, `timezone`, a `daily` list of recorded dates in ascending order and `totals` for the selected window. An empty list means no recorded activity. Invalid ranges return HTTP 400. Unavailable state returns HTTP 503.
+
+| Daily and total fields | Meaning |
+| --- | --- |
+| `direct_reservations`, `server_reservations` | Reservations for new provider requests, including retries and separate archive parts. A reservation can survive an interrupted or unsuccessful request. |
+| `quoted_bytes`, `unpriced_reservations` | Sum of known transfer quotes and count of missing prices. A known zero quote is free. Only TwojLimit can confirm billing. |
+| `server_copies_reused` | Existing server copies selected without a new provider charge. |
+| `completed_jobs`, `completed_bytes` | Jobs completed that day and their combined source sizes. A multipart job counts once at its compressed or split size. Network retries and extracted sizes do not increase this total. |
+| `failed_attempts` | Each transition from downloading to failed, including failed checks and interrupted direct jobs recovered as failed. Budget waits and manual pauses are excluded. |
+| `bytes_at_limit` | Appears as `true` when either byte counter reaches its maximum of 9,223,372,036,854,775,807. Treat that counter as a lower bound. The reporting cap does not change spending limits. |
+
+`daily_budget` is null when no daily cap is configured. Otherwise it reports `limit_bytes`, `used_bytes`, `remaining_bytes`, `basis` and `resets_at` for the **current** budget day. The basis is `quoted_bytes` for the Warsaw limit or `file_bytes` for the UTC limit. With a minimum reserve, `estimated_balance_bytes` is the last local spending estimate before subtracting `minimum_balance_bytes` and the rounding margin. The estimate is null until a reserve check runs or when that protection is disabled.
+
+Statistics start with v0.11.0, even with limits off. They survive job removal and follow `RETENTION_DAYS`. Older activity cannot be reconstructed. The current budget still includes earlier reservations in its ledger.
+
+If a reservation cannot be recorded, the adapter stops before requesting a download. If a counter fails when a job finishes or recovers, the adapter logs a warning and saves the job separately. That outcome may be missing from the totals.
+
+**`GET /api/v1/balance`** returns the standard transfer balance from TwojLimit, excluding bonus and Premium allowances. For example, 1.25 GiB returns `{"balance_bytes":1342177280,"checked_at":"2026-01-01T12:00:00Z"}`. The adapter shares successful readings for 60 seconds. An upstream failure returns HTTP 502 and starts a 10-second retry delay. A client disconnect does not start that delay. Balance polling has 32 separate request slots. Excess polls receive HTTP 429. Polling never initiates a download, changes the spending estimate or supplies cached values to download checks.
+
 ### Webhook notifications
 
 Set `WEBHOOK_URL_FILE` to the path of a read-only secret containing the full receiver URL. Use a receiver that accepts JSON POSTs, such as n8n. Use the final URL directly because redirects are blocked. To authenticate requests, supply a separate token without the `Bearer ` prefix. TwojLimitarr sends it as `Authorization: Bearer <token>`.
@@ -423,7 +451,7 @@ SQLite may need temporary files during a migration. If you use an older Compose 
 
 If startup fails with `disk I/O error (6410)`, check that `/tmp` is writable. The example allows up to 64 MiB. Increase it if your database needs more space.
 
-Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.10.0`, then run:
+Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.11.0`, then run:
 
 ```sh
 docker compose pull
