@@ -454,7 +454,7 @@ func TestMixedDiscoveryUsesOneSonarrSnapshot(t *testing.T) {
 			}
 			fmt.Fprint(w, `[{"id":1,"tvdbId":100,"title":"Przykładowy Serial (PL)","monitored":true}]`)
 		case "/api/v3/calendar":
-			fmt.Fprint(w, `[{"seriesId":1,"seasonNumber":1,"episodeNumber":2,"monitored":true,"airDateUtc":"2026-01-01T00:00:00Z"}]`)
+			fmt.Fprint(w, `[{"seriesId":1,"seasonNumber":1,"episodeNumber":2,"monitored":true,"hasFile":false,"airDateUtc":"2026-01-01T00:00:00Z"}]`)
 		default:
 			w.WriteHeader(404)
 		}

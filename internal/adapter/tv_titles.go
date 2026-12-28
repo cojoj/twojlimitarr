@@ -74,7 +74,8 @@ func (index tvIndex) resolve(key string, season int) titleOwner {
 }
 
 func (index tvIndex) episode(filename string) (titleOwner, int, int) {
-	if !videoFile(filename) || multiEpisode.MatchString(filename) {
+	filename = episodeRevision.ReplaceAllString(normalizeEpisodeTokens(filename), "${1}")
+	if !videoFile(filename) || multiEpisode.MatchString(filename) || len(episodeToken.FindAllString(filename, 2)) != 1 {
 		return titleOwner{}, 0, 0
 	}
 	match := episodePattern.FindStringSubmatch(filename)

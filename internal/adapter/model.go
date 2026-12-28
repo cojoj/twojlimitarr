@@ -40,8 +40,9 @@ type Source struct {
 	Mirrors    []mirror  `json:"mirrors,omitempty"`
 	Published  time.Time `json:"published"`
 
-	SeasonTitles []string `json:"season_titles,omitempty"`
-	SeasonPack   bool     `json:"season_pack,omitempty"`
+	Upgrade      upgradeTarget `json:"upgrade,omitzero"`
+	SeasonTitles []string      `json:"season_titles,omitempty"`
+	SeasonPack   bool          `json:"season_pack,omitempty"`
 	seasonCosts  []int64
 	Parts        []SearchRow `json:"parts,omitempty"`
 	lastSeen     int64
@@ -126,6 +127,7 @@ type Job struct {
 	RecoveryPending bool `json:",omitempty"`
 }
 type Series struct {
+	ProfileID     int    `json:"qualityProfileId"`
 	ID            int    `json:"id"`
 	TVDB          int    `json:"tvdbId"`
 	TMDB          int    `json:"tmdbId"`
@@ -203,8 +205,10 @@ type Provider interface {
 type Catalog interface {
 	Series(context.Context) ([]Series, error)
 	SeasonMissing(context.Context, int, int, int, time.Time) (bool, error)
-	EpisodeMissing(context.Context, Source) (bool, error)
-	Candidates(context.Context, time.Time, time.Time) ([]Candidate, []Series, error)
+	EpisodeEligible(context.Context, Source, Series) (bool, error)
+	QualityProfiles(context.Context) (qualityProfiles, error)
+	UpgradeTargets(context.Context, Series, qualityProfiles) (upgradeTargets, error)
+	Candidates(context.Context, time.Time, time.Time, qualityProfiles) ([]Candidate, []Series, error)
 }
 
 func normalize(s string) string {

@@ -64,10 +64,16 @@ func (c *fakeCatalog) Series(context.Context) ([]Series, error) { return c.shows
 func (c *fakeCatalog) SeasonMissing(_ context.Context, id, season, count int, _ time.Time) (bool, error) {
 	return c.seasonMissing != nil && c.seasonMissing(id, season, count), c.err
 }
-func (c *fakeCatalog) EpisodeMissing(context.Context, Source) (bool, error) {
+func (c *fakeCatalog) QualityProfiles(context.Context) (qualityProfiles, error) {
+	return nil, errSonarrCheck
+}
+func (c *fakeCatalog) UpgradeTargets(context.Context, Series, qualityProfiles) (upgradeTargets, error) {
+	return nil, errSonarrCheck
+}
+func (c *fakeCatalog) EpisodeEligible(context.Context, Source, Series) (bool, error) {
 	return !c.exists.Load(), c.err
 }
-func (c *fakeCatalog) Candidates(context.Context, time.Time, time.Time) ([]Candidate, []Series, error) {
+func (c *fakeCatalog) Candidates(context.Context, time.Time, time.Time, qualityProfiles) ([]Candidate, []Series, error) {
 	return c.candidates, c.shows, c.err
 }
 

@@ -34,7 +34,7 @@ type Discovery struct {
 	since                time.Time
 	mu                   sync.Mutex
 	refreshMu            sync.Mutex
-	eligible             map[string]*movie // nil for Sonarr episodes
+	eligible             map[string]Candidate
 	tv                   tvIndex
 	movieCount           int
 	ready                bool
@@ -61,8 +61,17 @@ func (d *Discovery) Refresh(ctx context.Context, now time.Time) (err error) {
 	var candidates []Candidate
 	var index tvIndex
 	healthy := false
+	var tvProfiles qualityProfiles
 	if d.app.Catalog != nil {
-		episodes, shows, e := d.app.Catalog.Candidates(ctx, d.since, now)
+		if d.app.Config.SonarrUpgrades {
+			var e error
+			tvProfiles, e = d.app.Catalog.QualityProfiles(ctx)
+			if e != nil {
+				tvProfiles = nil
+				catalogErr = &discoveryError{stage: "sonarr quality profiles", cause: e}
+			}
+		}
+		episodes, shows, e := d.app.Catalog.Candidates(ctx, d.since, now, tvProfiles)
 		if e != nil {
 			catalogErr = &discoveryError{stage: "sonarr catalog", cause: e}
 		} else {
@@ -72,7 +81,15 @@ func (d *Discovery) Refresh(ctx context.Context, now time.Time) (err error) {
 		}
 	}
 	if d.app.radarr != nil {
-		movies, e := d.app.radarr.candidates(ctx, d.since, now)
+		var movieProfiles qualityProfiles
+		if d.app.Config.RadarrUpgrades {
+			var e error
+			movieProfiles, e = loadProfiles(ctx, d.app.radarr)
+			if e != nil {
+				catalogErr = errors.Join(catalogErr, &discoveryError{stage: "radarr quality profiles", cause: e})
+			}
+		}
+		movies, e := d.app.radarr.candidates(ctx, d.since, now, movieProfiles)
 		if e != nil {
 			catalogErr = errors.Join(catalogErr, &discoveryError{stage: "radarr catalog", cause: e})
 		} else {
@@ -98,19 +115,60 @@ func (d *Discovery) Refresh(ctx context.Context, now time.Time) (err error) {
 		}
 		return a.Before(b)
 	})
-	eligible := map[string]*movie{}
+	eligible := map[string]Candidate{}
 	history := sync.OnceValues(d.app.Store.Releases)
 	var firstSeen map[releaseKey]time.Time
+	retainedUpgrades := sync.OnceValues(func() (map[string]bool, error) {
+		stored, e := history()
+		if e != nil {
+			return nil, &discoveryError{stage: "state releases", cause: e}
+		}
+		keys := make(map[string]bool)
+		for _, src := range stored {
+			if src.SeriesID > 0 && src.isUpgrade() {
+				keys[src.Key()] = true
+			}
+		}
+		return keys, nil
+	})
+	verified := make(map[int]upgradeTargets)
 	count, movieCount := 0, 0
 	for _, v := range candidates {
 		if _, ok := eligible[v.Key()]; ok {
 			continue
 		}
-		eligible[v.Key()] = v.movie
+		due := !pending.covers(v.Source) && now.Sub(checked[v.Key()]) >= time.Hour && count < 10
+		if v.SeriesID > 0 && v.isUpgrade() {
+			// The calendar omits unmonitored and out-of-window siblings.
+			// Check the full series for both new and persisted upgrade results.
+			if !due {
+				retained, e := retainedUpgrades()
+				if e != nil {
+					return e
+				}
+				if !retained[v.Key()] {
+					continue
+				}
+			}
+			targets, loaded := verified[v.SeriesID]
+			if !loaded {
+				var e error
+				targets, e = d.app.Catalog.UpgradeTargets(ctx, v.show, tvProfiles)
+				if e != nil {
+					targets = nil
+					catalogErr = errors.Join(catalogErr, &discoveryError{stage: "sonarr series files", cause: e})
+				}
+				verified[v.SeriesID] = targets
+			}
+			if targets[[2]int{v.Season, v.Episode}] != v.Upgrade {
+				continue
+			}
+		}
+		eligible[v.Key()] = v
 		if v.movie != nil {
 			movieCount++
 		}
-		if pending.covers(v.Source) || now.Sub(checked[v.Key()]) < time.Hour || count >= 10 {
+		if !due {
 			continue
 		}
 		count++
@@ -121,7 +179,11 @@ func (d *Discovery) Refresh(ctx context.Context, now time.Time) (err error) {
 			stage = "movie search"
 			rows, e = d.app.searchMovie(ctx, v.movie, v.movie.Title, v.movie.Year)
 		} else {
-			rows, e = d.app.searchEpisodes(ctx, index, v.show, v.Season, v.Episode, "", false)
+			var targets upgradeTargets
+			if v.isUpgrade() {
+				targets = upgradeTargets{{v.Season, v.Episode}: v.Upgrade}
+			}
+			rows, e = d.app.searchEpisodes(ctx, index, v.show, v.Season, v.Episode, "", false, targets)
 		}
 		if e != nil {
 			if err = d.app.Store.Record(v.Key(), nil, now); err != nil {
@@ -216,8 +278,9 @@ func (d *Discovery) Releases() ([]Source, error) {
 		if s.checkArchive(d.app.Config.ArchiveExtractionEnabled) != nil {
 			continue
 		}
-		m, ok := d.eligible[s.Key()]
-		if !ok || pending.covers(s) || (m != nil && !m.matchesSource(s)) || (m == nil && !d.tv.matches(s)) {
+		v, ok := d.eligible[s.Key()]
+		m := v.movie
+		if !ok || s.Upgrade != v.Upgrade || pending.covers(s) || (m != nil && !m.matchesSource(s)) || (m == nil && !d.tv.matches(s)) {
 			continue
 		}
 		key := feedKey{releaseKey: s.releaseKey()}

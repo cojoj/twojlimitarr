@@ -28,6 +28,7 @@ type Config struct {
 	ServerDownloadsEnabled, ArchiveExtractionEnabled   bool
 	PreferredHosts                                     []string
 	HostFallbackEnabled, SeasonPacksEnabled            bool
+	SonarrUpgrades, RadarrUpgrades                     bool
 	RSSSince                                           time.Time
 	Limits                                             TransferLimits
 }
@@ -172,6 +173,19 @@ func LoadConfig() (Config, error) {
 	c.Limits.Reserve, err = transferSetting("MIN_TRANSFER_REMAINING_GIB")
 	if err != nil {
 		return c, err
+	}
+	for _, opt := range []struct {
+		app     string
+		base    string
+		enabled *bool
+	}{{"SONARR", c.SonarrURL, &c.SonarrUpgrades}, {"RADARR", c.RadarrURL, &c.RadarrUpgrades}} {
+		name := opt.app + "_QUALITY_UPGRADES_ENABLED"
+		if *opt.enabled, err = flag(name); err != nil {
+			return c, err
+		}
+		if *opt.enabled && (opt.base == "" || c.Limits.Daily == 0) {
+			return c, fmt.Errorf("%s requires %s configuration and DAILY_TRANSFER_LIMIT_GIB", name, opt.app)
+		}
 	}
 	c.RSSEnabled, err = flag("RSS_ENABLED")
 	if err != nil {

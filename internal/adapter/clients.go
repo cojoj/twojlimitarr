@@ -444,30 +444,116 @@ func (s *Sonarr) Series(ctx context.Context) ([]Series, error) {
 }
 
 type episode struct {
-	SeriesID  int    `json:"seriesId"`
-	Season    int    `json:"seasonNumber"`
-	Episode   int    `json:"episodeNumber"`
-	Monitored bool   `json:"monitored"`
-	HasFile   bool   `json:"hasFile"`
-	AirDate   string `json:"airDateUtc"`
+	ID        int          `json:"id"`
+	FileID    *int         `json:"episodeFileId"`
+	File      *libraryFile `json:"episodeFile"`
+	SeriesID  int          `json:"seriesId"`
+	Season    int          `json:"seasonNumber"`
+	Episode   int          `json:"episodeNumber"`
+	Monitored bool         `json:"monitored"`
+	HasFile   *bool        `json:"hasFile"`
+	AirDate   string       `json:"airDateUtc"`
 }
 
-func (s *Sonarr) EpisodeMissing(ctx context.Context, src Source) (bool, error) {
-	var eps []episode
-	if e := s.get(ctx, "episode?seriesId="+strconv.Itoa(src.SeriesID), &eps); e != nil {
-		return false, e
+func (v episode) missing() bool {
+	return v.Monitored && v.HasFile != nil && !*v.HasFile && (v.FileID == nil || *v.FileID == 0) && v.File == nil
+}
+
+func (v episode) upgrade(show Series) upgradeTarget {
+	if !show.Monitored || show.TVDB <= 0 || show.ProfileID <= 0 || !v.Monitored || v.ID <= 0 ||
+		v.HasFile == nil || !*v.HasFile || v.FileID == nil || *v.FileID <= 0 || v.File == nil || v.File.ID != *v.FileID || v.File.Quality.Quality.ID <= 0 {
+		return upgradeTarget{}
 	}
-	count := 0
-	missing := false
-	for _, v := range eps {
-		if v.SeriesID == src.SeriesID && v.Season == src.Season && v.Episode == src.Episode {
-			count++
-			missing = v.Monitored && !v.HasFile
+	return upgradeTarget{FileID: *v.FileID, QualityID: v.File.Quality.Quality.ID, ProfileID: show.ProfileID, EpisodeID: v.ID}
+}
+
+func (s *Sonarr) episodes(ctx context.Context, id int, files bool) ([]episode, error) {
+	path := "episode?seriesId=" + strconv.Itoa(id)
+	if files {
+		path += "&includeEpisodeFile=true"
+	}
+	var eps []episode
+	err := s.get(ctx, path, &eps)
+	return eps, err
+}
+
+// Only a full series listing can establish exclusive ownership. A sibling
+// with an unknown or contradictory file reference makes replacement unsafe.
+func fileUses(eps []episode) map[int]int {
+	uses := make(map[int]int)
+	for _, ep := range eps {
+		id := 0
+		if ep.FileID != nil {
+			id = *ep.FileID
+		}
+		if ep.File != nil {
+			if ep.File.ID <= 0 || ep.FileID != nil && id != ep.File.ID {
+				return nil
+			}
+			id = ep.File.ID
+		}
+		if id < 0 || ep.HasFile == nil || *ep.HasFile != (id > 0) {
+			return nil
+		}
+		if id > 0 {
+			uses[id]++
 		}
 	}
-	return count == 1 && missing, nil
+	return uses
 }
-func (s *Sonarr) Candidates(ctx context.Context, since, now time.Time) ([]Candidate, []Series, error) {
+
+func (s *Sonarr) QualityProfiles(ctx context.Context) (qualityProfiles, error) {
+	return loadProfiles(ctx, s)
+}
+
+func (s *Sonarr) UpgradeTargets(ctx context.Context, show Series, profiles qualityProfiles) (upgradeTargets, error) {
+	eps, err := s.episodes(ctx, show.ID, len(profiles) > 0)
+	if err != nil {
+		return nil, err
+	}
+	uses := fileUses(eps)
+	targets := make(upgradeTargets)
+	seen := make(map[[2]int]bool)
+	for _, v := range eps {
+		key := [2]int{v.Season, v.Episode}
+		if v.SeriesID != show.ID || seen[key] {
+			return nil, errSonarrCheck
+		}
+		seen[key] = true
+		u := v.upgrade(show)
+		if v.missing() || uses[u.FileID] == 1 && u.belowCutoff(profiles) {
+			targets[key] = u
+		}
+	}
+	return targets, nil
+}
+
+func (s *Sonarr) EpisodeEligible(ctx context.Context, src Source, show Series) (bool, error) {
+	if src.isUpgrade() && src.validateUpgrade(ctx, s) != nil {
+		return false, nil
+	}
+	eps, e := s.episodes(ctx, src.SeriesID, src.isUpgrade())
+	if e != nil {
+		return false, e
+	}
+	var match *episode
+	for _, v := range eps {
+		if v.SeriesID == src.SeriesID && v.Season == src.Season && v.Episode == src.Episode {
+			if match != nil {
+				return false, nil
+			}
+			match = &v
+		}
+	}
+	if match == nil {
+		return false, nil
+	}
+	if !src.isUpgrade() {
+		return match.missing(), nil
+	}
+	return match.upgrade(show) == src.Upgrade && fileUses(eps)[src.Upgrade.FileID] == 1, nil
+}
+func (s *Sonarr) Candidates(ctx context.Context, since, now time.Time, allowed qualityProfiles) ([]Candidate, []Series, error) {
 	shows, e := s.Series(ctx)
 	if e != nil {
 		return nil, nil, e
@@ -479,6 +565,9 @@ func (s *Sonarr) Candidates(ctx context.Context, since, now time.Time) ([]Candid
 		}
 	}
 	q := url.Values{"start": {since.Format(time.RFC3339)}, "end": {now.Format(time.RFC3339)}, "includeUnmonitored": {"false"}}
+	if len(allowed) > 0 {
+		q.Set("includeEpisodeFile", "true")
+	}
 	var eps []episode
 	if e = s.get(ctx, "calendar?"+q.Encode(), &eps); e != nil {
 		return nil, nil, e
@@ -488,10 +577,11 @@ func (s *Sonarr) Candidates(ctx context.Context, since, now time.Time) ([]Candid
 	for _, v := range eps {
 		show, ok := lookup[v.SeriesID]
 		aired, e := time.Parse(time.RFC3339, v.AirDate)
-		if !ok || !v.Monitored || v.HasFile || e != nil || aired.Before(since) || aired.After(now) {
+		target := v.upgrade(show)
+		if !ok || (!v.missing() && !target.belowCutoff(allowed)) || e != nil || aired.Before(since) || aired.After(now) {
 			continue
 		}
-		c := Candidate{Source: Source{SeriesID: v.SeriesID, TVDB: show.TVDB, Season: v.Season, Episode: v.Episode}, show: show}
+		c := Candidate{Source: Source{Upgrade: target, SeriesID: v.SeriesID, TVDB: show.TVDB, Season: v.Season, Episode: v.Episode}, show: show}
 		if !seen[c.Key()] {
 			out = append(out, c)
 			seen[c.Key()] = true

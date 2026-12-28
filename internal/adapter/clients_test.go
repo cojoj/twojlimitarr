@@ -220,7 +220,7 @@ func TestSonarrMonitoringAndCalendarBoundaries(t *testing.T) {
 		case "/api/v3/series":
 			json.NewEncoder(w).Encode([]Series{{ID: 1, TVDB: 100, Title: "Fixture", Monitored: monitored}})
 		case "/api/v3/episode":
-			eps := []episode{{SeriesID: 1, Season: 1, Episode: 2, Monitored: true, HasFile: exists}}
+			eps := []episode{{SeriesID: 1, Season: 1, Episode: 2, Monitored: true, HasFile: &exists}}
 			if duplicate {
 				eps = append(eps, eps[0])
 			}
@@ -231,9 +231,9 @@ func TestSonarrMonitoringAndCalendarBoundaries(t *testing.T) {
 			}
 			eps := []episode{}
 			for i, stamp := range []time.Time{since.Add(-time.Second), since, now, now.Add(time.Second)} {
-				eps = append(eps, episode{SeriesID: 1, Season: 1, Episode: i + 1, Monitored: true, AirDate: stamp.Format(time.RFC3339)})
+				eps = append(eps, episode{SeriesID: 1, Season: 1, Episode: i + 1, Monitored: true, HasFile: new(false), AirDate: stamp.Format(time.RFC3339)})
 			}
-			eps = append(eps, episode{SeriesID: 1, Season: 1, Episode: 5, Monitored: false, AirDate: since.Format(time.RFC3339)}, episode{SeriesID: 1, Season: 1, Episode: 6, Monitored: true, HasFile: true, AirDate: since.Format(time.RFC3339)})
+			eps = append(eps, episode{SeriesID: 1, Season: 1, Episode: 5, Monitored: false, AirDate: since.Format(time.RFC3339)}, episode{SeriesID: 1, Season: 1, Episode: 6, Monitored: true, HasFile: new(true), AirDate: since.Format(time.RFC3339)})
 			json.NewEncoder(w).Encode(eps)
 		default:
 			w.WriteHeader(404)
@@ -255,7 +255,7 @@ func TestSonarrMonitoringAndCalendarBoundaries(t *testing.T) {
 	if err := q.eligible(t.Context(), src); err == nil {
 		t.Fatal("ambiguous episode accepted")
 	}
-	candidates, _, e := s.Candidates(context.Background(), since, now)
+	candidates, _, e := s.Candidates(context.Background(), since, now, nil)
 	if e != nil || len(candidates) != 2 || candidates[0].Episode != 2 || candidates[1].Episode != 3 {
 		t.Fatal(candidates, e)
 	}
@@ -264,7 +264,7 @@ func TestSonarrMonitoringAndCalendarBoundaries(t *testing.T) {
 	if err := q.eligible(t.Context(), src); err == nil {
 		t.Fatal("unmonitored series accepted")
 	}
-	candidates, _, e = s.Candidates(context.Background(), since, now)
+	candidates, _, e = s.Candidates(context.Background(), since, now, nil)
 	if e != nil || len(candidates) != 0 {
 		t.Fatal(candidates, e)
 	}

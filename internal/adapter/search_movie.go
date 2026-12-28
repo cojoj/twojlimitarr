@@ -125,8 +125,20 @@ func (a *App) searchRadarr(ctx context.Context, p url.Values) ([]Source, error) 
 	if found == nil && !byID {
 		return a.searchGeneral(ctx, p)
 	}
-	if found == nil || !found.missing() || !found.searchable() {
-		return []Source{}, nil
+	if found == nil || !found.searchable() {
+		return nil, nil
+	}
+	if !found.missing() {
+		if !a.Config.RadarrUpgrades {
+			return nil, nil
+		}
+		profiles, err := loadProfiles(ctx, a.radarr)
+		if err != nil {
+			return nil, errRadarrCheck
+		}
+		if !found.upgrade().belowCutoff(profiles) {
+			return []Source{}, nil
+		}
 	}
 	if !found.matchesTitle(normalized) || normalized == normalize(found.Title) {
 		title = found.Title
@@ -140,6 +152,10 @@ func (a *App) searchRadarr(ctx context.Context, p url.Values) ([]Source, error) 
 func (a *App) searchMovie(ctx context.Context, m *movie, title string, year int) ([]Source, error) {
 	titles := []string{title, m.Title, m.PolishTitle, m.OriginalTitle}
 	key := fmt.Sprintf("movie:%d:%d:%s:", m.ID, m.TMDB, m.IMDB)
+	var targets upgradeTargets
+	if u := m.upgrade(); u != (upgradeTarget{}) {
+		targets = upgradeTargets{{}: u}
+	}
 	rows, err := a.collectTitles(ctx, key, titles, " "+strconv.Itoa(year), func(src *Source) bool {
 		if src.CategoryID() != 2000 {
 			return false
@@ -148,7 +164,7 @@ func (a *App) searchMovie(ctx context.Context, m *movie, title string, year int)
 			return m.matchesSource(*src)
 		}
 		return m.bindFile(src)
-	}, nil, false)
+	}, nil, false, targets)
 	if err != nil {
 		return nil, err
 	}

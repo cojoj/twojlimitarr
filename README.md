@@ -28,7 +28,7 @@ Copy [compose.yaml](compose.yaml) into an empty directory. The example assumes t
 ```yaml
 services:
   twojlimitarr:
-    image: ghcr.io/cojoj/twojlimitarr:0.12.0
+    image: ghcr.io/cojoj/twojlimitarr:0.13.0
     user: "1000:1000"
     read_only: true
     tmpfs:
@@ -121,7 +121,7 @@ docker run -d \
   -v "$PWD/downloads:/downloads" \
   -p 127.0.0.1:8486:8486 \
   --restart unless-stopped \
-  ghcr.io/cojoj/twojlimitarr:0.12.0
+  ghcr.io/cojoj/twojlimitarr:0.13.0
 ```
 
 ## Parameters
@@ -143,8 +143,8 @@ docker run -d \
 | App | Supported features |
 | --- | --- |
 | Prowlarr | Search and download across all eight categories without Sonarr or Radarr. |
-| Sonarr | TV searches by title, season and episode; optional TVDB lookup, library checks and missing-episode RSS. |
-| Radarr | Movie searches by title and year, with optional IMDb/TMDB lookup, duplicate checks and missing-movie RSS. |
+| Sonarr | TV searches by title, season and episode; optional TVDB lookup, library checks, RSS and quality upgrades. |
+| Radarr | Movie searches by title and year, with optional IMDb/TMDB lookup, duplicate checks, RSS and quality upgrades. |
 
 ### Prowlarr
 
@@ -190,6 +190,8 @@ For API clients, `/api?mode=queue&output=json` returns a display string in `queu
 | --- | --- |
 | `PREFERRED_HOSTS` | Comma-separated [file hosts](#preferred-file-hosts-and-fallback), in order of preference. Empty by default. |
 | `HOST_FALLBACK_ENABLED` | Group matching results and check up to two other hosts if a file is unavailable. Off by default. |
+| `SONARR_QUALITY_UPGRADES_ENABLED` | Allow [quality upgrades](#quality-upgrades) for individual episodes. Requires Sonarr and a daily GiB limit. Off by default. |
+| `RADARR_QUALITY_UPGRADES_ENABLED` | Allow [quality upgrades](#quality-upgrades) for movies. Requires Radarr and a daily GiB limit. Off by default. |
 | `SEASON_PACKS_ENABLED` | Offer [Sonarr season packs](#sonarr-season-packs) for fully missing seasons. Requires Sonarr. Off by default. |
 | `ARCHIVE_EXTRACTION_ENABLED` | [Extract archives and group multipart downloads](#archive-extraction-and-multipart-downloads). Off by default. |
 | `SERVER_DOWNLOADS_ENABLED` | Allow TwojLimit to store a temporary copy for files flagged for [server download](#server-downloads). Off by default. |
@@ -201,7 +203,7 @@ For API clients, `/api?mode=queue&output=json` returns a display string in `queu
 | `SONARR_URL`, `SONARR_API_KEY` | Let TwojLimitarr read your Sonarr library. Use Sonarr's address, such as `http://sonarr:8989`, and its API key. |
 | `TMDB_ACCESS_TOKEN` or `TMDB_ACCESS_TOKEN_FILE` | Optional TMDB API Read Access Token for Polish and original TV titles missing from Sonarr. |
 | `RADARR_URL`, `RADARR_API_KEY` | Let TwojLimitarr read your Radarr library. Use Radarr's address, such as `http://radarr:7878`, and its API key. |
-| `RSS_ENABLED`, `RSS_SINCE` | Offer missing episodes from Sonarr, missing movies from Radarr, or both. |
+| `RSS_ENABLED`, `RSS_SINCE` | Discover missing titles and any enabled quality upgrades from Sonarr or Radarr. |
 | `FFPROBE_PATH` | Check downloaded media for the expected stream type and a positive duration. |
 | `TWOJLIMIT_USERNAME_FILE`, `TWOJLIMIT_PASSWORD_FILE`, `ADAPTER_API_KEY_FILE`, `SEARCH_API_KEY_FILE`, `DOWNLOAD_API_KEY_FILE`, `SONARR_API_KEY_FILE`, `RADARR_API_KEY_FILE` | Read a credential from a file inside the container, such as a Docker secret, instead of the variable. Set the variable or its `_FILE` form, not both. |
 | `LISTEN_ADDR` | Listen address inside the container; defaults to `0.0.0.0:8486`. Keep the port mapping and `PUBLIC_URL` consistent with it. |
@@ -240,6 +242,23 @@ If there is no match, the adapter applies the configured transfer limits before 
 - While TwojLimit fetches the file, the queue shows **Downloading**. Local progress starts when the server copy is ready. This occupies one download slot. The adapter checks every ten seconds and waits up to two hours. It checks the library again before transferring a matched item.
 - Pausing or removing a job stops local work. TwojLimit can still finish the request and charge your account. The adapter leaves the server copy in your account until you remove it or it expires.
 - Resuming, retrying or restarting a submitted server job only checks the existing request and resumes the local download. If the file expired or the server job failed, inspect your account before removing the job and grabbing it again. A new grab can cost transfer.
+
+### Quality upgrades
+
+By default, the adapter only accepts missing items from connected libraries. To replace an existing file, connect [Sonarr](#sonarr-library) or [Radarr](#radarr-library), enable upgrades in its quality profile and set the profile cutoff. Enable only the libraries you want under the adapter's Compose `environment`. This example shares a 10 GiB daily budget across both apps and all other downloads.
+
+```yaml
+    environment:
+      SONARR_QUALITY_UPGRADES_ENABLED: "true"
+      RADARR_QUALITY_UPGRADES_ENABLED: "true"
+      DAILY_TRANSFER_LIMIT_GIB: "10"
+```
+
+Recreate the adapter and try an interactive search on a monitored item below cutoff. **Automatic searches and existing RSS feeds can also spend transfer on upgrades.** The [daily limit](#transfer-limits) must use quoted GiB. The optional balance reserve and file size cap still apply. An upgrade can use budget that would otherwise be available for missing titles.
+
+Sonarr and Radarr choose releases using their own rules. At grab time and again before a paid request, the adapter asks the library to parse the release title and checks its current quality profile. The release must identify the same movie or single episode and rank above the existing file in an allowed quality tier. Qualities grouped together count as equal. The adapter excludes score-only changes, repacks within one tier, archives, season packs and episodes that share a video file. Search results can include releases that fail these checks.
+
+Each upgrade is tied to the file, quality and profile present during the search. If those change, search again. Disabling the switch blocks pending upgrades before another purchase. Changing settings cannot reverse an existing charge. If an earlier download still claims the title, verify its import and remove the old job from the download client before grabbing another release.
 
 ### Sonarr season packs
 
@@ -407,26 +426,28 @@ TwojLimitarr looks up IMDb and TMDB IDs in your Radarr library. Unknown, conflic
 
 If the full title fails to match, TwojLimitarr also checks for the release group prefix `classicalhd-` (case-insensitive). When the remaining title and year match Radarr, the adapter moves the group to the end for movie results, queue entries and completed files. For example, `classicalhd-sintel.2010.en-720p.mkv` becomes `sintel.2010.en-720p-classicalhd.mkv`. Provider checks still use the original filename. Other prefixes stay in place.
 
-Only monitored movies without a file qualify. This excludes quality upgrades. Matched releases share one queue entry per TMDB ID until archived. Before spending transfer, the adapter verifies that the movie is still missing, monitored and matches the filename.
+Monitored movies qualify when missing or eligible for an enabled [quality upgrade](#quality-upgrades). Matched releases share one queue entry per TMDB ID until archived. Before spending transfer, the adapter verifies that the movie is still eligible, monitored and matches the filename.
 
 With Radarr configured, the adapter also checks generic movie grabs when queued and again before spending transfer. If a movie has since entered the library, the same rules apply. If another job already holds its TMDB ID, Radarr is unreachable or the two library listings disagree on movie IDs, the generic job stops. Retry after Radarr finishes updating. Movies that still have no library match use the usual file-level duplicate check.
 
 ### Sonarr library
 
-Sonarr can search and download without `SONARR_URL` or `SONARR_API_KEY`. Setting both lets TwojLimitarr read that Sonarr library, match TV searches by title or TVDB ID, and check matched episodes before downloading. It rejects those episodes if the series or episode is unmonitored or the episode already has a file, including requests for quality upgrades.
+Sonarr can search and download without `SONARR_URL` or `SONARR_API_KEY`. Setting both lets TwojLimitarr read that Sonarr library, match TV searches by title or TVDB ID, and check matched episodes before downloading. It rejects unmonitored series and episodes. Episodes with files require an enabled [quality upgrade](#quality-upgrades).
 
 For managed episodes, the filename must identify one series for that season, even in a TVDB search. The adapter checks Sonarr titles and verified translations in its cache. A known alias used for the wrong season returns no results. RSS refreshes, queue admission and the final check before spending transfer all revalidate the filename against the library.
 
-Generic searches and title searches for shows outside the library do not get these checks. An unknown TVDB ID can fall back to plain search only with a title outside the library.
+Generic searches cannot authorize a quality upgrade. With Sonarr upgrades enabled, the adapter checks recognized episodes from plain searches, including names such as `1x02` and `S01E02v2`. A queued match stays tied to that episode even after a restart or if you turn upgrades off. The adapter rejects conflicting movie and episode matches and ambiguous multi-episode grabs for known series.
+
+Sonarr must confirm that an episode is missing before a missing-item download can proceed. If the series listing leaves file ownership unclear, the adapter blocks upgrades for that series. Shows outside the library remain unmanaged. An unknown TVDB ID can fall back to plain search only with a title outside the library.
 
 ### RSS discovery
 
-Configure either or both libraries. Set `RSS_ENABLED` to `"true"` and `RSS_SINCE` to a fixed start date such as `2025-01-01T00:00:00Z`, then enable RSS for the indexer. The feed skips queued items and includes only monitored, missing titles.
+Configure either or both libraries. Set `RSS_ENABLED` to `"true"` and `RSS_SINCE` to a fixed start date such as `2025-01-01T00:00:00Z`, then enable RSS for the indexer. The feed skips queued items and includes monitored missing titles plus eligible [quality upgrades](#quality-upgrades) for libraries where you enabled them.
 
 - Sonarr episodes must have aired since the cutoff.
 - Radarr movies must be available in Radarr and added or released since the cutoff. Adding an older movie today makes it eligible. **If RSS is already enabled, connecting Radarr starts movie discovery with the existing cutoff.**
 
-Discovery checks up to ten titles across both libraries every 15 minutes, with at least an hour between checks for the same title. If a library is unreachable, its results disappear until recovery. The other library can continue serving results. Send an admin-authenticated request to `/health` for episode and movie counts and the latest error.
+Discovery checks up to ten titles across both libraries every 15 minutes, with at least an hour between checks for the same title. If quality profiles are unavailable, discovery still offers confirmed missing items and reports the error in `/health`. If a library is unreachable, its results disappear until recovery. The other library can continue serving results. Send an admin-authenticated request to `/health` for episode and movie counts and the latest error.
 
 ### Media check with `ffprobe`
 
@@ -454,7 +475,7 @@ Start with `docker compose logs twojlimitarr` (or `docker logs twojlimitarr` for
 | Container does not start | The log names the missing setting or the folder it cannot write. Both folders must belong to the user in `user:`. |
 | Arr app cannot connect | `PUBLIC_URL` must be reachable from the app, and the API key must match. The log records requests with a wrong key. |
 | Search fails | Check the error category and temporarily enable detailed logging if needed. After a rejected login, TwojLimitarr waits 15 minutes before trying again. |
-| Grab is rejected | Check that `DOWNLOADS_ENABLED` is `true` and search again. For library matches, verify that Sonarr or Radarr is reachable, the item is monitored and it has no file. |
+| Grab is rejected | Check that `DOWNLOADS_ENABLED` is `true` and search again. For library matches, verify that Sonarr or Radarr is reachable, the item is monitored and it is missing or eligible for a [quality upgrade](#quality-upgrades). |
 | TwojLimit requires a server download (error 1001) | Review [server downloads](#server-downloads), enable `SERVER_DOWNLOADS_ENABLED` and recreate the container. Check the original attempt in your account before retrying. |
 | Download shows as paused | Check the log for the job ID and reason. A [daily budget wait](#transfer-limits) retries at midnight in Warsaw. A pending balance increase is checked again after 30 seconds. For other pauses, fix the cause and retry with the command below. |
 | Import fails | Same downloads folder in both containers, same user, or a Remote Path Mapping. |
@@ -475,7 +496,7 @@ SQLite may need temporary files during a migration. If you use an older Compose 
 
 If startup fails with `disk I/O error (6410)`, check that `/tmp` is writable. The example allows up to 64 MiB. Increase it if your database needs more space.
 
-Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.12.0`, then run:
+Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.13.0`, then run:
 
 ```sh
 docker compose pull

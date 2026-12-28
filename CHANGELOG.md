@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.13.0
+
+### Opt-in Sonarr and Radarr quality upgrades
+
+Enable `SONARR_QUALITY_UPGRADES_ENABLED` or `RADARR_QUALITY_UPGRADES_ENABLED` with the corresponding library and `DAILY_TRANSFER_LIMIT_GIB` configured. Both switches default to off. Automatic searches and RSS can spend the shared daily budget on upgrades once enabled.
+
+The adapter checks the monitored item, original file, quality profile, cutoff and parsed release before spending. Only a higher allowed quality tier qualifies. Single video files are supported. Season packs remain restricted to fully missing seasons. No database migration is required.
+
 ## 0.12.0
 
 ### Opt-in Sonarr season packs
