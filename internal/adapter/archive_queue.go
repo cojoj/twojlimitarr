@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,7 +12,7 @@ import (
 
 // Numbered raw media requires a second, equally sized file for publication.
 func (s Source) joinedSize() int64 {
-	if len(s.Parts) > 0 && (videoFile(s.Filename) || audioFile(s.Filename)) {
+	if !s.SeasonPack && len(s.Parts) > 0 && (videoFile(s.Filename) || audioFile(s.Filename)) {
 		return s.Size
 	}
 	return 0
@@ -24,6 +25,9 @@ func (s Source) checkArchive(enabled bool) error {
 				return errors.New("archive settings changed; search again")
 			}
 		}
+		return nil
+	}
+	if s.SeasonPack {
 		return nil
 	}
 	if !enabled {
@@ -46,11 +50,22 @@ func (q *Queue) currentVolume(id string, s Source) (Source, error) {
 	return s.volume(j.Volume), nil
 }
 
-func (q *Queue) processArchive(ctx context.Context, j Job, s Source, folder string, meter *transferMeter) error {
+func (q *Queue) processParts(ctx context.Context, j Job, s Source, folder string, meter *transferMeter) error {
 	if len(s.Parts) > maxVolumes || j.Volume < 0 || j.Volume > len(s.Parts) || j.Size != s.Size || q.maxFileBytes > 0 && s.Size > q.maxFileBytes {
 		return fail("invalid archive or download exceeds file limit")
 	}
 	stage := filepath.Join(folder, ".archive")
+	if s.SeasonPack {
+		stage = seasonStage(folder)
+		if _, err := q.root.Lstat(folder); err == nil {
+			if j.Volume != len(s.Parts) {
+				return fail("season folder already exists")
+			}
+			return q.verifySeason(s, folder, j)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
 	if j.Extracted != "" {
 		if !safeName(j.Extracted) {
 			return fail("invalid extracted filename")
@@ -75,6 +90,9 @@ func (q *Queue) processArchive(ctx context.Context, j Job, s Source, folder stri
 	var offset int64
 	for i, p := range s.Parts {
 		paths[i] = filepath.Join(stage, fmt.Sprintf("volume-%02d", i))
+		if s.SeasonPack {
+			paths[i] = filepath.Join(stage, p.Filename)
+		}
 		if i < j.Volume {
 			offset += p.Size
 		}
@@ -82,22 +100,42 @@ func (q *Queue) processArchive(ctx context.Context, j Job, s Source, folder stri
 	if offset != j.VolumeOffset {
 		return fail("invalid archive progress")
 	}
+	if s.SeasonPack {
+		if err := q.verifySeason(s, stage, j); err != nil {
+			return err
+		}
+	}
 	for i, path := range paths {
 		info, err := q.root.Lstat(path)
 		if err == nil {
+			if s.SeasonPack && i >= j.Volume && !j.VolumeVerified {
+				return fail("unexpected unverified episode")
+			}
 			if !info.Mode().IsRegular() || info.Size() != s.Parts[i].Size {
 				return fail("unexpected archive volume")
-			}
-			if i < j.Volume {
-				continue
 			}
 		} else {
 			if !errors.Is(err, os.ErrNotExist) || i < j.Volume {
 				return fail("missing completed archive volume")
 			}
+			if s.SeasonPack && s.seasonCosts == nil && j.Server == nil && !j.VolumeVerified {
+				if err = q.checkParts(ctx, &s, i); err != nil {
+					return err
+				}
+			}
 			if err = q.downloadVolume(ctx, j, &s, path, meter); err != nil {
 				return err
 			}
+		}
+		// A failed probe leaves the synced file and VolumeVerified intact.
+		// Retry can probe it again without paying for a second copy.
+		if s.SeasonPack {
+			if err := q.validateFile(ctx, s.volume(i), filepath.Join(q.directory, path)); err != nil {
+				return err
+			}
+		}
+		if i < j.Volume {
+			continue
 		}
 		// Persist the next volume and clear the previous charge and validator
 		// together. A crash after rename can finish this step without a new POST.
@@ -113,8 +151,19 @@ func (q *Queue) processArchive(ctx context.Context, j Job, s Source, folder stri
 			return err
 		}
 	}
+	if s.SeasonPack {
+		if err := q.verifySeason(s, stage, j); err != nil {
+			return err
+		}
+	}
 	if err := q.recheck(ctx, j.ID, &s); err != nil {
 		return fail(err.Error())
+	}
+	if s.SeasonPack {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return q.root.Rename(stage, folder)
 	}
 	return q.publishArchive(ctx, j.ID, s, folder, stage, paths)
 }
@@ -137,8 +186,8 @@ func (q *Queue) downloadVolume(ctx context.Context, j Job, s *Source, path strin
 		return q.root.Rename(partial, path)
 	}
 
-	if j.Volume == 0 && j.Server == nil {
-		if err := q.checkLaterVolumes(ctx, *s); err != nil {
+	if !s.SeasonPack && j.Volume == 0 && j.Server == nil {
+		if err := q.checkParts(ctx, s, 1); err != nil {
 			return err
 		}
 	}
@@ -151,13 +200,22 @@ func (q *Queue) downloadVolume(ctx context.Context, j Job, s *Source, path strin
 	return q.root.Rename(partial, path)
 }
 
-func (q *Queue) checkLaterVolumes(ctx context.Context, s Source) error {
+// Season quotes are valid for this attempt only. Recheck each episode
+// before submission, and never persist a provider hash.
+func (q *Queue) checkParts(ctx context.Context, s *Source, start int) error {
+	var total int64
+	if s.SeasonPack {
+		s.seasonCosts = make([]int64, len(s.Parts))
+	}
 	var server serverProvider
 	var files []serverFile
-	for i := 1; i < len(s.Parts); i++ {
+	for i := start; i < len(s.Parts); i++ {
 		file := s.volume(i)
 		quote, err := q.provider.Check(ctx, file)
 		if err != nil || quote.Server && !q.serverDownloads {
+			if s.SeasonPack {
+				return fail("season episode unavailable or requires server downloads")
+			}
 			return fail("archive volume unavailable or requires server downloads")
 		}
 		if quote.Server {
@@ -179,7 +237,13 @@ func (q *Queue) checkLaterVolumes(ctx context.Context, s Source) error {
 				continue
 			}
 		}
-		if _, err := q.transferCost(quote); err != nil {
+		if s.SeasonPack {
+			if quote.Hash == "" || quote.Charge == nil || *quote.Charge < 0 || *quote.Charge > math.MaxInt64-total {
+				return fail("invalid season transfer quote")
+			}
+			total += *quote.Charge
+			s.seasonCosts[i] = *quote.Charge
+		} else if _, err := q.transferCost(quote); err != nil {
 			return err
 		}
 	}

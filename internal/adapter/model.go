@@ -30,6 +30,7 @@ type Source struct {
 	Size       int64     `json:"size"`
 	URL        string    `json:"url"`
 	SeriesID   int       `json:"series_id"`
+	TVDB       int       `json:"tvdb,omitempty"`
 	MovieID    int       `json:"movie_id,omitempty"`
 	TMDB       int       `json:"tmdb_id,omitempty"`
 	IMDB       string    `json:"imdb_id,omitempty"`
@@ -39,8 +40,11 @@ type Source struct {
 	Mirrors    []mirror  `json:"mirrors,omitempty"`
 	Published  time.Time `json:"published"`
 
-	Parts    []SearchRow `json:"parts,omitempty"`
-	lastSeen int64
+	SeasonTitles []string `json:"season_titles,omitempty"`
+	SeasonPack   bool     `json:"season_pack,omitempty"`
+	seasonCosts  []int64
+	Parts        []SearchRow `json:"parts,omitempty"`
+	lastSeen     int64
 }
 
 func (s Source) releaseName() string {
@@ -51,6 +55,9 @@ func (s Source) releaseName() string {
 }
 
 func (s Source) jobName() string {
+	if s.SeasonPack {
+		return s.Filename
+	}
 	name := s.releaseName()
 	return strings.TrimSuffix(name, filepath.Ext(name))
 }
@@ -61,6 +68,12 @@ func (s Source) FileKey() string {
 func (s Source) Key() string {
 	if s.MovieID > 0 {
 		return fmt.Sprintf("movie:%d", s.TMDB)
+	}
+	if s.SeasonPack {
+		if s.TVDB > 0 {
+			return fmt.Sprintf("season:tvdb:%d:%d", s.TVDB, s.Season)
+		}
+		return fmt.Sprintf("season:%d:%d", s.SeriesID, s.Season)
 	}
 	if s.SeriesID > 0 {
 		return fmt.Sprintf("%d:%d:%d", s.SeriesID, s.Season, s.Episode)
@@ -103,11 +116,12 @@ type Job struct {
 	AttemptID  int64           `json:",omitempty"`
 	Server     *ServerTransfer `json:",omitempty"`
 
-	Volume         int    `json:",omitempty"`
-	VolumeVerified bool   `json:",omitempty"`
-	VolumeOffset   int64  `json:",omitempty"`
-	Extracted      string `json:",omitempty"`
-	ExtractedSize  int64  `json:",omitempty"`
+	Volume         int      `json:",omitempty"`
+	VolumeVerified bool     `json:",omitempty"`
+	SeasonTitles   []string `json:",omitempty"`
+	VolumeOffset   int64    `json:",omitempty"`
+	Extracted      string   `json:",omitempty"`
+	ExtractedSize  int64    `json:",omitempty"`
 
 	RecoveryPending bool `json:",omitempty"`
 }
@@ -124,8 +138,9 @@ type Series struct {
 		} `json:"language"`
 		Title string `json:"title"`
 	} `json:"translations"`
-	Monitored       bool          `json:"monitored"`
-	AlternateTitles []seriesTitle `json:"alternateTitles"`
+	Seasons         []sonarrSeason `json:"seasons"`
+	Monitored       bool           `json:"monitored"`
+	AlternateTitles []seriesTitle  `json:"alternateTitles"`
 }
 
 type seriesTitle struct {
@@ -187,6 +202,7 @@ type Provider interface {
 }
 type Catalog interface {
 	Series(context.Context) ([]Series, error)
+	SeasonMissing(context.Context, int, int, int, time.Time) (bool, error)
 	EpisodeMissing(context.Context, Source) (bool, error)
 	Candidates(context.Context, time.Time, time.Time) ([]Candidate, []Series, error)
 }

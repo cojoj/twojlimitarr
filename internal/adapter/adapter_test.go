@@ -53,13 +53,17 @@ func (p *fakeProvider) Download(_ context.Context, _ string, reserve func() erro
 }
 
 type fakeCatalog struct {
-	exists     atomic.Bool
-	err        error
-	shows      []Series
-	candidates []Candidate
+	seasonMissing func(int, int, int) bool
+	exists        atomic.Bool
+	err           error
+	shows         []Series
+	candidates    []Candidate
 }
 
 func (c *fakeCatalog) Series(context.Context) ([]Series, error) { return c.shows, c.err }
+func (c *fakeCatalog) SeasonMissing(_ context.Context, id, season, count int, _ time.Time) (bool, error) {
+	return c.seasonMissing != nil && c.seasonMissing(id, season, count), c.err
+}
 func (c *fakeCatalog) EpisodeMissing(context.Context, Source) (bool, error) {
 	return !c.exists.Load(), c.err
 }
@@ -740,6 +744,7 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 	t.Setenv("PREFERRED_HOSTS", "")
 	t.Setenv("HOST_FALLBACK_ENABLED", "")
 	t.Setenv("SERVER_DOWNLOADS_ENABLED", "")
+	t.Setenv("SEASON_PACKS_ENABLED", "")
 	for _, k := range []string{"TWOJLIMIT_USERNAME", "TWOJLIMIT_PASSWORD", "SONARR_API_KEY", "ADAPTER_API_KEY"} {
 		t.Setenv(k, strings.Repeat("fixture-", 8))
 		t.Setenv(k+"_FILE", "")
@@ -753,9 +758,25 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 	}
 	t.Setenv("SONARR_API_KEY", "fixture-sonarr-key")
 	c, e := LoadConfig()
-	if e != nil || c.DownloadsEnabled || c.ServerDownloadsEnabled || c.HostFallbackEnabled || len(c.PreferredHosts) != 0 || c.RSSEnabled || c.Listen != "127.0.0.1:8486" {
+	if e != nil || c.DownloadsEnabled || c.ServerDownloadsEnabled || c.SeasonPacksEnabled || c.HostFallbackEnabled || len(c.PreferredHosts) != 0 || c.RSSEnabled || c.Listen != "127.0.0.1:8486" {
 		t.Fatal(c.Listen, e)
 	}
+	t.Setenv("SEASON_PACKS_ENABLED", "bad")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("invalid season pack setting accepted")
+	}
+	t.Setenv("SEASON_PACKS_ENABLED", "true")
+	if cfg, err := LoadConfig(); err != nil || !cfg.SeasonPacksEnabled {
+		t.Fatal("could not enable season packs", err)
+	}
+	t.Setenv("SONARR_URL", "")
+	t.Setenv("SONARR_API_KEY", "")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("season packs without Sonarr")
+	}
+	t.Setenv("SEASON_PACKS_ENABLED", "")
+	t.Setenv("SONARR_URL", "http://127.0.0.1:8989")
+	t.Setenv("SONARR_API_KEY", "fixture-sonarr-key")
 	t.Setenv("PREFERRED_HOSTS", "https://first.test")
 	if _, err := LoadConfig(); err == nil {
 		t.Fatal("invalid host accepted")

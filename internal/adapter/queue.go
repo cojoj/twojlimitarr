@@ -44,6 +44,7 @@ type Queue struct {
 	serverDownloads bool
 	hostFallback    bool
 	archives        bool
+	seasonPacks     bool
 	maxFileBytes    int64
 	dailyBytes      int64
 	limits          TransferLimits
@@ -123,7 +124,11 @@ func (q *Queue) unmatchedMovie(src Source) bool {
 // key before spending so another release cannot race this job into the queue.
 func (q *Queue) recheck(ctx context.Context, id string, src *Source) error {
 	if !q.unmatchedMovie(*src) {
-		return q.eligible(ctx, *src)
+		index, err := q.checkLibrary(ctx, *src)
+		if err != nil || index == nil {
+			return err
+		}
+		return q.store.recheckSeasonClaim(id, *src, index)
 	}
 	matched, err := q.radarr.identify(ctx, *src)
 	if err != nil || matched.MovieID == 0 {
@@ -162,49 +167,72 @@ func (q *Queue) recheck(ctx context.Context, id string, src *Source) error {
 }
 
 func (q *Queue) eligible(ctx context.Context, src Source) error {
+	_, err := q.checkLibrary(ctx, src)
+	return err
+}
+
+// Return the same title snapshot used for eligibility so the store can
+// check pack overlaps under its lock without making network calls.
+func (q *Queue) checkLibrary(ctx context.Context, src Source) (tvIndex, error) {
 	if src.MovieID != 0 {
-		return q.radarr.eligible(ctx, src, "")
+		return nil, q.radarr.eligible(ctx, src, "")
 	}
 	if src.SeriesID == 0 {
-		return nil
+		if !src.genericEpisode() {
+			return nil, nil
+		}
+		// Disabling new packs does not release existing jobs' claims.
+		active, err := q.store.hasSeasonPack(ctx)
+		if err != nil {
+			return nil, errSonarrCheck
+		}
+		if !active {
+			return nil, nil
+		}
 	}
 	if q.catalog == nil {
-		return errSonarrCheck
+		return nil, errSonarrCheck
 	}
 	shows, err := q.catalog.Series(ctx)
 	if err != nil {
-		return errSonarrCheck
+		return nil, errSonarrCheck
+	}
+	if src.SeriesID == 0 {
+		return indexTV(shows, q.tvTitles), nil
 	}
 	var show *Series
 	for i := range shows {
 		if shows[i].ID == src.SeriesID {
 			if show != nil {
-				return errSonarrCheck
+				return nil, errSonarrCheck
 			}
 			show = &shows[i]
 		}
 	}
-	if show == nil {
-		return errSonarrCheck
+	if show == nil || src.TVDB > 0 && show.TVDB != src.TVDB {
+		return nil, errSonarrCheck
 	}
 	if !show.Monitored {
-		return errEpisodeUnavailable
+		return nil, errEpisodeUnavailable
 	}
 	index := indexTV(shows, q.tvTitles)
+	if src.SeasonPack {
+		return index, q.checkSeason(ctx, src, *show, index)
+	}
 	if !index.matches(src) {
 		index.enrich(ctx, *show, q.tvTitles)
 		if !index.matches(src) {
-			return errSonarrCheck
+			return nil, errSonarrCheck
 		}
 	}
 	ok, err := q.catalog.EpisodeMissing(ctx, src)
 	if err != nil {
-		return errSonarrCheck
+		return nil, errSonarrCheck
 	}
 	if !ok {
-		return errEpisodeUnavailable
+		return nil, errEpisodeUnavailable
 	}
-	return nil
+	return nil, nil
 }
 
 // Media probing is optional; without it a download is accepted on the transfer checks alone.
@@ -222,6 +250,9 @@ func (q *Queue) removeFiles(id string) error {
 	}
 	rel, err := filepath.Rel(q.directory, folder)
 	if err != nil {
+		return err
+	}
+	if err := q.root.RemoveAll(seasonStage(rel)); err != nil {
 		return err
 	}
 	return q.root.RemoveAll(rel)
@@ -260,7 +291,8 @@ func (q *Queue) Add(ctx context.Context, id string, paused bool, category string
 			}
 		}
 	}
-	if e := q.eligible(ctx, s); e != nil {
+	index, e := q.checkLibrary(ctx, s)
+	if e != nil {
 		return "", e
 	}
 	if !safeName(s.Filename) || !safeName(s.releaseName()) || s.Size <= 0 {
@@ -269,7 +301,7 @@ func (q *Queue) Add(ctx context.Context, id string, paused bool, category string
 	if q.maxFileBytes > 0 && s.Size > q.maxFileBytes {
 		return "", errors.New("download exceeds file limit")
 	}
-	return q.store.add(s, paused, category, q.maxQueue)
+	return q.store.add(s, paused, category, q.maxQueue, index)
 }
 func (j Job) runnable(now time.Time) bool {
 	return !j.Archived && (j.Status == "Queued" || (j.Status == "Paused" && j.RetryAt > 0 && now.Unix() >= j.RetryAt))
@@ -451,11 +483,15 @@ func (q *Queue) process(ctx context.Context, id string, firstAttempt bool, meter
 		return fail("unsupported download category")
 	}
 	folder := filepath.Join(j.DownloadCategory(), id)
-	if e = q.root.MkdirAll(folder, 0700); e != nil {
+	create := folder
+	if s.SeasonPack {
+		create = j.DownloadCategory()
+	}
+	if e = q.root.MkdirAll(create, 0700); e != nil {
 		return e
 	}
 	if len(s.Parts) > 0 {
-		return q.processArchive(ctx, j, s, folder, meter)
+		return q.processParts(ctx, j, s, folder, meter)
 	}
 	target := filepath.Join(folder, s.releaseName())
 	// Keep the partial path stable if Radarr identifies a generic grab later.
@@ -675,7 +711,7 @@ func (q *Queue) transfer(ctx context.Context, id string, source Source, raw, par
 		return fail("unexpected encoded download")
 	}
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-	media := videoFile(source.Filename) || audioFile(source.Filename)
+	media := source.SeasonPack || videoFile(source.Filename) || audioFile(source.Filename)
 	if strings.Contains(ct, "html") || (media && strings.Contains(ct, "text/")) ||
 		(strings.Contains(ct, "json") && !strings.HasSuffix(strings.ToLower(source.Filename), ".json")) {
 		return fail("download returned a page instead of media")

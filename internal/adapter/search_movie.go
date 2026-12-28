@@ -140,7 +140,7 @@ func (a *App) searchRadarr(ctx context.Context, p url.Values) ([]Source, error) 
 func (a *App) searchMovie(ctx context.Context, m *movie, title string, year int) ([]Source, error) {
 	titles := []string{title, m.Title, m.PolishTitle, m.OriginalTitle}
 	key := fmt.Sprintf("movie:%d:%d:%s:", m.ID, m.TMDB, m.IMDB)
-	return a.searchTitles(ctx, key, titles, " "+strconv.Itoa(year), func(src *Source) bool {
+	rows, err := a.collectTitles(ctx, key, titles, " "+strconv.Itoa(year), func(src *Source) bool {
 		if src.CategoryID() != 2000 {
 			return false
 		}
@@ -148,5 +148,9 @@ func (a *App) searchMovie(ctx context.Context, m *movie, title string, year int)
 			return m.matchesSource(*src)
 		}
 		return m.bindFile(src)
-	}, nil)
+	}, nil, false)
+	if err != nil {
+		return nil, err
+	}
+	return a.hostResults(rows)
 }

@@ -27,7 +27,7 @@ type Config struct {
 	DownloadsEnabled, RSSEnabled                       bool
 	ServerDownloadsEnabled, ArchiveExtractionEnabled   bool
 	PreferredHosts                                     []string
-	HostFallbackEnabled                                bool
+	HostFallbackEnabled, SeasonPacksEnabled            bool
 	RSSSince                                           time.Time
 	Limits                                             TransferLimits
 }
@@ -151,6 +151,12 @@ func LoadConfig() (Config, error) {
 	}
 	if c.ArchiveExtractionEnabled, err = flag("ARCHIVE_EXTRACTION_ENABLED"); err != nil {
 		return c, err
+	}
+	if c.SeasonPacksEnabled, err = flag("SEASON_PACKS_ENABLED"); err != nil {
+		return c, err
+	}
+	if c.SeasonPacksEnabled && c.SonarrURL == "" {
+		return c, errors.New("season packs require Sonarr configuration")
 	}
 	c.ServerDownloadsEnabled, err = flag("SERVER_DOWNLOADS_ENABLED")
 	if err != nil {

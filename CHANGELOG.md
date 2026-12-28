@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.12.0
+
+### Opt-in Sonarr season packs
+
+Set `SEASON_PACKS_ENABLED=true` with Sonarr configured to offer complete, fully aired seasons of 2–32 missing episodes. Season searches can group individual video files from the same release and host. Sonarr can import all episodes from one completed download folder. Multi-episode archives remain unsupported.
+
+The adapter blocks overlapping episode grabs and checks the combined cost before spending. Each episode has its own transfer request and may incur a charge. A retry preserves completed episodes. Check your balance before retrying a failed pack.
+
+Back up the entire state directory before upgrading. Startup moves the database to schema 8 even with packs disabled. Restore the matching state backup to roll back.
+
 ## 0.11.0
 
 ### Transfer statistics and balance API

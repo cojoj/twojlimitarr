@@ -118,6 +118,9 @@ func (f serverFile) ready() (bool, error) {
 		if f.URL == "" {
 			return false, fail("TwojLimit did not return a finished file link")
 		}
+		if ValidateDownloadURL(f.URL) != nil {
+			return false, fail("unsafe download URL")
+		}
 		return true, nil
 	case "error_download":
 		return false, fail("TwojLimit could not download the file to its server")

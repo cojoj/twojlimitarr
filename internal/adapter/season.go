@@ -1,0 +1,237 @@
+package adapter
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+var errSeasonOverlap = errors.New("season pack overlaps another download")
+var errSeasonUnavailable = errors.New("season pack is disabled or no longer eligible")
+
+type sonarrSeason struct {
+	Number     int  `json:"seasonNumber"`
+	Monitored  bool `json:"monitored"`
+	Statistics struct {
+		Total int `json:"totalEpisodeCount"`
+	} `json:"statistics"`
+}
+
+func (show Series) seasonCount(number int) int {
+	if !show.Monitored || number <= 0 {
+		return 0
+	}
+	count := 0
+	for _, s := range show.Seasons {
+		if s.Number != number {
+			continue
+		}
+		if count != 0 || !s.Monitored || s.Statistics.Total < 2 || s.Statistics.Total > maxVolumes {
+			return 0
+		}
+		count = s.Statistics.Total
+	}
+	return count
+}
+
+// A partial episode listing must never turn an incomplete release into a pack.
+func (s *Sonarr) SeasonMissing(ctx context.Context, series, season, count int, now time.Time) (bool, error) {
+	var rows []struct {
+		Series    int       `json:"seriesId"`
+		Season    int       `json:"seasonNumber"`
+		Episode   int       `json:"episodeNumber"`
+		Monitored bool      `json:"monitored"`
+		HasFile   *bool     `json:"hasFile"`
+		Aired     time.Time `json:"airDateUtc"`
+	}
+	if err := s.get(ctx, fmt.Sprintf("episode?seriesId=%d&seasonNumber=%d", series, season), &rows); err != nil {
+		return false, err
+	}
+	if len(rows) != count {
+		return false, nil
+	}
+	seen := make([]bool, count)
+	for _, r := range rows {
+		if r.Series != series || r.Season != season || r.Episode < 1 || r.Episode > count || seen[r.Episode-1] {
+			return false, nil
+		}
+		if !r.Monitored || r.HasFile == nil || *r.HasFile || r.Aired.IsZero() || r.Aired.After(now) {
+			return false, nil
+		}
+		seen[r.Episode-1] = true
+	}
+	return true, nil
+}
+
+type seasonRelease struct{ title, ext, host, domain string }
+
+func seasonIdentity(s Source) (seasonRelease, bool) {
+	name := s.Filename
+	m := episodePattern.FindStringSubmatch(name)
+	if m == nil || !videoFile(name) || len(s.Parts) > 0 || !safeName(name) || !validSourceURL(s.URL) || s.Size <= 0 {
+		return seasonRelease{}, false
+	}
+	if multiEpisode.MatchString(name) || len(episodeToken.FindAllString(normalizeEpisodeTokens(name), 2)) != 1 {
+		return seasonRelease{}, false
+	}
+	ext := filepath.Ext(name)
+	suffix := strings.TrimSuffix(name[len(m[0])-1:], ext)
+	title := fmt.Sprintf("%sS%02d.COMPLETE%s", m[1], s.Season, suffix)
+	return seasonRelease{title, ext, s.Host, s.primary().domain()}, safeName(title)
+}
+
+func (a *App) withSeasonPacks(ctx context.Context, index tvIndex, show Series, season int, rows []Source) ([]Source, error) {
+	count := show.seasonCount(season)
+	if count == 0 {
+		return rows, nil
+	}
+	groups := map[seasonRelease][]SearchRow{}
+	for _, s := range rows {
+		k, ok := seasonIdentity(s)
+		if !ok {
+			continue
+		}
+		parts, exists := groups[k]
+		if !exists {
+			parts = make([]SearchRow, count)
+			groups[k] = parts
+		}
+		if parts == nil || s.Episode < 1 || s.Episode > count || parts[s.Episode-1].URL != "" {
+			groups[k] = nil
+			continue
+		}
+		parts[s.Episode-1] = SearchRow{Filename: s.Filename, URL: s.URL, Host: s.Host, Size: s.Size}
+	}
+	var packs []Source
+	for k, parts := range groups {
+		if len(parts) != count {
+			continue
+		}
+		pack := Source{
+			Filename: k.title, Host: k.host, URL: parts[0].URL, Category: classify(parts[0].Filename),
+			SeriesID: show.ID, TVDB: show.TVDB, Season: season, SeasonPack: true, Parts: parts,
+		}
+		urls := map[string]bool{}
+		for _, p := range parts {
+			if p.URL == "" || urls[p.URL] || p.Size > math.MaxInt64-pack.Size {
+				break
+			}
+			urls[p.URL] = true
+			pack.Size += p.Size
+		}
+		if len(urls) == count && (a.Config.MaxFileBytes == 0 || pack.Size <= a.Config.MaxFileBytes) {
+			packs = append(packs, pack)
+		}
+	}
+	if len(packs) == 0 {
+		return rows, nil
+	}
+	missing, err := a.Catalog.SeasonMissing(ctx, show.ID, season, count, a.Queue.now())
+	if err != nil || !missing {
+		return rows, nil
+	}
+	// Generic searches lack Sonarr IDs. Remember the unambiguous aliases
+	// for this season so those tickets also participate in duplicate checks.
+	titles := index.seasonTitles(show.ID, season, nil)
+	for i, s := range packs {
+		s.SeasonTitles = titles
+		saved, err := a.Store.SaveSource(s)
+		if err != nil {
+			return nil, errSaveResults
+		}
+		packs[i] = saved
+	}
+	slices.SortFunc(packs, func(x, y Source) int { return strings.Compare(x.ID, y.ID) })
+	return append(packs, rows...), nil
+}
+
+func (index tvIndex) seasonTitles(id, season int, previous []string) []string {
+	titles := slices.Clone(previous)
+	for key := range index {
+		if index.owner(key, season) == id {
+			titles = append(titles, key)
+		}
+	}
+	slices.Sort(titles)
+	return slices.Compact(titles)
+}
+
+func (q *Queue) checkSeason(ctx context.Context, s Source, show Series, index tvIndex) error {
+	if !q.seasonPacks || len(s.Parts) < 2 || show.seasonCount(s.Season) != len(s.Parts) {
+		return errSeasonUnavailable
+	}
+	index.enrich(ctx, show, q.tvTitles)
+	for i, p := range s.Parts {
+		owner, season, ep := index.episode(p.Filename)
+		if owner.id != show.ID || season != s.Season || ep != i+1 || !safeName(p.Filename) {
+			return errSeasonUnavailable
+		}
+	}
+	missing, err := q.catalog.SeasonMissing(ctx, show.ID, s.Season, len(s.Parts), q.now())
+	if err != nil {
+		return errSonarrCheck
+	}
+	if !missing {
+		return errSeasonUnavailable
+	}
+	return nil
+}
+
+// A generic grab may contain several episodes (S01E01E02), even though
+// only single-episode releases qualify as pack members.
+var seasonEpisode = regexp.MustCompile(`(?i)^(.*?)\bS([0-9]{1,3})(?:E[0-9]{1,4})+(?:v[0-9]+)?\b`)
+
+func (s Source) genericEpisode() bool {
+	return s.SeriesID == 0 && s.MovieID == 0 && seasonEpisode.MatchString(normalizeEpisodeTokens(s.mediaName()))
+}
+
+func (index tvIndex) seasonOverlap(a, b Source) bool {
+	return a.overlapsSeason(b, index) || b.overlapsSeason(a, index)
+}
+
+func (s Source) overlapsSeason(other Source, index tvIndex) bool {
+	if !s.SeasonPack || len(s.Parts) == 0 {
+		return false
+	}
+	if other.SeriesID != 0 {
+		if s.Season != other.Season {
+			return false
+		}
+		// Local IDs can change or be reused when the library is rebuilt.
+		if s.TVDB > 0 && other.TVDB > 0 {
+			return s.TVDB == other.TVDB
+		}
+		if s.SeriesID == other.SeriesID {
+			return true
+		}
+	}
+	// Generic grabs and pre-upgrade tickets lack a stable series ID.
+	name := other.mediaName()
+	if other.SeasonPack && len(other.Parts) > 0 {
+		name = other.Parts[0].Filename
+	}
+	m := seasonEpisode.FindStringSubmatch(normalizeEpisodeTokens(name))
+	if m == nil {
+		return false
+	}
+	season, _ := strconv.Atoi(m[2])
+	if season != s.Season {
+		return false
+	}
+	title := normalize(m[1])
+	owner := index.resolve(title, season)
+	if slices.Contains(s.SeasonTitles, title) {
+		return true
+	}
+	if s.TVDB > 0 && owner.tvdb > 0 {
+		return s.TVDB == owner.tvdb
+	}
+	return owner.id == s.SeriesID
+}

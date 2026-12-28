@@ -69,7 +69,7 @@ func OpenStore(path string) (*Store, error) {
 	if err = db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table'").Scan(&count); err != nil {
 		return fail(err)
 	}
-	if (count > 0 && app != 1414285127) || version > 7 {
+	if (count > 0 && app != 1414285127) || version > 8 {
 		return fail(errors.New("state database belongs to another application or schema; use a new Go state path"))
 	}
 	_, err = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA application_id=1414285127; PRAGMA secure_delete=ON;
@@ -208,9 +208,34 @@ func (s *Store) Jobs() ([]Job, error) {
 	return out, rows.Err()
 }
 func (s *Store) Add(v Source, paused bool, category string) (string, error) {
-	return s.add(v, paused, category, 0)
+	return s.add(v, paused, category, 0, nil)
 }
-func (s *Store) add(v Source, paused bool, category string, limit int64) (string, error) {
+
+// Keep newly learned aliases on the job. The source is immutable because
+// its ID is also used by signed tickets and restart recovery.
+func (s *Store) rememberTitles(j *Job, titles []string) error {
+	merged := slices.Concat(j.SeasonTitles, titles)
+	slices.Sort(merged)
+	merged = slices.Compact(merged)
+	if slices.Equal(merged, j.SeasonTitles) {
+		return nil
+	}
+	j.SeasonTitles = merged
+	return writeJob(s.db, *j)
+}
+
+func (s *Store) claimedSource(j Job) (Source, error) {
+	src, err := s.Source(j.SourceID)
+	if src.SeasonPack && len(j.SeasonTitles) > 0 {
+		src.SeasonTitles = j.SeasonTitles
+	}
+	return src, err
+}
+
+func (s *Store) add(v Source, paused bool, category string, limit int64, index tvIndex) (string, error) {
+	if v.SeasonPack {
+		v.SeasonTitles = index.seasonTitles(v.SeriesID, v.Season, v.SeasonTitles)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cat := category
@@ -232,11 +257,24 @@ func (s *Store) add(v Source, paused bool, category string, limit int64) (string
 		if job.Archived {
 			continue
 		}
-		previous, err := s.Source(job.SourceID)
+		previous, err := s.claimedSource(job)
 		if err != nil {
 			return "", err
 		}
+		if index.seasonOverlap(previous, v) {
+			if previous.SeasonPack && v.SeasonPack && previous.SeriesID == v.SeriesID &&
+				previous.TVDB == v.TVDB && slices.Equal(previous.Parts, v.Parts) {
+				if err := s.rememberTitles(&job, v.SeasonTitles); err != nil {
+					return "", err
+				}
+				return job.ID, nil
+			}
+			return "", errSeasonOverlap
+		}
 		if previous.sharesFile(v) {
+			if previous.SeasonPack || v.SeasonPack {
+				return "", errSeasonOverlap
+			}
 			if !slices.Equal(previous.Parts, v.Parts) {
 				return "", errors.New("archive volumes overlap another download")
 			}
@@ -268,6 +306,7 @@ func (s *Store) add(v Source, paused bool, category string, limit int64) (string
 		status = "Paused"
 	}
 	j := Job{Category: cat, ID: id, SourceID: v.ID, EpisodeKey: v.Key(), Name: v.jobName(), Size: v.Size, Status: status, Created: time.Now()}
+	j.SeasonTitles = v.SeasonTitles
 	data, _ := json.Marshal(j)
 	if _, e = s.db.Exec("INSERT INTO jobs(id,episode_key,status,archived,data) VALUES(?,?,?,?,?)", id, v.Key(), status, 0, data); e != nil {
 		return "", e
@@ -275,6 +314,50 @@ func (s *Store) add(v Source, paused bool, category string, limit int64) (string
 	log.Printf("job %s %s", id, strings.ToLower(status))
 	return id, nil
 }
+
+func (s *Store) hasSeasonPack(ctx context.Context) (bool, error) {
+	var active bool
+	err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM jobs WHERE archived=0 AND episode_key LIKE 'season:%')").Scan(&active)
+	return active, err
+}
+
+// Aliases can change after both jobs were admitted. Check both directions
+// again before spending, including after a restart.
+func (s *Store) recheckSeasonClaim(id string, src Source, index tvIndex) error {
+	if src.SeasonPack {
+		src.SeasonTitles = index.seasonTitles(src.SeriesID, src.Season, src.SeasonTitles)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if src.SeasonPack {
+		j, err := s.Job(id)
+		if err != nil || j.Archived || j.SourceID != src.ID || j.Status != "Downloading" {
+			return errInterrupted
+		}
+		if err := s.rememberTitles(&j, src.SeasonTitles); err != nil {
+			return errSonarrCheck
+		}
+		src.SeasonTitles = j.SeasonTitles
+	}
+	jobs, err := s.Jobs()
+	if err != nil {
+		return errSonarrCheck
+	}
+	for _, job := range jobs {
+		if job.Archived || job.ID == id || (!src.SeasonPack && !strings.HasPrefix(job.EpisodeKey, "season:")) {
+			continue
+		}
+		other, err := s.claimedSource(job)
+		if err != nil {
+			return errSonarrCheck
+		}
+		if index.seasonOverlap(src, other) {
+			return errSeasonOverlap
+		}
+	}
+	return nil
+}
+
 func (s *Store) Mutate(id string, fn func(*Job) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -301,13 +384,42 @@ func writeJob(db sqlWriter, j Job) error {
 	_, e = db.Exec("UPDATE jobs SET episode_key=?,status=?,archived=?,data=?,updated=unixepoch() WHERE id=?", j.EpisodeKey, j.Status, j.Archived, b, j.ID)
 	return e
 }
-func (s *Store) Pending() (map[string]bool, error) {
-	jobs, e := s.Jobs()
-	out := map[string]bool{}
-	for _, j := range jobs {
-		if !j.Archived {
-			out[j.EpisodeKey] = true
+
+type pendingJobs struct {
+	keys  map[string]bool
+	packs []Source
+}
+
+func (p pendingJobs) covers(src Source) bool {
+	if p.keys[src.Key()] {
+		return true
+	}
+	if src.SeriesID > 0 {
+		for _, pack := range p.packs {
+			if pack.overlapsSeason(src, nil) {
+				return true
+			}
 		}
+	}
+	return false
+}
+
+func (s *Store) Pending() (pendingJobs, error) {
+	jobs, e := s.Jobs()
+	out := pendingJobs{keys: make(map[string]bool)}
+	for _, j := range jobs {
+		if j.Archived {
+			continue
+		}
+		out.keys[j.EpisodeKey] = true
+		if !strings.HasPrefix(j.EpisodeKey, "season:") {
+			continue
+		}
+		src, err := s.claimedSource(j)
+		if err != nil {
+			return pendingJobs{}, err
+		}
+		out.packs = append(out.packs, src)
 	}
 	return out, e
 }
@@ -443,13 +555,13 @@ func (s *Store) initSecurity(version int, jobs []Job) error {
 			return e
 		}
 	}
-	// Older adapters cannot safely resume a job whose source is a set of volumes.
-	if version < 7 {
-		if _, e = tx.Exec("PRAGMA user_version=7"); e != nil {
+	// Older adapters would try to extract a season as a single archive.
+	if version < 8 {
+		if _, e = tx.Exec("PRAGMA user_version=8"); e != nil {
 			return e
 		}
 	}
-	// Independent aggregates. Older schema 7 adapters can ignore this table.
+	// Aggregates have their own retention, independent of job removal.
 	if _, e = tx.Exec(`CREATE TABLE IF NOT EXISTS transfer_stats(
  day TEXT PRIMARY KEY, direct INTEGER NOT NULL, server INTEGER NOT NULL, reused INTEGER NOT NULL,
  unpriced INTEGER NOT NULL, quoted INTEGER NOT NULL, completed INTEGER NOT NULL,

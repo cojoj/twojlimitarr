@@ -127,19 +127,24 @@ func (q *Queue) submit(ctx context.Context, id string, src *Source, allowFallbac
 		if err != nil {
 			return "", nil, err
 		}
-		if server.ID != "" {
-			// A stored copy needs no new charge, but still counts against a local byte cap.
-			if _, err := q.reserveDownload(ctx, id, file.Size, 0, server, nil); err != nil {
-				return "", nil, err
-			}
-			return "", server, nil
+	}
+	if src.SeasonPack {
+		if err := q.seasonBudget(ctx, id, *src, quote, server != nil && server.ID != ""); err != nil {
+			return "", nil, err
 		}
+	}
+	if server != nil && server.ID != "" {
+		// A stored copy needs no new charge, but still counts against a local byte cap.
+		if _, err := q.reserveDownload(ctx, id, file.Size, 0, server, nil); err != nil {
+			return "", nil, err
+		}
+		return "", server, nil
 	}
 	charge, err := q.transferCost(quote)
 	if err != nil {
 		return "", nil, err
 	}
-	if q.limits.Reserve > 0 && charge > 0 {
+	if !src.SeasonPack && q.limits.Reserve > 0 && charge > 0 {
 		if err := q.checkBalance(ctx, charge); err != nil {
 			return "", nil, err
 		}
@@ -148,11 +153,9 @@ func (q *Queue) submit(ctx context.Context, id string, src *Source, allowFallbac
 	var attempt int64
 	var reservationErr error
 	reserve := func() error {
-		if src.SeriesID != 0 || src.MovieID != 0 || q.unmatchedMovie(*src) {
-			if e := q.recheck(ctx, id, src); e != nil {
-				reservationErr = fail(e.Error())
-				return reservationErr
-			}
+		if e := q.recheck(ctx, id, src); e != nil {
+			reservationErr = fail(e.Error())
+			return reservationErr
 		}
 		// Waiting for the submission slot, login or library may take minutes.
 		if reservationErr = q.checkSpace(); reservationErr != nil {
