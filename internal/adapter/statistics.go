@@ -59,7 +59,9 @@ func (t transferTotals) record(tx *sql.Tx, now time.Time) error {
 // Commit the outcome once with the job. A retry or history removal must
 // neither erase the earlier outcome nor count a completion twice.
 func (s *Store) saveTransition(previous string, j Job) error {
-	if previous != "Downloading" || (j.Status != "Completed" && j.Status != "Failed") {
+	failed := j.Status == "Failed" && (previous == "Downloading" || previous == "Queued")
+	completed := j.Status == "Completed" && previous == "Downloading"
+	if !completed && !failed {
 		return writeJob(s.db, j)
 	}
 	if err := s.saveOutcome(j); err != nil {

@@ -58,6 +58,30 @@ func (q *Queue) verifySeason(s Source, folder string, j Job) error {
 	return nil
 }
 
+var errSeasonPrice = fail("season episode price changed; retry to refresh quotes")
+
+// A capacity wait or restart may lower a price ceiling. Only a manual
+// retry after failure can authorize a higher quote.
+func (q *Queue) checkSeasonPrices(ctx context.Context, j Job, s *Source) error {
+	if err := q.checkParts(ctx, s, j.Volume); err != nil {
+		return err
+	}
+	if len(j.SeasonCosts) != 0 {
+		if len(j.SeasonCosts) != len(s.Parts) {
+			return fail("invalid season price limits")
+		}
+		for i := j.Volume; i < len(s.Parts); i++ {
+			if s.seasonCosts[i] > j.SeasonCosts[i] {
+				return errSeasonPrice
+			}
+		}
+	}
+	return q.changePartial(ctx, j.ID, func(current *Job) error {
+		current.SeasonCosts = s.seasonCosts
+		return nil
+	})
+}
+
 // Called under the submission gate. Check the remaining set against current
 // headroom, then let the usual per-file reservation record actual spending.
 func (q *Queue) seasonBudget(ctx context.Context, id string, s Source, quote FileQuote, reuse bool) error {
@@ -68,7 +92,7 @@ func (q *Queue) seasonBudget(ctx context.Context, id string, s Source, quote Fil
 	var cost int64
 	if !reuse {
 		if quote.Charge == nil || *quote.Charge < 0 || *quote.Charge > s.seasonCosts[j.Volume] {
-			return fail("season episode price changed; retry to refresh quotes")
+			return errSeasonPrice
 		}
 		cost = *quote.Charge
 	}

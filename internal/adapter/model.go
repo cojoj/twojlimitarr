@@ -116,10 +116,13 @@ type Job struct {
 	RetryAt    int64           `json:",omitempty"`
 	AttemptID  int64           `json:",omitempty"`
 	Server     *ServerTransfer `json:",omitempty"`
+	// A copy discovered by another job's poll still needs local byte accounting.
+	PendingCopyID string `json:",omitempty"`
 
 	Volume         int      `json:",omitempty"`
 	VolumeVerified bool     `json:",omitempty"`
 	SeasonTitles   []string `json:",omitempty"`
+	SeasonCosts    []int64  `json:",omitempty"`
 	VolumeOffset   int64    `json:",omitempty"`
 	Extracted      string   `json:",omitempty"`
 	ExtractedSize  int64    `json:",omitempty"`

@@ -10,12 +10,17 @@ import (
 )
 
 var errServerRequired = errors.New("TwojLimit requires a server download for this file")
+var errServerMissing = fail("server file not found; check TwojLimit before starting another download")
 
 // The submission response has no ID. Save intent before sending, then bind
 // to the first unique match. Never persist the signed download URL.
 type ServerTransfer struct {
 	ID        string
 	Submitted time.Time
+}
+
+func (s ServerTransfer) missingTooLong(now time.Time) bool {
+	return !s.Submitted.IsZero() && now.Sub(s.Submitted) >= time.Minute
 }
 
 type serverFile struct {
@@ -72,20 +77,23 @@ func (q *Queue) listServerFiles(ctx context.Context) (serverProvider, []serverFi
 	return p, files, nil
 }
 
-func (q *Queue) prepareServer(ctx context.Context, src Source) (serverProvider, *ServerTransfer, error) {
+func (q *Queue) prepareServer(ctx context.Context, src Source, pinned string) (serverProvider, *ServerTransfer, error) {
 	p, files, err := q.listServerFiles(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
-	file, err := matchServerFile(files, src, "")
+	file, err := matchServerFile(files, src, pinned)
 	if err != nil {
 		return nil, nil, err
 	}
-	server := &ServerTransfer{}
-	if file != nil {
-		server.ID = file.ID.String()
+	if file == nil {
+		if pinned != "" {
+			return nil, nil, errServerMissing
+		}
+		return p, &ServerTransfer{}, nil
 	}
-	return p, server, nil
+	// Bind existing copies before yielding, even when every poller is busy.
+	return p, &ServerTransfer{ID: file.ID.String()}, nil
 }
 
 func matchServerFile(files []serverFile, src Source, id string) (*serverFile, error) {
@@ -145,14 +153,19 @@ func (q *Queue) waitForServer(ctx context.Context, id string, src *Source, serve
 	}
 	failures := 0
 	deadline := q.now().Add(2 * time.Hour)
-	for poll := 0; q.now().Before(deadline); poll++ {
-		if poll > 0 {
+	delay := false
+	for !delay || q.now().Before(deadline) {
+		if delay {
+			if err := q.parkServer(id, volume, *server); err != nil {
+				return "", err
+			}
 			select {
 			case <-ctx.Done():
 				return "", ctx.Err()
 			case <-time.After(10 * time.Second):
 			}
 		}
+		delay = true
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
@@ -165,13 +178,14 @@ func (q *Queue) waitForServer(ctx context.Context, id string, src *Source, serve
 			continue
 		}
 		failures = 0
+		q.noticeFinished(files)
 		file, err := matchServerFile(files, volume, server.ID)
 		if err != nil {
 			return "", err
 		}
 		if file == nil {
-			if q.now().Sub(server.Submitted) >= time.Minute {
-				return "", fail("server file not found; check TwojLimit before starting another download")
+			if server.missingTooLong(q.now()) {
+				return "", errServerMissing
 			}
 			continue
 		}
@@ -186,6 +200,15 @@ func (q *Queue) waitForServer(ctx context.Context, id string, src *Source, serve
 			return "", err
 		}
 		if !ready {
+			continue
+		}
+		refresh, err := q.takeLocalSlot(ctx, id, server.ID)
+		if err != nil {
+			return "", err
+		}
+		if refresh {
+			// A successful final poll still gets one immediate link refresh.
+			delay = false
 			continue
 		}
 		if err := q.recheck(ctx, id, src); err != nil {
