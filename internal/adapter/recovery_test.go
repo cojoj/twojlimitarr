@@ -37,7 +37,7 @@ func TestFailureRecoverySettings(t *testing.T) {
 				t.Fatal(err)
 			}
 			if _, err := LoadConfig(); err == nil || !strings.Contains(err.Error(), "ARR_FAILURE_RECOVERY_ENABLED") {
-				t.Fatal("allowed recovery without a daily budget")
+				t.Fatal("allowed recovery without transfer protection")
 			}
 		})
 	}
@@ -183,6 +183,80 @@ func TestFailureRecovery(t *testing.T) {
 			}
 			if report, err := q.transferReport(ctx, 1); err != nil || report.Budget.Used != next.Size {
 				t.Fatal("replacement charge", err)
+			}
+		})
+	}
+}
+
+func TestReserveOnlyUpgradeRecovery(t *testing.T) {
+	for _, first := range []string{"tv", "movies"} {
+		t.Run(first+" first", func(t *testing.T) {
+			ctx := t.Context()
+			tv, movies := setupUpgrade(t, true), setupUpgrade(t, false)
+			c := tv.Config
+			c.RadarrURL, c.RadarrKey, c.RadarrUpgrades = movies.Config.RadarrURL, movies.Config.RadarrKey, true
+			c.FailureRecoveryEnabled = true
+			c.Limits = TransferLimits{Reserve: 50 * gib}
+			q := tv.Queue
+			a := NewApp(c, tv.Store, tv.p, tv.Catalog, q)
+			now := time.Date(2026, 12, 28, 23, 59, 59, 0, warsaw)
+			q.now = func() time.Time { return now }
+			order := []string{"tv", "movies"}
+			if first == "movies" {
+				order[0], order[1] = order[1], order[0]
+			}
+			for i, cat := range order {
+				f := tv
+				if cat == "movies" {
+					f = movies
+				}
+				f.App = a
+				f.p.rows[0].URL = "https://offline.test/" + cat
+				a.Provider = f.p
+				src := f.result(t)
+				if !src.isUpgrade() {
+					t.Fatal("expected an upgrade")
+				}
+				id, err := q.Add(ctx, src.ID, false, cat)
+				if err != nil {
+					t.Fatal(err)
+				}
+				q.provider = &offlineProvider{fakeProvider: f.p}
+				q.Process(ctx, id)
+				reopenStore(t, a)
+				if err := q.RetireDisabledRecovery(); err != nil {
+					t.Fatal(err)
+				}
+				history := recoverySlots(t, a, "history", cat)
+				if len(history) != 1 || history[0]["status"] != "Failed" || history[0]["nzo_id"] != id {
+					t.Fatal("missing failed upgrade", history)
+				}
+				// The provider still shows 100 GiB after the first 30 GiB charge.
+				// Midnight must not release that reservation for the other app.
+				q.provider = &balanceProvider{f.p, 100 * gib, 30 * gib}
+				src.URL = "https://replacement.test/" + cat
+				replacement, err := a.Store.SaveSource(src)
+				if err != nil {
+					t.Fatal(err)
+				}
+				next, err := q.Add(ctx, replacement.ID, false, cat)
+				if err != nil || next == id {
+					t.Fatal("replacement rejected", err)
+				}
+				q.Process(ctx, next)
+				j := job(t, a, next)
+				if i == 0 {
+					if j.Status != "Completed" || f.p.resolves.Load() != 1 {
+						t.Fatal("large replacement blocked", j.Status, j.Error)
+					}
+				} else if !strings.Contains(j.Error, "minimum remaining") || j.Archived || j.RetryAt != 0 || f.p.resolves.Load() != 0 {
+					t.Fatal("second replacement should stay paused without spending", j.Status, j.Error)
+				}
+				now = now.Add(time.Minute)
+			}
+			report, err := q.transferReport(ctx, 2)
+			if err != nil || report.Budget != nil || report.Reserve != 50*gib || report.Estimated == nil || *report.Estimated != 70*gib {
+				t.Fatal("wrong reserve or unexpected daily budget", report, err)
 			}
 		})
 	}

@@ -28,7 +28,7 @@ Copy [compose.yaml](compose.yaml) into an empty directory. The example assumes t
 ```yaml
 services:
   twojlimitarr:
-    image: ghcr.io/cojoj/twojlimitarr:0.14.0
+    image: ghcr.io/cojoj/twojlimitarr:0.15.0
     user: "1000:1000"
     read_only: true
     tmpfs:
@@ -121,7 +121,7 @@ docker run -d \
   -v "$PWD/downloads:/downloads" \
   -p 127.0.0.1:8486:8486 \
   --restart unless-stopped \
-  ghcr.io/cojoj/twojlimitarr:0.14.0
+  ghcr.io/cojoj/twojlimitarr:0.15.0
 ```
 
 ## Parameters
@@ -172,7 +172,7 @@ Two rules keep this working:
 
 By default the adapter runs one job at a time. Set `MAX_CONCURRENT_DOWNLOADS: "2"` in the Compose environment and recreate the container to run two jobs at full speed. Each job uses one slot through server preparation, transfer, retries and validation. Pausing or deleting a job frees its slot once the transfer stops. The other job keeps running.
 
-The adapter checks available disk space against both jobs' remaining bytes and keeps 1 GiB free. It submits paid requests one at a time and shares daily limits across both slots. The [minimum balance check](#transfer-limits) keeps track of quoted charges across idle periods and restarts. Provider and file host limits still apply.
+The adapter checks available disk space against both jobs' remaining bytes and keeps 1 GiB free. It submits paid requests one at a time and shares [transfer limits](#transfer-limits) across both slots. The minimum balance check keeps track of quoted charges across idle periods and restarts. Provider and file host limits still apply.
 
 ### Download speed and time remaining
 
@@ -190,9 +190,9 @@ For API clients, `/api?mode=queue&output=json` returns a display string in `queu
 | --- | --- |
 | `PREFERRED_HOSTS` | Comma-separated [file hosts](#preferred-file-hosts-and-fallback), in order of preference. Empty by default. |
 | `HOST_FALLBACK_ENABLED` | Group matching results and check up to two other hosts if a file is unavailable. Off by default. |
-| `ARR_FAILURE_RECOVERY_ENABLED` | Allow [automatic failure recovery](#automatic-failure-recovery) for unavailable episodes and movies. Requires a connected library and a daily GiB limit. Off by default. |
-| `SONARR_QUALITY_UPGRADES_ENABLED` | Allow [quality upgrades](#quality-upgrades) for individual episodes. Requires Sonarr and a daily GiB limit. Off by default. |
-| `RADARR_QUALITY_UPGRADES_ENABLED` | Allow [quality upgrades](#quality-upgrades) for movies. Requires Radarr and a daily GiB limit. Off by default. |
+| `ARR_FAILURE_RECOVERY_ENABLED` | Allow [automatic failure recovery](#automatic-failure-recovery) for unavailable episodes and movies. Requires a connected library and a balance reserve or daily GiB limit. Off by default. |
+| `SONARR_QUALITY_UPGRADES_ENABLED` | Allow [quality upgrades](#quality-upgrades) for individual episodes. Requires Sonarr and a balance reserve or daily GiB limit. Off by default. |
+| `RADARR_QUALITY_UPGRADES_ENABLED` | Allow [quality upgrades](#quality-upgrades) for movies. Requires Radarr and a balance reserve or daily GiB limit. Off by default. |
 | `SEASON_PACKS_ENABLED` | Offer [Sonarr season packs](#sonarr-season-packs) for fully missing seasons. Requires Sonarr. Off by default. |
 | `ARCHIVE_EXTRACTION_ENABLED` | [Extract archives and group multipart downloads](#archive-extraction-and-multipart-downloads). Off by default. |
 | `SERVER_DOWNLOADS_ENABLED` | Allow TwojLimit to store a temporary copy for files flagged for [server download](#server-downloads). Off by default. |
@@ -233,14 +233,14 @@ Connect [Sonarr](#sonarr-library) or [Radarr](#radarr-library) and configure the
 ```yaml
     environment:
       ARR_FAILURE_RECOVERY_ENABLED: "true"
-      DAILY_TRANSFER_LIMIT_GIB: "10"
+      MIN_TRANSFER_REMAINING_GIB: "50"
 ```
 
 Recovery applies to new, library-matched single videos grabbed with an explicit matching Arr category. Prowlarr's `*`, omitted categories and older jobs keep manual retry. Repeating the same grab returns the same job ID. A different release or owner cannot reuse a recovery job's ID while it holds the title.
 
 On the first attempt, TwojLimit must explicitly report the selected link unavailable in `files/check`. A conflicting message stops recovery and host fallback. With [host fallback](#preferred-file-hosts-and-fallback) enabled, every attached mirror must also be unavailable. The adapter rechecks library eligibility and confirms that the job has no transfer reservation or partial data. It then moves the job to SABnzbd history as **Failed**, freeing the queue slot and title for a different grab.
 
-Sonarr or Radarr chooses the replacement. Its search settings, blocklist and available releases determine whether it finds one. A replacement through TwojLimitarr uses the same [shared daily budget and reserve](#transfer-limits) as any other grab, including upgrades. Other download clients are outside these limits.
+Sonarr or Radarr chooses the replacement. Its search settings, blocklist and available releases determine whether it finds one. A replacement through TwojLimitarr uses the same [transfer limits](#transfer-limits) as any other grab, including upgrades. Other download clients are outside these limits.
 
 For one hour, searches and RSS hide rejected links and the queue rejects old tickets containing them. This survives restarts and history removal. Hostname capitalization and default ports make no difference. Paths and signed queries remain distinct. Reported jobs cannot be resumed. Arr can remove a reported failure from history with the download key. This only removes the history entry and requires no file deletion permission.
 
@@ -268,16 +268,16 @@ If there is no match, the adapter applies the configured transfer limits before 
 
 ### Quality upgrades
 
-By default, the adapter only accepts missing items from connected libraries. To replace an existing file, connect [Sonarr](#sonarr-library) or [Radarr](#radarr-library), enable upgrades in its quality profile and set the profile cutoff. Enable only the libraries you want under the adapter's Compose `environment`. This example shares a 10 GiB daily budget across both apps and all other downloads.
+By default, the adapter only accepts missing items from connected libraries. To replace an existing file, connect [Sonarr](#sonarr-library) or [Radarr](#radarr-library), enable upgrades in its quality profile and set the profile cutoff. Enable only the libraries you want under the adapter's Compose `environment`. This example shares a 50 GiB balance reserve across both apps and all other adapter downloads.
 
 ```yaml
     environment:
       SONARR_QUALITY_UPGRADES_ENABLED: "true"
       RADARR_QUALITY_UPGRADES_ENABLED: "true"
-      DAILY_TRANSFER_LIMIT_GIB: "10"
+      MIN_TRANSFER_REMAINING_GIB: "50"
 ```
 
-Recreate the adapter and try an interactive search on a monitored item below cutoff. **Automatic searches and existing RSS feeds can also spend transfer on upgrades.** The [daily limit](#transfer-limits) must use quoted GiB. The optional balance reserve and file size cap still apply. An upgrade can use budget that would otherwise be available for missing titles.
+Recreate the adapter and try an interactive search on a monitored item below cutoff. **Automatic searches and existing RSS feeds can also spend transfer on upgrades.** An upgrade can use transfer that would otherwise be available for missing titles. The [transfer limits](#transfer-limits) and optional file size cap apply to every grab.
 
 Sonarr and Radarr choose releases using their own rules. At grab time and again before a paid request, the adapter asks the library to parse the release title and checks its current quality profile. The release must identify the same movie or single episode and rank above the existing file in an allowed quality tier. Qualities grouped together count as equal. The adapter excludes score-only changes, repacks within one tier, archives, season packs and episodes that share a video file. Search results can include releases that fail these checks.
 
@@ -324,21 +324,22 @@ Allow disk space for the parts and output together. For numbered raw media, the 
 
 ### Transfer limits
 
-Both GiB settings are off by default. Add either or both under the service's `environment` in Compose. Use positive amounts with up to nine decimal places. Remove a setting to disable it.
+Both GiB settings are off by default. Quality upgrades and automatic failure recovery require `MIN_TRANSFER_REMAINING_GIB`, `DAILY_TRANSFER_LIMIT_GIB` or both. A file-size limit alone cannot protect against quoted charges. Use positive amounts with up to nine decimal places.
+
+To keep 50 GiB in reserve without a daily cap, remove `DAILY_TRANSFER_LIMIT_GIB` and `DAILY_TRANSFER_BYTES` from the service's Compose environment, add the following setting and recreate the adapter. Jobs waiting for the removed daily reset are rechecked under the new limits. Manual pauses and balance confirmation waits stay in place.
 
 ```yaml
     environment:
-      DAILY_TRANSFER_LIMIT_GIB: "10"
       MIN_TRANSFER_REMAINING_GIB: "50"
 ```
 
-This example caps daily requests at 10 GiB and aims to keep 50 GiB in reserve. TwojLimitarr checks disk space and TwojLimit's quoted cost before asking for a download. For a nonzero charge, the reserve check reads the current standard balance, assumes the full cost comes from it and leaves an extra 0.01 GiB for rounding. This can pause a download even when Premium or bonus transfer is available. Another client spending at the same time can reduce the balance below the reserve.
+**Without a daily cap, automatic downloads can spend all transfer above the reserve in one day.** TwojLimitarr checks disk space and TwojLimit's quoted cost before asking for a download. For a nonzero charge, the reserve check reads the current standard balance, assumes the full cost comes from it and leaves an extra 0.01 GiB for rounding. This can pause a download even when Premium or bonus transfer is available. Another client spending at the same time can reduce the balance below the reserve.
 
-With `MIN_TRANSFER_REMAINING_GIB` enabled, SQLite stores the confirmed balance, any pending increase and the amount the adapter estimates is still available. Each paid request subtracts its quote before submission. A later reading that reflects the same debit does not subtract it again. If TwojLimit never charges an uncertain request or uses bonus transfer, the estimate can stay below your actual balance.
+With `MIN_TRANSFER_REMAINING_GIB` enabled, the adapter subtracts each quote from its SQLite estimate before submission. A lower provider reading can reduce the estimate immediately. While charges are outstanding, the adapter keeps the previous confirmed balance as the reference for detecting top-ups. It lowers that reference only after two download checks at least 30 seconds apart reflect the full debit, with no new paid request between them. This prevents a single old reading from making the same refill spendable twice.
 
-A job that needs a balance increase pauses automatically. After at least 30 seconds the adapter retries with a fresh quote and balance. It credits only the increase supported by both readings. Jobs covered by the existing estimate can continue. This protects against a single stale reading. Repeated stale readings can still look like a top-up.
+When a reported increase could cover a job, the adapter retries automatically after at least 30 seconds with a fresh quote and balance. It credits only the increase supported by both readings. If the balance rises again, the same job can wait for another check to confirm the rest. Jobs covered by the existing estimate can continue. Repeated stale readings can still look like a top-up.
 
-Choose one daily limit. `DAILY_TRANSFER_LIMIT_GIB` uses quoted charges and Warsaw time. `DAILY_TRANSFER_BYTES` uses advertised file sizes and UTC. Enabling both prevents startup. They keep separate totals, so switching mid-day can leave earlier spending uncounted. The minimum balance setting works with either.
+Daily limits are optional. `DAILY_TRANSFER_LIMIT_GIB` uses quoted charges and Warsaw time. `DAILY_TRANSFER_BYTES` uses advertised file sizes and UTC. Enabling both prevents startup. They keep separate totals, so switching mid-day can leave earlier spending uncounted. The minimum balance setting works with either.
 
 - With `DAILY_TRANSFER_LIMIT_GIB`, a file that fits the daily limit but exceeds today's remaining budget waits until midnight in Europe/Warsaw. Smaller jobs can still run. Manually pausing the waiting job cancels its automatic retry. Exhausting `DAILY_TRANSFER_BYTES` still requires a manual retry.
 - If a file exceeds the entire daily limit, would use the reserve, or cannot be priced reliably, it stays paused. Check the queue message or logs, fix the cause and [retry manually](#troubleshooting).
@@ -346,6 +347,22 @@ Choose one daily limit. `DAILY_TRANSFER_LIMIT_GIB` uses quoted charges and Warsa
 - An interrupted or unsuccessful request may already have consumed transfer. Its quote still counts. Check your TwojLimit account before retrying. A new download request gets a fresh quote. Retrying the same direct link uses the original reservation.
 - Restart recovery works even with limits off. The adapter records each direct request just before sending it. An interruption before that point returns the job to the queue. After that point, the job stays paused for review. Check your account before retrying. A server job can resume polling without requesting another charge.
 - With a daily limit, the adapter waits out the final 30 seconds before the reset so the download request has time to connect. Waiting jobs retry automatically after midnight with a fresh quote.
+
+#### Reconciling the balance
+
+On the first upgrade to v0.15.0, retained paid or unpriced reservations require a one-time settlement check before the reserve allows new paid requests. This applies even if you previously used a reserve. The old records cannot prove which charges have settled. Spending with the reserve disabled can trigger the same check when you enable it again. Free requests and reused server copies do not create a hold.
+
+You may also see `--reconcile-balance` in a queue error if you refill before the adapter confirms a debit, if TwojLimit never bills an uncertain request or if it uses bonus transfer. For example, a 49 GiB charge and a 40 GiB refill between readings can take a reported balance from 100 to 91 GiB. The adapter keeps its 51 GiB estimate because a delayed charge could look the same.
+
+Stop the adapter and other account activity. **Verify in TwojLimit that every previous charge has settled.** If unsure, leave the hold in place. With the reserve enabled, replace `91` below with the current **standard balance in GiB**, excluding bonus and Premium transfer. The argument is the full balance, independent of your reserve setting.
+
+```sh
+docker compose stop twojlimitarr
+docker compose run --rm --no-deps twojlimitarr --reconcile-balance 91 &&
+  docker compose up -d --wait twojlimitarr
+```
+
+The command requires exclusive access to the existing state database and a matching fresh reading from TwojLimit. A match confirms only the amount. It cannot prove settlement. Success resets the estimate and clears pending confirmations without erasing spending history. Only normal service startup recovers interrupted downloads. [Retry affected jobs manually](#troubleshooting) after startup.
 
 ### Transfer API
 
@@ -367,7 +384,9 @@ printf 'X-Api-Key: %s\n' "$ADAPTER_API_KEY" | curl -fsS -H @- http://127.0.0.1:8
 | `failed_attempts` | Each transition from downloading to failed, including failed checks and interrupted direct jobs recovered as failed. Budget waits and manual pauses are excluded. |
 | `bytes_at_limit` | Appears as `true` when either byte counter reaches its maximum of 9,223,372,036,854,775,807. Treat that counter as a lower bound. The reporting cap does not change spending limits. |
 
-`daily_budget` is null when no daily cap is configured. Otherwise it reports `limit_bytes`, `used_bytes`, `remaining_bytes`, `basis` and `resets_at` for the **current** budget day. The basis is `quoted_bytes` for the Warsaw limit or `file_bytes` for the UTC limit. With a minimum reserve, `estimated_balance_bytes` is the last local spending estimate before subtracting `minimum_balance_bytes` and the rounding margin. The estimate is null until a reserve check runs or when that protection is disabled.
+`daily_budget` is null when no daily cap is configured. Otherwise it reports `limit_bytes`, `used_bytes`, `remaining_bytes`, `basis` and `resets_at` for the **current** budget day. The basis is `quoted_bytes` for the Warsaw limit or `file_bytes` for the UTC limit.
+
+With a minimum reserve, `estimated_balance_bytes` is the last local spending estimate before subtracting `minimum_balance_bytes` and the rounding margin. It is null when disabled, uninitialized or awaiting settlement review. `settlement_review_required` is true when prior reservations block all new paid requests under the reserve until you [reconcile the balance](#reconciling-the-balance).
 
 Statistics start with v0.11.0, even with limits off. They survive job removal and follow `RETENTION_DAYS`. Older activity cannot be reconstructed. The current budget still includes earlier reservations in its ledger.
 
@@ -519,7 +538,7 @@ SQLite may need temporary files during a migration. If you use an older Compose 
 
 If startup fails with `disk I/O error (6410)`, check that `/tmp` is writable. The example allows up to 64 MiB. Increase it if your database needs more space.
 
-Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.14.0`, then run:
+Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.15.0`, then run:
 
 ```sh
 docker compose pull
@@ -527,6 +546,8 @@ docker compose up -d --wait
 ```
 
 `latest` follows tested releases. The `main` tag only updates during private development. To follow releases automatically, use `:latest` and configure your container manager to pull and recreate the container when the image changes.
+
+Version 0.15.0 adds a settlement check to schema 8. If you use a reserve, check `settlement_review_required` in the [transfer API](#transfer-api) after upgrading. When true, [reconcile the balance](#reconciling-the-balance) before retrying paid jobs. Version 0.14.0 ignores this check. Verify outstanding charges before rolling back and restore `DAILY_TRANSFER_LIMIT_GIB` if upgrades or automatic recovery are enabled.
 
 Version 0.12.0 upgrades the database to schema 8 at startup, even with season packs disabled. Older adapters cannot safely resume a season job. To roll back, restore the matching pre-upgrade state backup.
 

@@ -201,7 +201,7 @@ func (q *Queue) eligible(ctx context.Context, src Source) error {
 // check pack overlaps under its lock without making network calls.
 func (q *Queue) checkLibrary(ctx context.Context, src *Source) (tvIndex, error) {
 	if src.isUpgrade() {
-		if q.limits.Daily <= 0 || len(src.Parts) != 0 || !videoFile(src.Filename) ||
+		if !q.limits.requiresQuote() || len(src.Parts) != 0 || !videoFile(src.Filename) ||
 			!(src.MovieID > 0 && q.radarrUpgrades || src.SeriesID > 0 && q.sonarrUpgrades) {
 			return nil, errUpgrade
 		}
@@ -350,8 +350,24 @@ func (q *Queue) Add(ctx context.Context, id string, paused bool, category string
 	}
 	return q.store.add(s, paused, category, q.maxQueue, index, q.recoveryTime())
 }
-func (j Job) runnable(now time.Time) bool {
-	return !j.Archived && (j.Status == "Queued" || (j.Status == "Paused" && j.RetryAt > 0 && now.Unix() >= j.RetryAt))
+func (q *Queue) runnable(j Job, now time.Time) bool {
+	if j.Archived {
+		return false
+	}
+	if j.Status != "Paused" || j.RetryAt <= 0 {
+		return j.Status == "Queued"
+	}
+	if now.Unix() >= j.RetryAt {
+		return true
+	}
+	// Recheck the quote under the current limits if its old cap was removed.
+	switch j.Error {
+	case dailyLimitMessage, seasonLimitMessage:
+		return q.limits.Daily == 0
+	case rolloverMessage:
+		return q.limits.Daily == 0 && q.dailyBytes == 0
+	}
+	return false
 }
 
 func (q *Queue) Run(ctx context.Context) {
@@ -371,7 +387,7 @@ func (q *Queue) worker(ctx context.Context) {
 			jobs, e := q.store.Jobs()
 			if e == nil {
 				for _, j := range jobs {
-					if j.runnable(q.now()) && q.Process(ctx, j.ID) {
+					if q.runnable(j, q.now()) && q.Process(ctx, j.ID) {
 						break
 					}
 				}
@@ -400,7 +416,7 @@ func (q *Queue) Process(parent context.Context, id string) bool {
 	}
 	var firstAttempt bool
 	e := q.store.Mutate(id, func(j *Job) error {
-		if !j.runnable(q.now()) {
+		if !q.runnable(*j, q.now()) {
 			return errInterrupted
 		}
 		firstAttempt = j.Started.IsZero() && j.AttemptID == 0 && j.Downloaded == 0 && j.Validator == "" && j.Server == nil

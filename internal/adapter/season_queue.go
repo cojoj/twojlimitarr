@@ -98,7 +98,7 @@ func (q *Queue) seasonBudget(ctx context.Context, id string, s Source, quote Fil
 			return fail("could not check season budget")
 		}
 		if used > q.limits.Daily-cost {
-			return &budgetPause{until: nextMidnight(local).Unix(), message: "season exceeds today's remaining transfer limit"}
+			return &budgetPause{until: nextMidnight(local).Unix(), message: seasonLimitMessage}
 		}
 	}
 	if cost == 0 {

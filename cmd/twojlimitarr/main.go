@@ -40,10 +40,26 @@ func run() error {
 		log.Print(adapter.Version)
 		return nil
 	}
+	if len(os.Args) > 1 && (len(os.Args) != 3 || os.Args[1] != "--reconcile-balance") {
+		return errors.New("expected no arguments, --healthcheck, --version or --reconcile-balance <settled GiB>")
+	}
 	syscall.Umask(0077)
 	c, e := adapter.LoadConfig()
 	if e != nil {
 		return e
+	}
+	provider := adapter.NewTwojLimit(c.Username, c.Password)
+	if len(os.Args) == 3 {
+		if c.Limits.Reserve == 0 {
+			return errors.New("--reconcile-balance requires MIN_TRANSFER_REMAINING_GIB")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		if err := adapter.ReconcileBalance(ctx, c.StatePath, provider, os.Args[2]); err != nil {
+			return err
+		}
+		log.Print("Transfer balance reconciled. Paused downloads can be retried after startup.")
+		return nil
 	}
 	validation := "off"
 	if c.FFprobe != "" {
@@ -64,7 +80,6 @@ func run() error {
 		return fmt.Errorf("could not open state database: %w", e)
 	}
 	defer s.Close()
-	provider := adapter.NewTwojLimit(c.Username, c.Password)
 	provider.DetailedLogs = c.DetailedLogs
 	var catalog adapter.Catalog
 	if c.SonarrURL != "" {

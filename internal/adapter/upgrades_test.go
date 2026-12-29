@@ -25,7 +25,7 @@ func TestUpgradeSettings(t *testing.T) {
 			t.Setenv(app+"_URL", "http://fixture")
 			t.Setenv(app+"_API_KEY", "library-fixture")
 			if _, err := LoadConfig(); err == nil || !strings.Contains(err.Error(), "DAILY_TRANSFER_LIMIT_GIB") {
-				t.Fatal("enabled without a quoted budget", err)
+				t.Fatal("enabled without transfer protection", err)
 			}
 			t.Setenv("DAILY_TRANSFER_LIMIT_GIB", "1")
 			c, err := LoadConfig()

@@ -317,18 +317,33 @@ func (p *TwojLimit) Search(ctx context.Context, q string) ([]SearchRow, error) {
 	}
 	return out, nil
 }
+func validAccountStatus(fields map[string]json.RawMessage) bool {
+	if truth(fields["error"]) {
+		return false
+	}
+	if logged, ok := fields["logged"]; ok && !loggedIn(logged) {
+		return false
+	}
+	var message string
+	if raw, ok := fields["message"]; ok && json.Unmarshal(raw, &message) != nil {
+		return false
+	}
+	message = strings.TrimSpace(message)
+	return message == "" || strings.EqualFold(message, "success")
+}
+
 func (p *TwojLimit) Balance(ctx context.Context) (int64, error) {
 	result, err := p.call(ctx, "account", url.Values{})
 	if err != nil {
 		return 0, err
 	}
-	var account struct {
-		Remaining string `json:"transfer_left_gb"`
-	}
-	if json.Unmarshal(result["account"], &account) != nil {
+	var account map[string]json.RawMessage
+	var remaining string
+	if !validAccountStatus(result) || json.Unmarshal(result["account"], &account) != nil ||
+		!validAccountStatus(account) || json.Unmarshal(account["transfer_left_gb"], &remaining) != nil {
 		return 0, errors.New("invalid TwojLimit account response")
 	}
-	return gibBytes(account.Remaining)
+	return gibBytes(remaining)
 }
 
 var errFileUnavailable = errors.New("TwojLimit file is unavailable")

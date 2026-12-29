@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.15.0
+
+### Balance reserve for upgrades and recovery
+
+Sonarr and Radarr quality upgrades and automatic failure recovery can now use a minimum balance reserve on its own. To keep 50 GiB in reserve without a daily cap, set `MIN_TRANSFER_REMAINING_GIB=50`, remove any `DAILY_TRANSFER_LIMIT_GIB` and `DAILY_TRANSFER_BYTES` entries, and recreate the adapter. Automatic downloads can spend all transfer above the reserve in one day.
+
+Startup adds a settlement check to SQLite. With a reserve enabled, retained paid or unpriced reservations from older versions block new paid requests until you verify settlement and run `--reconcile-balance` with the current standard balance in GiB. The same command can recover a top-up obscured by a debit. See [Reconciling the balance](https://github.com/cojoj/twojlimitarr#reconciling-the-balance).
+
+Conflicting account responses now block paid requests that require a balance check. A single old reading can no longer make a refill spendable twice. Consecutive increases are confirmed in stages. Removing a daily cap rechecks jobs waiting for its reset.
+
+Before rolling back to 0.14.0 with upgrades or recovery enabled, restore a positive `DAILY_TRANSFER_LIMIT_GIB`.
+
 ## 0.14.0
 
 ### Opt-in automatic failure recovery
