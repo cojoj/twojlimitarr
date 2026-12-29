@@ -116,7 +116,19 @@ func (q *Queue) submit(ctx context.Context, id string, src *Source, fresh bool) 
 	if err != nil {
 		return "", nil, err
 	}
-	quote, err := q.provider.Check(ctx, file)
+	j, err := q.store.Job(id)
+	if err != nil {
+		return "", nil, err
+	}
+	var quote FileQuote
+	if j.PendingCopyID != "" {
+		if !q.serverDownloads {
+			return "", nil, fail("server download requires SERVER_DOWNLOADS_ENABLED")
+		}
+		quote.Server = true
+	} else {
+		quote, err = q.provider.Check(ctx, file)
+	}
 	if fresh && errors.Is(err, errFileUnavailable) {
 		if len(src.Mirrors) == 0 && q.failureRecovery {
 			return "", nil, errHostsUnavailable
@@ -140,9 +152,18 @@ func (q *Queue) submit(ctx context.Context, id string, src *Source, fresh bool) 
 	var server *ServerTransfer
 	var staging serverProvider
 	if quote.Server && q.serverDownloads {
-		staging, server, err = q.prepareServer(ctx, file)
+		staging, server, err = q.prepareServer(ctx, file, j.PendingCopyID)
 		if err != nil {
 			return "", nil, err
+		}
+		if server.ID != "" && j.PendingCopyID == "" {
+			// A budget pause or restart must not turn a known copy into a purchase.
+			if err := q.changePartial(ctx, id, func(current *Job) error {
+				current.PendingCopyID = server.ID
+				return nil
+			}); err != nil {
+				return "", nil, err
+			}
 		}
 	}
 	if src.SeasonPack {
@@ -157,6 +178,7 @@ func (q *Queue) submit(ctx context.Context, id string, src *Source, fresh bool) 
 		}
 		return "", server, nil
 	}
+	// A capacity wait automatically retries. Reject unsafe quotes first.
 	charge, err := q.transferCost(quote)
 	if err != nil {
 		return "", nil, err
@@ -166,7 +188,19 @@ func (q *Queue) submit(ctx context.Context, id string, src *Source, fresh bool) 
 			return "", nil, err
 		}
 	}
-
+	if server != nil {
+		// The submission gate covers this check through the durable reservation.
+		jobs, err := q.store.Jobs()
+		if err != nil {
+			return "", nil, fail("could not check server capacity")
+		}
+		q.actionMu.Lock()
+		full := q.serverFullLocked(jobs)
+		q.actionMu.Unlock()
+		if full {
+			return "", nil, &serverBusy{file: file}
+		}
+	}
 	var attempt int64
 	var reservationErr error
 	reserve := func() error {
@@ -349,6 +383,9 @@ func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int
 	if err != nil || j.Status != "Downloading" || j.Archived || j.Server != nil {
 		return 0, errInterrupted
 	}
+	if j.PendingCopyID != "" && (server == nil || server.ID != j.PendingCopyID) {
+		return 0, errInterrupted
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, fail("could not reserve transfer budget")
@@ -391,6 +428,7 @@ func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int
 	if server != nil {
 		// Record intent before the POST even when no spending limits are configured.
 		server.Submitted = now
+		j.PendingCopyID = ""
 		j.Server = server
 	}
 	if err := writeJob(tx, j); err != nil {
@@ -417,6 +455,7 @@ func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int
 			}
 		}
 		if server != nil {
+			j.PendingCopyID = server.ID
 			j.Server = nil
 			if err := writeJob(s.db, j); err != nil {
 				return 0, fail("could not defer server download")

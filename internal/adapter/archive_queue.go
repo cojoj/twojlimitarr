@@ -119,7 +119,7 @@ func (q *Queue) processParts(ctx context.Context, j Job, s Source, folder string
 				return fail("missing completed archive volume")
 			}
 			if s.SeasonPack && s.seasonCosts == nil && j.Server == nil && !j.VolumeVerified {
-				if err = q.checkParts(ctx, &s, i); err != nil {
+				if err = q.checkSeasonPrices(ctx, j, &s); err != nil {
 					return err
 				}
 			}
@@ -145,6 +145,7 @@ func (q *Queue) processParts(ctx context.Context, j Job, s Source, folder string
 			current.VolumeOffset += s.Parts[i].Size
 			current.Downloaded = current.VolumeOffset
 			current.Validator, current.Server, current.AttemptID = "", nil, 0
+			current.PendingCopyID = ""
 			j = *current
 			return nil
 		}); err != nil {
@@ -200,8 +201,7 @@ func (q *Queue) downloadVolume(ctx context.Context, j Job, s *Source, path strin
 	return q.root.Rename(partial, path)
 }
 
-// Season quotes are valid for this attempt only. Recheck each episode
-// before submission, and never persist a provider hash.
+// Recheck each episode before submission and never persist a provider hash.
 func (q *Queue) checkParts(ctx context.Context, s *Source, start int) error {
 	var total int64
 	if s.SeasonPack {

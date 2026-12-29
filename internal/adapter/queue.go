@@ -62,13 +62,19 @@ type Queue struct {
 	submitting      chan struct{}
 	actionMu        sync.Mutex
 	active          map[string]*activeDownload
+	blocked         map[string]*serverBusy
+	readySeq        uint64
 	spaceMu         sync.RWMutex
 	space           map[string]*int64
 }
 
 type activeDownload struct {
-	cancel context.CancelFunc
-	meter  transferMeter
+	cancel    context.CancelFunc
+	meter     transferMeter
+	waiting   bool
+	ready     chan struct{}
+	readySeq  uint64
+	localCopy string
 }
 
 func NewQueue(s *Store, p Provider, c Catalog, dir, ffprobe string, enabled bool) (*Queue, error) {
@@ -86,6 +92,7 @@ func NewQueue(s *Store, p Provider, c Catalog, dir, ffprobe string, enabled bool
 	q := &Queue{store: s, provider: p, catalog: c, directory: dir, enabled: enabled, root: root, client: downloadClient(), now: time.Now}
 	q.workers = 1
 	q.active = make(map[string]*activeDownload)
+	q.blocked = make(map[string]*serverBusy)
 	q.space = make(map[string]*int64)
 	q.submitting = make(chan struct{}, 1)
 	if ffprobe != "" {
@@ -371,8 +378,19 @@ func (q *Queue) runnable(j Job, now time.Time) bool {
 }
 
 func (q *Queue) Run(ctx context.Context) {
+	for q.enabled && !q.restoreSpace() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(queuePollInterval):
+		}
+	}
 	var workers sync.WaitGroup
-	for range q.workers {
+	n := q.workers
+	if q.serverDownloads {
+		n += q.workers
+	}
+	for range n {
 		workers.Go(func() { q.worker(ctx) })
 	}
 	workers.Wait()
@@ -383,9 +401,12 @@ func (q *Queue) worker(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if q.enabled {
+		if q.enabled && q.hasLocalSlot() {
 			jobs, e := q.store.Jobs()
 			if e == nil {
+				if q.serverDownloads {
+					q.prioritizeServerJobs(jobs)
+				}
 				for _, j := range jobs {
 					if q.runnable(j, q.now()) && q.Process(ctx, j.ID) {
 						break
@@ -410,7 +431,7 @@ func (q *Queue) Process(parent context.Context, id string) bool {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	q.actionMu.Lock()
-	if q.active[id] != nil || len(q.active) >= q.workers {
+	if q.blocked[id] != nil || q.active[id] != nil || q.localSlotsLocked() == 0 {
 		q.actionMu.Unlock()
 		return false
 	}
@@ -438,12 +459,12 @@ func (q *Queue) Process(parent context.Context, id string) bool {
 	q.active[id] = active
 	q.actionMu.Unlock()
 	e = q.process(ctx, id, firstAttempt, &active.meter)
-	q.spaceMu.Lock()
-	delete(q.space, id)
-	q.spaceMu.Unlock()
 	q.actionMu.Lock()
 	defer q.actionMu.Unlock()
 	delete(q.active, id)
+	q.wakeReadyLocked()
+	var busy *serverBusy
+	keepSpace := false
 	var failure, outcome string
 	saveErr := q.store.Mutate(id, func(j *Job) error {
 		if j.Status != "Downloading" {
@@ -451,6 +472,12 @@ func (q *Queue) Process(parent context.Context, id string) bool {
 		}
 		if ctx.Err() != nil {
 			return q.store.recoverDownload(j, q.Webhooks != nil)
+		}
+		if errors.As(e, &busy) {
+			j.Status = "Queued"
+			// A capacity wait continues this attempt, including its selected host.
+			keepSpace = j.Volume > 0 || j.Server != nil
+			return nil
 		}
 		var pause *budgetPause
 		if errors.As(e, &pause) {
@@ -477,13 +504,16 @@ func (q *Queue) Process(parent context.Context, id string) bool {
 		}
 		return nil
 	})
+	if !keepSpace || saveErr != nil {
+		q.releaseSpace(id)
+	}
+	if busy != nil && saveErr == nil {
+		q.blocked[id] = busy
+	}
 	if saveErr != nil {
 		log.Printf("job %s could not persist download state", id)
 	} else if outcome != "" {
-		log.Printf("job %s %s", id, outcome)
-		if failure != "" {
-			q.Webhooks.notify(webhookEvent{Event: "download.failed", Message: failure, JobID: id})
-		}
+		q.reportOutcome(id, outcome, failure)
 	}
 	j, err := q.store.Job(id)
 	if err == nil && j.Status == "Deleted" && j.DeleteData {
@@ -491,6 +521,14 @@ func (q *Queue) Process(parent context.Context, id string) bool {
 	}
 	return true
 }
+
+func (q *Queue) reportOutcome(id, outcome, failure string) {
+	log.Printf("job %s %s", id, outcome)
+	if failure != "" {
+		q.Webhooks.notify(webhookEvent{Event: "download.failed", Message: failure, JobID: id})
+	}
+}
+
 func safeDownloadError(e error) string {
 	if errors.Is(e, errTransport) {
 		return "download transport failed after three attempts"
@@ -927,6 +965,9 @@ func (q *Queue) Action(id, action string, deleteData bool) error {
 			if j.Status != "Paused" && j.Status != "Failed" {
 				return errors.New("job cannot be resumed")
 			}
+			if j.Status == "Failed" {
+				j.SeasonCosts = nil
+			}
 			j.Status = "Queued"
 			j.RetryAt = 0
 			j.Error = ""
@@ -939,12 +980,16 @@ func (q *Queue) Action(id, action string, deleteData bool) error {
 		return e
 	}
 	log.Printf("job %s: %s", id, action)
+	delete(q.blocked, id)
 	if active := q.active[id]; active != nil {
 		if action == "delete" || action == "pause" {
 			active.cancel()
 		}
-	} else if action == "delete" && deleteData {
-		return q.removeFiles(id)
+	} else if action == "delete" || action == "pause" {
+		q.releaseSpace(id)
+		if action == "delete" && deleteData {
+			return q.removeFiles(id)
+		}
 	}
 	return nil
 }

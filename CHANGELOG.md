@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.16.0
+
+### Download ready files while TwojLimit prepares others
+
+With `SERVER_DOWNLOADS_ENABLED=true`, pending server copies free their local transfer slots. Direct downloads and finished copies can start while you wait. A server copy that finishes preparation gets priority for the next free slot.
+
+`MAX_CONCURRENT_DOWNLOADS` now limits local transfers and server waits separately. The default allows one of each. Set it to `2` for up to two of each. Paid requests can start sooner, so review your transfer limits before upgrading. Requests are still submitted one at a time.
+
+Capacity waits preserve the chosen host, identified server copies and disk space for partially downloaded sets. A restart keeps recorded charges and episode price ceilings. If a season gets more expensive, check your account before manually retrying the failed pack with new quotes.
+
+No new settings or database migration are required from 0.15.0.
+
 ## 0.15.0
 
 ### Balance reserve for upgrades and recovery

@@ -28,7 +28,7 @@ Copy [compose.yaml](compose.yaml) into an empty directory. The example assumes t
 ```yaml
 services:
   twojlimitarr:
-    image: ghcr.io/cojoj/twojlimitarr:0.15.0
+    image: ghcr.io/cojoj/twojlimitarr:0.16.0
     user: "1000:1000"
     read_only: true
     tmpfs:
@@ -121,7 +121,7 @@ docker run -d \
   -v "$PWD/downloads:/downloads" \
   -p 127.0.0.1:8486:8486 \
   --restart unless-stopped \
-  ghcr.io/cojoj/twojlimitarr:0.15.0
+  ghcr.io/cojoj/twojlimitarr:0.16.0
 ```
 
 ## Parameters
@@ -170,9 +170,11 @@ Two rules keep this working:
 
 ### Concurrent downloads
 
-By default the adapter runs one job at a time. Set `MAX_CONCURRENT_DOWNLOADS: "2"` in the Compose environment and recreate the container to run two jobs at full speed. Each job uses one slot through server preparation, transfer, retries and validation. Pausing or deleting a job frees its slot once the transfer stops. The other job keeps running.
+By default the adapter transfers one file at a time. Set `MAX_CONCURRENT_DOWNLOADS: "2"` in the Compose environment and recreate the container to transfer two files at full speed. Each local slot covers transfer, retries and validation. Pausing or deleting a job frees its slot once the work stops.
 
-The adapter checks available disk space against both jobs' remaining bytes and keeps 1 GiB free. It submits paid requests one at a time and shares [transfer limits](#transfer-limits) across both slots. The minimum balance check keeps track of quoted charges across idle periods and restarts. Provider and file host limits still apply.
+With [server downloads](#server-downloads) enabled, the same number of jobs can wait separately for TwojLimit to prepare files. For example, with two slots, two files can transfer while two more are in preparation. Direct downloads and finished copies can pass jobs waiting for preparation capacity. Once a pending copy is ready it gets priority for the next local slot. Running transfers continue uninterrupted.
+
+The adapter reserves disk space for all active jobs, including those waiting on TwojLimit, and keeps 1 GiB free. Paid requests can start sooner. They still run one at a time and share [transfer limits](#transfer-limits) across all jobs. The minimum balance check tracks quoted charges across idle periods and restarts. Provider and file host limits still apply.
 
 ### Download speed and time remaining
 
@@ -262,7 +264,8 @@ When TwojLimit marks a file for server download (`sdownload=1`), the adapter che
 
 If there is no match, the adapter applies the configured transfer limits before submitting a single server request. Other files use direct downloads. The adapter never automatically switches modes after a failed request.
 
-- While TwojLimit fetches the file, the queue shows **Downloading**. Local progress starts when the server copy is ready. This occupies one download slot. The adapter checks every ten seconds and waits up to two hours. It checks the library again before transferring a matched item.
+- During preparation the queue shows **Downloading** with zero local speed. The adapter checks every ten seconds for up to two hours. If all local slots are busy when the file is ready, the adapter waits for a slot and refreshes the link. It checks the library again before transferring a matched item.
+- When preparation slots are full, jobs that need another slot stay **Queued**. The adapter checks their quotes and watches the regular server listings for their files. Ambiguous matches stop the job for review even if the next listing changes. Once the adapter identifies a copy, it remembers the server ID across restarts. A missing or mismatched copy stops the job and releases its disk reservation.
 - Pausing or removing a job stops local work. TwojLimit can still finish the request and charge your account. The adapter leaves the server copy in your account until you remove it or it expires.
 - Resuming, retrying or restarting a submitted server job only checks the existing request and resumes the local download. If the file expired or the server job failed, inspect your account before removing the job and grabbing it again. A new grab can cost transfer.
 
@@ -291,8 +294,8 @@ A season search can return a single `S01.COMPLETE` result alongside individual e
 
 - The series, season and every episode must be monitored. Sonarr must report 2–32 consecutive episodes starting at 1, all aired and missing. Specials are excluded.
 - TwojLimit must return one video per episode with matching filenames apart from the `S01E01` token, on one host and domain. Different releases, ambiguous duplicates, episode ranges and archives cannot be combined. A search can miss episodes beyond the provider’s 100-row window.
-- One pack occupies one download slot and blocks overlapping episode grabs until removed. The adapter checks every remaining file, the combined quote, free space and configured limits before spending. `MAX_FILE_BYTES` applies to the whole pack. Server-only episodes require `SERVER_DOWNLOADS_ENABLED`. Each new request can consume transfer separately.
-- The adapter rechecks the library, price and budget before each purchase. A price increase, a changed library or an unavailable file can stop a pack after some charges. Check your account before retrying. Completed episodes stay staged and retries recheck outstanding files. Removing a job with data deletes its staged episodes.
+- One pack transfers one episode at a time and blocks overlapping episode grabs until removed. The adapter checks every remaining file, the combined quote, free space and configured limits before spending. `MAX_FILE_BYTES` applies to the whole pack. Server-only episodes require `SERVER_DOWNLOADS_ENABLED`. Each new request can consume transfer separately.
+- The adapter rechecks the library, price and budget before each purchase. A price increase, a changed library or an unavailable file can stop a pack after some charges. Waiting for server capacity and restarting preserve each remaining episode’s price ceiling. Check your account before manually retrying a failed pack, which accepts fresh quotes for the remaining episodes. Completed episodes stay staged. Removing a job with data deletes its staged episodes.
 
 With `FFPROBE_PATH` configured, the adapter checks each episode before requesting another one. If the probe fails, retrying checks the staged file again without a new purchase. Fix a temporary probe problem before retrying. For a corrupt file, review the charges and remove the failed job before selecting a different release.
 
@@ -314,7 +317,7 @@ Set `ARCHIVE_EXTRACTION_ENABLED: "true"` and recreate the adapter. The default i
 - **Multipart releases** can use `.part01.rar`, `.part02.rar` or the older `.rar`, `.r00` convention. Byte-split ZIP, 7z and media files can use numbered suffixes such as `.zip.001`, `.7z.001` or `.mkv.001`. Multi-disk ZIP sets are unsupported. A matching `.z01` or later disk in the same results hides the final `.zip` on that host.
 - **Completeness is inferred.** TwojLimit does not provide a part count in search results. The adapter groups up to 32 volumes from the same host and search response. The base name must match exactly, numbering must be consecutive, and the last volume must be smaller than the preceding equal-size volumes. This can hide valid sets. A standalone `.rar` can still turn out to be the first part of an incomplete set. Numbered raw media has no archive checksum.
 
-One result represents one job and one download slot. The queue reports combined transfer size and progress. Parts download in order, without switching hosts. Before the first transfer the adapter checks later parts for availability, reusable server copies and costs that would exceed the entire daily limit. Each part still needs its own TwojLimit check and may incur a separate charge. A later failure does not refund earlier charges. Daily limits can pause the set between parts. A retry reuses verified volumes. A failed transfer can leave a full-length partial file. Retrying that volume requires a fresh response and may cost transfer.
+One result represents one job. The queue reports combined transfer size and progress. Parts download in order, without switching hosts. Before the first transfer the adapter checks later parts for availability, reusable server copies and costs that would exceed the entire daily limit. Each part still needs its own TwojLimit check and may incur a separate charge. A later failure does not refund earlier charges. Daily limits can pause the set between parts. A retry reuses verified volumes. A failed transfer can leave a full-length partial file. Retrying that volume requires a fresh response and may cost transfer.
 
 The adapter checks episode numbers in member filenames and archive folders, including forms like `S01.E02`. For movies, it checks the inner filename against the release or library when it includes a year. A conflict stops publication. A neutral name such as `video.mkv` inherits the outer release name. These checks cannot identify the contents of a mislabeled video.
 
@@ -440,7 +443,7 @@ Add optional settings to the service environment. File size, queue size and dail
 | Setting | Behavior |
 | --- | --- |
 | `MAX_FILE_BYTES` | Reject larger advertised files, multipart totals and extracted media. |
-| `MAX_CONCURRENT_DOWNLOADS` | Run one job (default) or two jobs concurrently. Other values prevent startup. |
+| `MAX_CONCURRENT_DOWNLOADS` | One local transfer (default) or two. Also sets the separate limit for jobs waiting on TwojLimit. Other values prevent startup. |
 | `MAX_QUEUE_SIZE` | Limit active jobs, including failures waiting for manual retry. Jobs in history do not count. Duplicate grabs reuse the existing job. |
 | `DAILY_TRANSFER_BYTES` | Reserve the full advertised size after the file check and login, just before requesting the download link. The ledger survives restarts and resets at midnight UTC. |
 | `RETENTION_DAYS` | Defaults to 30. Hourly cleanup removes stale, unreferenced sources, archived jobs and expired discovery records. Set to 0 to disable cleanup. |
@@ -538,7 +541,7 @@ SQLite may need temporary files during a migration. If you use an older Compose 
 
 If startup fails with `disk I/O error (6410)`, check that `/tmp` is writable. The example allows up to 64 MiB. Increase it if your database needs more space.
 
-Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.15.0`, then run:
+Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.16.0`, then run:
 
 ```sh
 docker compose pull
@@ -546,6 +549,8 @@ docker compose up -d --wait
 ```
 
 `latest` follows tested releases. The `main` tag only updates during private development. To follow releases automatically, use `:latest` and configure your container manager to pull and recreate the container when the image changes.
+
+Version 0.16.0 automatically separates server preparation from local transfers when `SERVER_DOWNLOADS_ENABLED=true`. Review your [transfer limits](#transfer-limits) before upgrading because more jobs can be active at once. There is no database migration from 0.15.0.
 
 Version 0.15.0 adds a settlement check to schema 8. If you use a reserve, check `settlement_review_required` in the [transfer API](#transfer-api) after upgrading. When true, [reconcile the balance](#reconciling-the-balance) before retrying paid jobs. Version 0.14.0 ignores this check. Verify outstanding charges before rolling back and restore `DAILY_TRANSFER_LIMIT_GIB` if upgrades or automatic recovery are enabled.
 
@@ -569,7 +574,7 @@ To roll back, stop the container, restore the pre-upgrade copy of `state` and st
 
 - Categories: Console, Movies, Audio, PC, TV, XXX, Books and Other, inferred from filenames. Uncertain matches go to Other.
 - Up to 100 results per search, cached for 60 seconds.
-- One download by default, optionally two at a time. The queue survives restarts, and downloads can be paused, resumed and retried. Partial downloads resume when the server supports byte ranges and the stored file validator; otherwise they may restart from the beginning.
+- One local transfer by default, optionally two at a time. The queue survives restarts, and downloads can be paused, resumed and retried. Partial downloads resume when the server supports byte ranges and the stored file validator; otherwise they may restart from the beginning.
 - Audio and Books categories support generic searches; dedicated music/book search APIs and Lidarr/Readarr compatibility are not provided.
 - Optional [archive extraction and multipart downloads](#archive-extraction-and-multipart-downloads) support single-media releases.
 - Meant for private networks. Use HTTPS across untrusted networks. Disable proxy query logging. Client requests can include API keys, and result links carry short-lived credentials.
