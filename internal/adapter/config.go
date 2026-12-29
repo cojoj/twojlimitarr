@@ -178,8 +178,8 @@ func LoadConfig() (Config, error) {
 	if c.FailureRecoveryEnabled, err = flag("ARR_FAILURE_RECOVERY_ENABLED"); err != nil {
 		return c, err
 	}
-	if c.FailureRecoveryEnabled && (c.Limits.Daily == 0 || c.SonarrURL == "" && c.RadarrURL == "") {
-		return c, errors.New("ARR_FAILURE_RECOVERY_ENABLED requires Sonarr or Radarr and DAILY_TRANSFER_LIMIT_GIB")
+	if c.FailureRecoveryEnabled && (!c.Limits.requiresQuote() || c.SonarrURL == "" && c.RadarrURL == "") {
+		return c, errors.New("ARR_FAILURE_RECOVERY_ENABLED requires a connected library and either MIN_TRANSFER_REMAINING_GIB or DAILY_TRANSFER_LIMIT_GIB")
 	}
 	for _, opt := range []struct {
 		app     string
@@ -190,8 +190,8 @@ func LoadConfig() (Config, error) {
 		if *opt.enabled, err = flag(name); err != nil {
 			return c, err
 		}
-		if *opt.enabled && (opt.base == "" || c.Limits.Daily == 0) {
-			return c, fmt.Errorf("%s requires %s configuration and DAILY_TRANSFER_LIMIT_GIB", name, opt.app)
+		if *opt.enabled && (opt.base == "" || !c.Limits.requiresQuote()) {
+			return c, fmt.Errorf("%s requires %s configuration and either MIN_TRANSFER_REMAINING_GIB or DAILY_TRANSFER_LIMIT_GIB", name, opt.app)
 		}
 	}
 	c.RSSEnabled, err = flag("RSS_ENABLED")

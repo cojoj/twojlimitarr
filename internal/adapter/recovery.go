@@ -27,7 +27,7 @@ func (src Source) recoveryID(category string) string {
 }
 
 func (q *Queue) recoveryAllowed(j Job) bool {
-	if !q.enabled || !q.failureRecovery || q.limits.Daily <= 0 || j.RecoverySourceID == "" {
+	if !q.enabled || !q.failureRecovery || !q.limits.requiresQuote() || j.RecoverySourceID == "" {
 		return false
 	}
 	return j.Category == "tv" && q.catalog != nil || j.Category == "movies" && q.radarr != nil

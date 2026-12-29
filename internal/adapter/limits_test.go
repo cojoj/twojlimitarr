@@ -345,6 +345,32 @@ func TestCombinedReservationRollback(t *testing.T) {
 	}
 }
 
+func TestAutomationTransferSettings(t *testing.T) {
+	for _, key := range []string{"TWOJLIMIT_USERNAME", "TWOJLIMIT_PASSWORD", "ADAPTER_API_KEY"} {
+		t.Setenv(key, strings.Repeat("fixture-", 8))
+	}
+	for _, app := range []string{"SONARR", "RADARR"} {
+		t.Setenv(app+"_URL", "http://fixture")
+		t.Setenv(app+"_API_KEY", app+"-fixture")
+	}
+	for _, flag := range []string{"SONARR_QUALITY_UPGRADES_ENABLED", "RADARR_QUALITY_UPGRADES_ENABLED", "ARR_FAILURE_RECOVERY_ENABLED"} {
+		t.Run(flag, func(t *testing.T) {
+			t.Setenv(flag, "true")
+			t.Run("file sizes alone", func(t *testing.T) {
+				t.Setenv("DAILY_TRANSFER_BYTES", "4096")
+				if _, err := LoadConfig(); err == nil || !strings.Contains(err.Error(), flag) || !strings.Contains(err.Error(), "MIN_TRANSFER_REMAINING_GIB") {
+					t.Fatal("expected a quoted transfer protection requirement", err)
+				}
+			})
+			t.Setenv("MIN_TRANSFER_REMAINING_GIB", "50")
+			c, err := LoadConfig()
+			if err != nil || c.Limits != (TransferLimits{Reserve: 50 * gib}) || c.DailyBytes != 0 {
+				t.Fatal("reserve alone should enable automation without daily caps", c.Limits, err)
+			}
+		})
+	}
+}
+
 func TestTransferSettings(t *testing.T) {
 	t.Setenv("TMDB_ACCESS_TOKEN", "")
 	t.Setenv("TMDB_ACCESS_TOKEN_FILE", "")
@@ -406,6 +432,7 @@ func TestTransferMigrationFromSchemaThree(t *testing.T) {
 
 func TestTransferPreflight(t *testing.T) {
 	both := TransferLimits{Daily: gib, Reserve: 5 * gib}
+	reserve := TransferLimits{Reserve: 50 * gib}
 	for _, tc := range []struct {
 		name                string
 		limits              TransferLimits
@@ -416,7 +443,11 @@ func TestTransferPreflight(t *testing.T) {
 		{"disabled", TransferLimits{}, "", "", 0, 1, ""},
 		{"daily only", TransferLimits{Daily: gib}, "1073741824", "", 0, 1, ""},
 		{"one byte over", both, "1073741825", "", 0, 0, "entire daily"},
-		{"reserve only", TransferLimits{Reserve: 5 * gib}, "1073741824", "6.00", 1, 0, "minimum remaining"},
+		{"reserve only", reserve, "1073741824", "51.00", 1, 0, "minimum remaining"},
+		{"reserve large quote", reserve, fmt.Sprint(15 * gib), "65.02", 1, 1, ""},
+		{"reserve missing quote", reserve, "", "100", 0, 0, "valid transfer cost"},
+		{"reserve account offline", reserve, "1", "", 1, 0, "verify"},
+		{"reserve free", reserve, "0", "", 0, 1, ""},
 		{"with margin", both, "1073741824", "6.02", 1, 1, ""},
 		{"invalid balance", both, "1", "NaN", 1, 0, "verify"},
 		{"account offline", both, "1", "", 1, 0, "verify"},

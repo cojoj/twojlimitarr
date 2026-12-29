@@ -30,17 +30,16 @@ type Store struct {
 	recoveries []string
 }
 
-func OpenStore(path string) (*Store, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return nil, err
-	}
+// Maintenance commands share the service lock and schema checks without
+// running migrations or recovering interrupted downloads.
+func openState(path string, create bool) (*Store, int, error) {
 	lockFile, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if err = unix.Flock(int(lockFile.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		lockFile.Close()
-		return nil, errors.New("another adapter owns this state database")
+		return nil, 0, errors.New("another adapter owns this state database")
 	}
 	keepLock := false
 	defer func() {
@@ -48,17 +47,21 @@ func OpenStore(path string) (*Store, error) {
 			lockFile.Close()
 		}
 	}()
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	flags := os.O_RDWR
+	if create {
+		flags |= os.O_CREATE
+	}
+	f, err := os.OpenFile(path, flags, 0600)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	f.Close()
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	db.SetMaxOpenConns(1)
-	fail := func(e error) (*Store, error) { db.Close(); return nil, e }
+	fail := func(e error) (*Store, int, error) { db.Close(); return nil, 0, e }
 	var app, version, count int
 	if err = db.QueryRow("PRAGMA application_id").Scan(&app); err != nil {
 		return fail(err)
@@ -69,10 +72,23 @@ func OpenStore(path string) (*Store, error) {
 	if err = db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table'").Scan(&count); err != nil {
 		return fail(err)
 	}
-	if (count > 0 && app != 1414285127) || version > 8 {
+	if ((!create || count > 0) && app != 1414285127) || version > 8 {
 		return fail(errors.New("state database belongs to another application or schema; use a new Go state path"))
 	}
-	_, err = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA application_id=1414285127; PRAGMA secure_delete=ON;
+	keepLock = true
+	return &Store{db: db, lockFile: lockFile}, version, nil
+}
+
+func OpenStore(path string) (*Store, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return nil, err
+	}
+	s, version, err := openState(path, true)
+	if err != nil {
+		return nil, err
+	}
+	fail := func(e error) (*Store, error) { s.Close(); return nil, e }
+	_, err = s.db.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA application_id=1414285127; PRAGMA secure_delete=ON;
  CREATE TABLE IF NOT EXISTS sources(id TEXT PRIMARY KEY,data TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,episode_key TEXT NOT NULL,status TEXT NOT NULL,archived INTEGER NOT NULL,data TEXT NOT NULL);
  CREATE UNIQUE INDEX IF NOT EXISTS one_episode ON jobs(episode_key) WHERE archived=0;
@@ -81,7 +97,6 @@ func OpenStore(path string) (*Store, error) {
 	if err != nil {
 		return fail(err)
 	}
-	s := &Store{db: db, lockFile: lockFile}
 	jobs, err := s.Jobs()
 	if err != nil {
 		return fail(err)
@@ -102,7 +117,6 @@ func OpenStore(path string) (*Store, error) {
 			s.recoveries = append(s.recoveries, j.ID)
 		}
 	}
-	keepLock = true
 	return s, nil
 }
 func (s *Store) recoverDownload(j *Job, notify bool) error {
@@ -593,10 +607,29 @@ func (s *Store) initSecurity(version int, jobs []Job) error {
  completed_bytes INTEGER NOT NULL, failed INTEGER NOT NULL)`); e != nil {
 		return e
 	}
+	if e = initReserveGuard(tx); e != nil {
+		return e
+	}
 	if e = tx.QueryRow("SELECT secret FROM instance WHERE id=1").Scan(&s.signingKey); e != nil || len(s.signingKey) != 32 {
 		return errors.New("invalid state signing key")
 	}
 	return tx.Commit()
+}
+
+// Legacy ledgers record submissions, not settlement. Seed this once so
+// pruning history cannot clear a hold or resurrect a confirmed charge.
+// Capture each stats upsert even if an older binary runs after rollback.
+func initReserveGuard(tx *sql.Tx) error {
+	_, err := tx.Exec(`CREATE TABLE IF NOT EXISTS reserve_guard(
+ id INTEGER PRIMARY KEY CHECK(id=1), needs_review INTEGER NOT NULL);
+ INSERT INTO reserve_guard(id,needs_review)
+ SELECT 1, EXISTS(SELECT 1 FROM transfer_attempts WHERE bytes>0)
+        OR EXISTS(SELECT 1 FROM transfer_stats WHERE quoted>0 OR unpriced>0)
+ WHERE NOT EXISTS(SELECT 1 FROM reserve_guard);
+ CREATE TRIGGER IF NOT EXISTS track_unsettled_transfer BEFORE INSERT ON transfer_stats
+ WHEN NEW.quoted>0 OR NEW.unpriced>0
+ BEGIN UPDATE reserve_guard SET needs_review=1 WHERE id=1; END`)
+	return err
 }
 
 func reserveUTC(db sqlWriter, now time.Time, size, limit int64) error {

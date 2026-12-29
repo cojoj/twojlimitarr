@@ -104,14 +104,15 @@ type dailyBudget struct {
 }
 
 type transferReport struct {
-	Timezone  string         `json:"timezone"`
-	From      string         `json:"from"`
-	Through   string         `json:"through"`
-	Daily     []transferDay  `json:"daily"`
-	Totals    transferTotals `json:"totals"`
-	Budget    *dailyBudget   `json:"daily_budget"`
-	Reserve   int64          `json:"minimum_balance_bytes"`
-	Estimated *int64         `json:"estimated_balance_bytes"`
+	Timezone       string         `json:"timezone"`
+	From           string         `json:"from"`
+	Through        string         `json:"through"`
+	Daily          []transferDay  `json:"daily"`
+	Totals         transferTotals `json:"totals"`
+	Budget         *dailyBudget   `json:"daily_budget"`
+	Reserve        int64          `json:"minimum_balance_bytes"`
+	Estimated      *int64         `json:"estimated_balance_bytes"`
+	ReviewRequired bool           `json:"settlement_review_required"`
 }
 
 func (q *Queue) transferReport(ctx context.Context, days int) (transferReport, error) {
@@ -158,7 +159,8 @@ func (q *Queue) transferReport(ctx context.Context, days int) (transferReport, e
 	// Read the actual spending ledgers, including pre-upgrade reservations.
 	report.Reserve = q.limits.Reserve
 	if report.Reserve > 0 {
-		if err := tx.QueryRowContext(ctx, "SELECT available FROM transfer_balance WHERE id=1").Scan(&report.Estimated); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT needs_review, CASE WHEN NOT needs_review THEN available END
+			FROM transfer_balance JOIN reserve_guard USING(id) WHERE id=1`).Scan(&report.ReviewRequired, &report.Estimated); err != nil {
 			return report, err
 		}
 	}

@@ -149,7 +149,7 @@ func (q *Queue) progress(jobs []Job) queueProgress {
 	}
 	now := q.now()
 	for _, j := range jobs {
-		if !j.runnable(now) {
+		if !q.runnable(j, now) {
 			continue
 		}
 		next := &workers[0]

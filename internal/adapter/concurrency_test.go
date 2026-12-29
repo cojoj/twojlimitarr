@@ -192,7 +192,7 @@ func TestConcurrentHTTPBalance(t *testing.T) {
 			name := path.Base(r.FormValue("url"))
 			fmt.Fprintf(w, `{"file":{"filename":%q,"hash":%q,"chargeuser":%d}}`, name, name, 35*gib)
 		case "/account":
-			fmt.Fprint(w, `{"account":{"transfer_left_gb":"100"}}`)
+			fmt.Fprint(w, `{"account":{"transfer_left_gb":"125"}}`)
 		case "/files/download":
 			charges.Add(1)
 			fmt.Fprintf(w, `{"file":{"url":"https://direct.twojlimit.pl/media/%s"}}`, r.FormValue("hash"))
@@ -217,7 +217,7 @@ func TestConcurrentHTTPBalance(t *testing.T) {
 	q := a.Queue
 	q.provider = p
 	a.Config.MaxConcurrentDownloads = 2
-	a.Config.Limits.Reserve = gib
+	a.Config.Limits.Reserve = 50 * gib
 	a = NewApp(a.Config, a.Store, p, nil, q)
 	q.client.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
 		local := req.Clone(req.Context())
@@ -403,8 +403,12 @@ func TestConcurrentBalanceBetweenPolls(t *testing.T) {
 		if !strings.Contains(job(t, a, last).Error, "minimum remaining") || p.resolves.Load() != 2 {
 			t.Fatal("idle workers released outstanding charges")
 		}
-		// The provider catches up, then the user adds 20 GiB.
-		for _, balance := range []int64{30 * gib, 50 * gib} {
+		// Confirm that both charges posted before the user adds 20 GiB.
+		for i, balance := range []int64{30 * gib, 30 * gib, 50 * gib} {
+			if i == 1 {
+				reopenStore(t, a)
+				time.Sleep(30 * time.Second)
+			}
 			provider.balance = balance
 			if err := q.Action(last, "retry", false); err != nil {
 				t.Fatal(err)
@@ -440,6 +444,14 @@ func TestConcurrentStaleBalanceRebound(t *testing.T) {
 	var waiting string
 	for i, reading := range []int64{100 * gib, 65 * gib, 100 * gib} {
 		provider.balance = reading
+		if i == 1 {
+			// Establish the first debit before the next submission. The
+			// later 100 GiB rebound must still wait for confirmation.
+			if err := q.checkBalance(t.Context(), provider.charge); err != nil {
+				t.Fatal(err)
+			}
+			now = now.Add(31 * time.Second)
+		}
 		waiting = addProgressJob(t, a, p.rows[i], int64(len(testData)), "movies", false)
 		q.Process(t.Context(), waiting)
 	}

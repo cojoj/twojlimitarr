@@ -15,6 +15,11 @@ type TransferLimits struct {
 	Daily, Reserve int64
 }
 
+// Both GiB settings require a provider quote. A file-size cap alone does not.
+func (l TransferLimits) requiresQuote() bool {
+	return l.Daily > 0 || l.Reserve > 0
+}
+
 const gib = 1 << 30
 
 // Keep the decimal conversion exact to the byte, rounding down.
@@ -63,7 +68,12 @@ type budgetPause struct {
 
 func (p *budgetPause) Error() string { return p.message }
 
-const rolloverMessage = "waiting for the next budget day before requesting a download"
+// These messages identify automatic waits persisted by earlier versions.
+const (
+	rolloverMessage    = "waiting for the next budget day before requesting a download"
+	dailyLimitMessage  = "daily transfer limit reached; retrying at midnight in Warsaw"
+	seasonLimitMessage = "season exceeds today's remaining transfer limit"
+)
 
 func nextMidnight(local time.Time) time.Time {
 	return time.Date(local.Year(), local.Month(), local.Day()+1, 0, 0, 0, 0, local.Location())
@@ -86,7 +96,7 @@ func (q *Queue) resolve(ctx context.Context, id string, src *Source, fresh bool)
 }
 
 func (q *Queue) transferCost(quote FileQuote) (int64, error) {
-	if q.limits == (TransferLimits{}) {
+	if !q.limits.requiresQuote() {
 		return 0, nil
 	}
 	if quote.Charge == nil || *quote.Charge < 0 {
@@ -201,9 +211,65 @@ func (q *Queue) submit(ctx context.Context, id string, src *Source, fresh bool) 
 	return raw, server, nil
 }
 
+// ReconcileBalance holds the same exclusive lock as the service. Only the
+// operator can distinguish a settled top-up from a delayed debit.
+func ReconcileBalance(ctx context.Context, path string, provider Provider, settledGiB string) error {
+	expected, err := gibBytes(settledGiB)
+	if err != nil {
+		return errors.New("expected the settled standard balance in GiB")
+	}
+	if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		return errors.New("reconciliation requires an existing state database")
+	}
+	s, version, err := openState(path, false)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	if version < 8 {
+		return errors.New("start the adapter once to upgrade the state database before reconciling")
+	}
+	reading, err := provider.Balance(ctx)
+	if err != nil || reading != expected {
+		return errors.New("could not confirm the supplied standard balance with TwojLimit")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := initReserveGuard(tx); err != nil {
+		return err
+	}
+	var updated int
+	if err := tx.QueryRowContext(ctx, `UPDATE transfer_balance SET reported=?1, available=?1,
+		pending=0, confirm_at=0 WHERE id=1 RETURNING id`, reading).Scan(&updated); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE reserve_guard SET needs_review=0 WHERE id=1"); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func balanceConfirmationAt(now time.Time) int64 {
+	// Round up because RetryAt has whole-second precision.
+	deadline := now.Add(30 * time.Second)
+	if deadline.Nanosecond() != 0 {
+		return deadline.Unix() + 1
+	}
+	return deadline.Unix()
+}
+
 // The submission gate protects the entire read, reconciliation and reservation.
-// Only a second, separated reading may raise the spending estimate.
 func (q *Queue) checkBalance(ctx context.Context, charge int64) error {
+	var review bool
+	if err := q.store.db.QueryRowContext(ctx, "SELECT needs_review FROM reserve_guard WHERE id=1").Scan(&review); err != nil {
+		return fail("could not check prior transfer reservations")
+	}
+	if review {
+		return fail("prior transfers need settlement confirmation; verify charges and run --reconcile-balance")
+	}
 	reading, err := q.Webhooks.readBalance(ctx, q.provider)
 	if err != nil {
 		return fail("could not verify TwojLimit transfer balance")
@@ -214,24 +280,39 @@ func (q *Queue) checkBalance(ctx context.Context, charge int64) error {
 	if err != nil {
 		return fail("could not reconcile TwojLimit transfer balance")
 	}
-	if reading <= reported {
-		// The estimate already includes our own submitted charges.
-		reported, available = reading, min(available, reading)
-		pending, confirmAt = 0, 0
-	} else {
+	switch {
+	case reading > reported:
 		now := q.now()
-		if pending == 0 {
-			pending, confirmAt = reading, now.Add(30*time.Second).Unix()
-			if now.Nanosecond() != 0 {
-				confirmAt++ // RetryAt has whole-second precision.
-			}
-		}
-		pending = min(pending, reading)
-		if now.Unix() >= confirmAt {
+		if pending > reported && now.Unix() >= confirmAt {
+			pending = min(pending, reading)
 			available += pending - reported
 			reported = pending
 			pending, confirmAt = 0, 0
 		}
+		// A second refill may already be visible when the first is confirmed.
+		if reading > reported {
+			if pending == 0 {
+				pending, confirmAt = reading, balanceConfirmationAt(now)
+			} else {
+				pending = min(pending, reading)
+			}
+		}
+	case reported == available:
+		reported, available = reading, reading
+		pending, confirmAt = 0, 0
+	case reading <= available:
+		// A single stale low must not turn a rebound into a second refill.
+		// A deadline with no pending increase confirms the debit instead.
+		now := q.now()
+		available = reading
+		if pending != 0 || confirmAt == 0 {
+			pending, confirmAt = 0, balanceConfirmationAt(now)
+		} else if now.Unix() >= confirmAt {
+			reported, confirmAt = reading, 0
+		}
+	default:
+		// A partial debit cannot establish a new baseline for top-ups.
+		pending, confirmAt = 0, 0
 	}
 	_, err = q.store.db.ExecContext(ctx, `UPDATE transfer_balance SET reported=?,available=?,pending=?,confirm_at=? WHERE id=1`,
 		reported, available, pending, confirmAt)
@@ -246,8 +327,11 @@ func (q *Queue) checkBalance(ctx context.Context, charge int64) error {
 	if covers(available) {
 		return nil
 	}
-	if pending > reported && covers(available+(pending-reported)) {
+	if pending > reported && covers(available+(reading-reported)) {
 		return &budgetPause{until: confirmAt, message: "waiting to confirm an increase in TwojLimit transfer balance"}
+	}
+	if available < reported && covers(reading) {
+		return fail("minimum remaining transfer protected by outstanding reservations; verify charges and run --reconcile-balance")
 	}
 	return fail("download would breach the minimum remaining transfer")
 }
@@ -287,7 +371,7 @@ func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int
 	}
 	// Record direct submissions even without GiB limits. A zero-byte entry
 	// protects restart recovery without adding unpriced spending to the budget.
-	if server == nil || (server.ID == "" && q.limits != (TransferLimits{})) {
+	if server == nil || (server.ID == "" && q.limits.requiresQuote()) {
 		j.AttemptID, err = reserveTransfer(tx, id, charge, q.limits.Daily, now)
 		if err != nil {
 			return 0, err
@@ -297,7 +381,10 @@ func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int
 	project := q.limits.Reserve > 0 && charge > 0
 	if project {
 		var remaining int64
-		if err := tx.QueryRow("UPDATE transfer_balance SET available=available-? WHERE id=1 RETURNING available", charge).Scan(&remaining); err != nil {
+		// A reading taken before this charge cannot confirm its settlement.
+		if err := tx.QueryRow(`UPDATE transfer_balance SET available=available-?,
+			confirm_at=CASE WHEN pending=0 THEN 0 ELSE confirm_at END
+			WHERE id=1 RETURNING available`, charge).Scan(&remaining); err != nil {
 			return 0, fail("could not reserve transfer balance")
 		}
 	}
@@ -311,6 +398,12 @@ func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int
 	}
 	if err := reservationStats(server, quoted).record(tx, now); err != nil {
 		return 0, fail("could not record transfer statistics")
+	}
+	// Clear the stats trigger's hold only for a charge deducted in this transaction.
+	if project {
+		if _, err := tx.Exec("UPDATE reserve_guard SET needs_review=0 WHERE id=1"); err != nil {
+			return 0, fail("could not record transfer balance")
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, fail("could not commit transfer reservation")
@@ -351,7 +444,7 @@ func reserveTransfer(db sqlWriter, id string, charge, daily int64, now time.Time
 		return 0, err
 	}
 	if count == 0 {
-		return 0, &budgetPause{until: nextMidnight(local).Unix(), message: "daily transfer limit reached; retrying at midnight in Warsaw"}
+		return 0, &budgetPause{until: nextMidnight(local).Unix(), message: dailyLimitMessage}
 	}
 	return result.LastInsertId()
 }
