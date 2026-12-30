@@ -129,30 +129,54 @@ func (q *Queue) submit(ctx context.Context, id string, src *Source, fresh bool) 
 	} else {
 		quote, err = q.provider.Check(ctx, file)
 	}
-	if fresh && errors.Is(err, errFileUnavailable) {
-		if len(src.Mirrors) == 0 && q.failureRecovery {
-			return "", nil, errHostsUnavailable
+	offline := errors.Is(err, errFileUnavailable)
+	var staging serverProvider
+	var server *ServerTransfer
+	switch {
+	case j.MirrorLookup != nil:
+		if !q.hostFallback || !q.serverDownloads {
+			return "", nil, fail("unfinished mirror check requires host fallback and server downloads")
 		}
-		if len(src.Mirrors) > 0 && q.hostFallback {
-			file, quote, err = q.checkMirrors(ctx, id, *src)
-			if errors.Is(err, errFileUnavailable) {
-				return "", nil, errHostsUnavailable
+		if err != nil && !offline {
+			// A failed initial quote keeps the original host on manual retry.
+			// Never discard an outstanding listing check from a prior attempt.
+			if fresh {
+				if _, pinErr := q.pinHost(ctx, id, *src, *src, ""); pinErr != nil {
+					return "", nil, pinErr
+				}
 			}
-			if err == nil {
-				*src = file
-			}
+			return "", nil, fail("TwojLimit could not check selected download")
 		}
-	}
-	if err != nil {
+		quote, staging, server, err = q.selectMirror(ctx, j, src, quote, offline)
+		if err != nil {
+			return "", nil, err
+		}
+		file = *src
+	case fresh && offline && len(src.Mirrors) == 0 && q.failureRecovery:
+		return "", nil, errHostsUnavailable
+	case fresh && offline && q.hostFallback && len(src.Mirrors) > 0 && len(src.Parts) == 0:
+		file, quote, err = q.checkMirrors(ctx, *src)
+		if err != nil {
+			return "", nil, err
+		}
+		file, err = q.pinHost(ctx, id, *src, file, "")
+		if err != nil {
+			return "", nil, err
+		}
+		*src = file
+	case err != nil:
 		return "", nil, fail("TwojLimit could not check selected download")
 	}
 	if len(src.Parts) > 0 && quote.Server && !q.serverDownloads {
 		return "", nil, fail("archive volume requires server downloads")
 	}
-	var server *ServerTransfer
-	var staging serverProvider
-	if quote.Server && q.serverDownloads {
-		staging, server, err = q.prepareServer(ctx, file, j.PendingCopyID)
+	if server == nil && quote.Server && q.serverDownloads {
+		var files []serverFile
+		staging, files, err = q.listServerFiles(ctx)
+		if err != nil {
+			return "", nil, err
+		}
+		server, err = serverTransferFor(files, file, j.PendingCopyID)
 		if err != nil {
 			return "", nil, err
 		}
@@ -172,11 +196,7 @@ func (q *Queue) submit(ctx context.Context, id string, src *Source, fresh bool) 
 		}
 	}
 	if server != nil && server.ID != "" {
-		// A stored copy needs no new charge, but still counts against a local byte cap.
-		if _, err := q.reserveDownload(ctx, id, file.Size, 0, server, nil); err != nil {
-			return "", nil, err
-		}
-		return "", server, nil
+		return q.reuseCopy(ctx, id, file.Size, server)
 	}
 	// A capacity wait automatically retries. Reject unsafe quotes first.
 	charge, err := q.transferCost(quote)
@@ -243,6 +263,14 @@ func (q *Queue) submit(ctx context.Context, id string, src *Source, fresh bool) 
 		}
 	}
 	return raw, server, nil
+}
+
+// A stored copy needs no new charge, but still counts against a local byte cap.
+func (q *Queue) reuseCopy(ctx context.Context, id string, size int64, server *ServerTransfer) (string, *ServerTransfer, error) {
+	if _, err := q.reserveDownload(ctx, id, size, 0, server, nil); err != nil {
+		return "", nil, err
+	}
+	return "", server, nil
 }
 
 // ReconcileBalance holds the same exclusive lock as the service. Only the
@@ -380,7 +408,7 @@ func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	j, err := s.Job(id)
-	if err != nil || j.Status != "Downloading" || j.Archived || j.Server != nil {
+	if err != nil || j.Status != "Downloading" || j.Archived || j.Server != nil || j.MirrorLookup != nil {
 		return 0, errInterrupted
 	}
 	if j.PendingCopyID != "" && (server == nil || server.ID != j.PendingCopyID) {

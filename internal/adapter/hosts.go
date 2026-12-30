@@ -166,36 +166,49 @@ func (a *App) hostResults(rows []Source) ([]Source, error) {
 	return out, nil
 }
 
-func (q *Queue) checkMirrors(ctx context.Context, id string, src Source) (Source, FileQuote, error) {
-	for i, m := range src.Mirrors {
+func (s Source) withMirror(i int) Source {
+	primary := s.primary()
+	s.URL, s.Host = s.Mirrors[i].URL, s.Mirrors[i].Host
+	s.Mirrors = slices.Clone(s.Mirrors)
+	s.Mirrors[i] = primary
+	return s
+}
+
+// Keep the full mirror group for duplicate detection. Store the winning
+// source and any known server ID together before accounting or polling.
+func (q *Queue) pinHost(ctx context.Context, id string, src, next Source, copyID string) (Source, error) {
+	if next.URL != src.URL {
+		var err error
+		next, err = q.store.SaveSource(next)
+		if err != nil {
+			return Source{}, err
+		}
+	}
+	err := q.changePartial(ctx, id, func(j *Job) error {
+		if j.SourceID != src.ID || j.PendingCopyID != "" || j.Server != nil {
+			return errInterrupted
+		}
+		j.SourceID, j.EpisodeKey, j.PendingCopyID = next.ID, next.Key(), copyID
+		j.MirrorLookup = nil
+		return nil
+	})
+	return next, err
+}
+
+func (q *Queue) checkMirrors(ctx context.Context, src Source) (Source, FileQuote, error) {
+	for i := range src.Mirrors {
 		if err := ctx.Err(); err != nil {
 			return Source{}, FileQuote{}, err
 		}
-		next := src
-		next.URL, next.Host = m.URL, m.Host
-		next.Mirrors = slices.Clone(src.Mirrors)
-		next.Mirrors[i] = src.primary()
+		next := src.withMirror(i)
 		quote, err := q.provider.Check(ctx, next)
 		if errors.Is(err, errFileUnavailable) {
 			continue
 		}
 		if err != nil {
-			return Source{}, FileQuote{}, err
+			return Source{}, FileQuote{}, fail("TwojLimit could not check selected download")
 		}
-		// Pin the winning URL before any reservation. Server polling, retries
-		// and duplicate admission must agree even after a restart.
-		next, err = q.store.SaveSource(next)
-		if err != nil {
-			return Source{}, FileQuote{}, err
-		}
-		err = q.store.Mutate(id, func(j *Job) error {
-			if j.Status != "Downloading" || j.Archived || j.SourceID != src.ID || ctx.Err() != nil {
-				return errInterrupted
-			}
-			j.SourceID, j.EpisodeKey = next.ID, next.Key()
-			return nil
-		})
-		return next, quote, err
+		return next, quote, nil
 	}
-	return Source{}, FileQuote{}, errFileUnavailable
+	return Source{}, FileQuote{}, errHostsUnavailable
 }
