@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.21.0
+
+### Review mixed MKV/MP4 season packs and finale markers
+
+Enable `SEASON_PACK_VARIANTS_ENABLED=true` alongside `SEASON_PACKS_ENABLED=true` to find a single release split across MKV and MP4 files or marked `Finał` or `Finale` on its last episode. Sonarr must recognize the complete season and each file individually. With this option on, the adapter checks for conflicting episode numbers across both containers before offering even a standard pack. It excludes split files, samples, trailers and subtitle markers from grouping.
+
+Each variant starts paused. Inspect the original filenames and maximum transfer in the queue, then approve one job with its current `review_revision` in an admin POST. Downloads require a minimum reserve or daily GiB limit. Per-episode price ceilings survive restarts and failed attempts. Failures and interrupted direct purchases require fresh approval. Sonarr checks every filename again before the adapter publishes the completed season.
+
+Off by default. No database migration from 0.20.0. Finish or remove pending variants and discard their tickets before rolling back, as older versions cannot enforce approval.
+
 ## 0.20.0
 
 ### Review episodes released under a different number

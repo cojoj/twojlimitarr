@@ -28,7 +28,7 @@ Copy [compose.yaml](compose.yaml) into an empty directory. The example assumes t
 ```yaml
 services:
   twojlimitarr:
-    image: ghcr.io/cojoj/twojlimitarr:0.20.0
+    image: ghcr.io/cojoj/twojlimitarr:0.21.0
     user: "1000:1000"
     read_only: true
     tmpfs:
@@ -121,7 +121,7 @@ docker run -d \
   -v "$PWD/downloads:/downloads" \
   -p 127.0.0.1:8486:8486 \
   --restart unless-stopped \
-  ghcr.io/cojoj/twojlimitarr:0.20.0
+  ghcr.io/cojoj/twojlimitarr:0.21.0
 ```
 
 ## Parameters
@@ -199,6 +199,7 @@ For API clients, `/api?mode=queue&output=json` returns a display string in `queu
 | `SONARR_EPISODE_NUMBER_CORRECTION_ENABLED` | Offer [numbering corrections](#sonarr-episode-numbering-correction) for manual approval. Requires episode title matching. Off by default. |
 | `TVMAZE_SEASON_TITLES_ENABLED` | Look up [original series names and season titles on TVmaze](#tvmaze-season-titles) for Sonarr searches. Off by default. |
 | `SEASON_PACKS_ENABLED` | Offer [Sonarr season packs](#sonarr-season-packs) for fully missing seasons. Requires Sonarr. Off by default. |
+| `SEASON_PACK_VARIANTS_ENABLED` | Offer [mixed MKV/MP4 packs and finale markers](#reviewed-season-packs) for manual approval. Requires season packs and a reserve or daily GiB limit for downloads. Off by default. |
 | `ARCHIVE_EXTRACTION_ENABLED` | [Extract archives and group multipart downloads](#archive-extraction-and-multipart-downloads). Off by default. |
 | `SERVER_DOWNLOADS_ENABLED` | Allow TwojLimit to store a temporary copy for files flagged for [server download](#server-downloads). Off by default. |
 | `DAILY_TRANSFER_LIMIT_GIB` | Limit the total transfer requested by this adapter per Warsaw calendar day. |
@@ -343,9 +344,9 @@ Set `SEASON_PACKS_ENABLED: "true"` alongside `SONARR_URL` and `SONARR_API_KEY`, 
 A season search can return a single `S01.COMPLETE` result alongside individual episodes. Sonarr chooses the release according to its quality rules. Single-episode searches and RSS continue to return individual episodes.
 
 - The series, season and every episode must be monitored. Sonarr must report 2–32 consecutive episodes starting at 1, all aired and missing. Specials are excluded.
-- TwojLimit must return one video per episode with matching filenames apart from the `S01E01` token, on one host and domain. Different releases, ambiguous duplicates, episode ranges and archives cannot be combined. A search can miss episodes beyond the provider’s 100-row window.
+- Standard packs require one video per episode with matching filenames apart from the `S01E01` token, on one host and domain. Different releases, ambiguous duplicates, episode ranges and archives cannot be combined. A search can miss episodes beyond the provider’s 100-row window.
 - One pack transfers one episode at a time and blocks overlapping episode grabs until removed. The adapter checks every remaining file, the combined quote, free space and configured limits before spending. `MAX_FILE_BYTES` applies to the whole pack. Server-only episodes require `SERVER_DOWNLOADS_ENABLED`. Each new request can consume transfer separately.
-- The adapter rechecks the library, price and budget before each purchase. A price increase, a changed library or an unavailable file can stop a pack after some charges. Waiting for server capacity and restarting preserve each remaining episode’s price ceiling. Check your account before manually retrying a failed pack, which accepts fresh quotes for the remaining episodes. Completed episodes stay staged. Removing a job with data deletes its staged episodes.
+- The adapter rechecks the library, price and budget before each purchase. A price increase, a changed library or an unavailable file can stop a pack after some charges. Waiting for server capacity and restarting preserve each remaining episode’s price ceiling. Check your account before manually retrying a failed standard pack, which accepts fresh quotes for the remaining episodes. Completed episodes stay staged. Removing a job with data deletes its staged episodes.
 
 With `FFPROBE_PATH` configured, the adapter checks each episode before requesting another one. If the probe fails, retrying checks the staged file again without a new purchase. Fix a temporary probe problem before retrying. For a corrupt file, review the charges and remove the failed job before selecting a different release.
 
@@ -355,9 +356,31 @@ When Sonarr adds an alias that makes two queued jobs overlap, remove the redunda
 
 If you remove and re-add a series in Sonarr, the adapter uses its TVDB ID to keep blocking duplicate grabs. Review any staged episodes and charges before removing the old job and starting a new one. Older tickets without a TVDB ID rely on matching titles and aliases.
 
-If the staging folder contains unexpected files, the adapter stops before requesting another download on retry. Inspect the hidden `.<job ID>.season` folder in the download category and move unrelated files elsewhere before retrying. Leave staged episodes and the current `.part` file in place.
+If the staging folder contains unexpected files, the adapter stops before requesting another download on retry. Inspect the hidden `.<job ID>.season` folder in the download category and move unrelated files elsewhere before retrying. Reviewed variants use `.pack-<letters>.season` so Sonarr cannot mistake digits in the folder name for an episode number. Leave staged episodes and the current `.part` file in place.
 
 After validation, the adapter publishes the complete directory in one rename. Sonarr imports the individual filenames through its usual download client. Archive extraction is independent of season packs.
+
+### Reviewed season packs
+
+Set `SEASON_PACK_VARIANTS_ENABLED: "true"` alongside `SEASON_PACKS_ENABLED: "true"` and recreate the adapter. Downloads require `MIN_TRANSFER_REMAINING_GIB` or `DAILY_TRANSFER_LIMIT_GIB`. The usual season eligibility checks still apply. Leaving the option off preserves standard pack behavior.
+
+A season search can now group MKV and MP4 files from the same release, or accept `Finał` or `Finale` immediately after the last episode number. Both variations can occur together. The original filenames stay intact. For example, `Example.S01E01.PL.720p.WEB-DL-GRP.mkv` and `Example.S01E02.Finał.PL.720p.WEB-DL-GRP.mp4` can form a two-episode pack.
+
+- With the option on, an out-of-range episode or a premature finale marker disqualifies the same release on that host and domain across MKV and MP4, including standard packs. The adapter excludes files with split, sample, trailer or subtitle markers such as `CD1`, `DISC2`, `MultiSubs.PL` and `PL.HardSubs` after the episode number. Individual search results remain available.
+- A valid standard pack takes precedence and keeps its usual approval rules. For a variant, if both containers exist for one episode, the smaller file wins, with MKV preferred on a tie. Multiple candidates in the same container disqualify that variant.
+- Sonarr must recognize the whole season and each individual episode, with the same release group, allowed quality, revision and explicit Polish or English language tags. Each result must meet the profile's minimum custom format score. Filenames cannot verify actual audio. TVmaze titles, numbering corrections, upgrades and RSS are excluded from this option.
+- **Every variant starts paused.** The adapter checks transfer quotes at grab time. Inspect the ordered `season_files` and remaining `max_transfer_bytes` in the queue. Use the same entry's `nzo_id` and `review_revision` in the admin POST, or remove the job. Each revision can be approved once. A normal resume, retry or download key cannot approve it.
+
+```sh
+curl -H "X-Api-Key: $ADAPTER_API_KEY" 'http://127.0.0.1:8486/api?mode=queue&output=json'
+curl -X POST -H "X-Api-Key: $ADAPTER_API_KEY" 'http://127.0.0.1:8486/api?mode=queue&name=approve&value=<job-id>&review_revision=<revision>'
+```
+
+Approval covers the selected files and their individual price ceilings. The adapter rechecks remaining files before starting, checks the current episode and season before each purchase, and verifies all filenames again before publication. If a restart interrupts recording completion after the directory rename, the adapter repeats that verification before reporting completion to Sonarr. A changed mapping leaves the files in place. Restore the mapping and approve the new review to finish without buying them again.
+
+The queue's `max_transfer_bytes` estimates the most a new approval can spend. It excludes completed episodes, downloaded files awaiting validation and server jobs that only need polling. The individual ceilings stay visible in `season_files`. An interrupted direct download still counts toward the estimate because it can require another purchase.
+
+After a failure or a pause during an unfinished direct purchase, check TwojLimit for charges and read the queue again. Approving the new revision may pay for the interrupted episode a second time. A submitted server job resumes polling without a new purchase. Approval cannot raise a price ceiling. If a higher price persists, review staged files and charges before removing the job and grabbing a fresh result. Disabling the option blocks further purchases for pending variants.
 
 ### Archive extraction and multipart downloads
 
@@ -572,7 +595,7 @@ Start with `docker compose logs twojlimitarr` (or `docker logs twojlimitarr` for
 | Search fails | Check the error category and temporarily enable detailed logging if needed. After a rejected login, TwojLimitarr waits 15 minutes before trying again. |
 | Grab is rejected | Check that `DOWNLOADS_ENABLED` is `true` and search again. For library matches, verify that Sonarr or Radarr is reachable, the item is monitored and it is missing or eligible for a [quality upgrade](#quality-upgrades). |
 | TwojLimit requires a server download (error 1001) | Review [server downloads](#server-downloads), enable `SERVER_DOWNLOADS_ENABLED` and recreate the container. Check the original attempt in your account before retrying. |
-| Download shows as paused | Check the log for the job ID and reason. A [daily budget wait](#transfer-limits) retries at midnight in Warsaw. A pending balance increase is checked again after 30 seconds. Use the dedicated approval command for [numbering corrections](#sonarr-episode-numbering-correction). Review any [TVmaze title](#tvmaze-season-titles) awaiting approval before resuming it. For other pauses, fix the cause and retry with the command below. |
+| Download shows as paused | Check the log for the job ID and reason. A [daily budget wait](#transfer-limits) retries at midnight in Warsaw. A pending balance increase is checked again after 30 seconds. Use the dedicated approval command for [numbering corrections](#sonarr-episode-numbering-correction) or [reviewed season packs](#reviewed-season-packs). Review any [TVmaze title](#tvmaze-season-titles) awaiting approval before resuming it. For other pauses, fix the cause and retry with the command below. |
 | Import fails | Same downloads folder in both containers, same user, or a Remote Path Mapping. |
 
 To retry a failed download that is still in the queue:
@@ -591,7 +614,7 @@ SQLite may need temporary files during a migration. If you use an older Compose 
 
 If startup fails with `disk I/O error (6410)`, check that `/tmp` is writable. The example allows up to 64 MiB. Increase it if your database needs more space.
 
-Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.20.0`, then run:
+Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.21.0`, then run:
 
 ```sh
 docker compose pull
@@ -599,6 +622,8 @@ docker compose up -d --wait
 ```
 
 `latest` follows tested releases. The `main` tag only updates during private development. To follow releases automatically, use `:latest` and configure your container manager to pull and recreate the container when the image changes.
+
+Version 0.21.0 adds [reviewed season packs](#reviewed-season-packs). There is no database migration from 0.20.0. Finish or remove pending variants and discard old variant tickets before rolling back. Older versions do not enforce variant approval.
 
 Version 0.20.0 adds optional [Sonarr episode numbering correction](#sonarr-episode-numbering-correction). There is no database migration from 0.19.0. Finish or remove pending corrections before rolling back.
 

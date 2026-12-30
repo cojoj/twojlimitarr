@@ -61,7 +61,10 @@ func (q *Queue) processParts(ctx context.Context, j Job, s Source, folder string
 			if j.Volume != len(s.Parts) {
 				return fail("season folder already exists")
 			}
-			return q.verifySeason(s, folder, j)
+			if s.Variant == nil {
+				return q.verifySeason(s, folder, j)
+			}
+			return q.checkCompletedSeason(ctx, j, &s, folder)
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
@@ -153,18 +156,13 @@ func (q *Queue) processParts(ctx context.Context, j Job, s Source, folder string
 		}
 	}
 	if s.SeasonPack {
-		if err := q.verifySeason(s, stage, j); err != nil {
-			return err
-		}
-	}
-	if _, err := q.recheck(ctx, j.ID, &s); err != nil {
-		return fail(err.Error())
-	}
-	if s.SeasonPack {
-		if err := ctx.Err(); err != nil {
+		if err := q.checkCompletedSeason(ctx, j, &s, stage); err != nil {
 			return err
 		}
 		return q.root.Rename(stage, folder)
+	}
+	if _, err := q.recheck(ctx, j.ID, &s); err != nil {
+		return fail(err.Error())
 	}
 	return q.publishArchive(ctx, j.ID, s, folder, stage, paths)
 }

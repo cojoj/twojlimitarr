@@ -12,6 +12,18 @@ func seasonStage(folder string) string {
 	return filepath.Join(filepath.Dir(folder), "."+filepath.Base(folder)+".season")
 }
 
+// A restart can leave a renamed directory without a completion record.
+// Check the mapping again before exposing that directory in SAB history.
+func (q *Queue) checkCompletedSeason(ctx context.Context, j Job, s *Source, folder string) error {
+	if err := q.verifySeason(*s, folder, j); err != nil {
+		return err
+	}
+	if _, err := q.recheck(ctx, j.ID, s); err != nil {
+		return fail(err.Error())
+	}
+	return ctx.Err()
+}
+
 // A restart can leave the current episode on either side of the .part
 // rename. No later episode or unrelated file belongs in this directory.
 func (q *Queue) verifySeason(s Source, folder string, j Job) error {
@@ -60,9 +72,22 @@ func (q *Queue) verifySeason(s Source, folder string, j Job) error {
 
 var errSeasonPrice = fail("season episode price changed; retry to refresh quotes")
 
-// A capacity wait or restart may lower a price ceiling. Only a manual
-// retry after failure can authorize a higher quote.
+func (j Job) needsPackApproval() bool {
+	return j.PackRevision != 0 && (j.TitleReview || j.Status == "Failed")
+}
+
+func (s Source) priceChange() error {
+	if s.Variant != nil {
+		return fail("season price exceeds approval; check charges before removing and searching again")
+	}
+	return errSeasonPrice
+}
+
+// Only an ordinary pack can accept fresh ceilings on manual retry.
 func (q *Queue) checkSeasonPrices(ctx context.Context, j Job, s *Source) error {
+	if s.Variant != nil && !q.verifyMembers(ctx, *s, j.Volume) {
+		return fail(errSeasonUnavailable.Error())
+	}
 	if err := q.checkParts(ctx, s, j.Volume); err != nil {
 		return err
 	}
@@ -70,9 +95,12 @@ func (q *Queue) checkSeasonPrices(ctx context.Context, j Job, s *Source) error {
 		if len(j.SeasonCosts) != len(s.Parts) {
 			return fail("invalid season price limits")
 		}
+		// Fresh quotes cover only the remaining files. Keep the approved
+		// ceilings for earlier episodes visible in any later review.
+		copy(s.seasonCosts[:j.Volume], j.SeasonCosts[:j.Volume])
 		for i := j.Volume; i < len(s.Parts); i++ {
 			if s.seasonCosts[i] > j.SeasonCosts[i] {
-				return errSeasonPrice
+				return s.priceChange()
 			}
 		}
 	}
@@ -92,7 +120,7 @@ func (q *Queue) seasonBudget(ctx context.Context, id string, s Source, quote Fil
 	var cost int64
 	if !reuse {
 		if quote.Charge == nil || *quote.Charge < 0 || *quote.Charge > s.seasonCosts[j.Volume] {
-			return errSeasonPrice
+			return s.priceChange()
 		}
 		cost = *quote.Charge
 	}
