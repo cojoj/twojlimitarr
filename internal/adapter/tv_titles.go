@@ -3,8 +3,10 @@ package adapter
 import (
 	"cmp"
 	"context"
+	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 )
 
 // Include unmonitored shows too. A TVDB ID selects the show to search for,
@@ -73,22 +75,33 @@ func (index tvIndex) resolve(key string, season int) titleOwner {
 	return owner
 }
 
-func (index tvIndex) episode(filename string) (titleOwner, int, int) {
+type parsedEpisode struct {
+	prefix, tail   string
+	season, number int
+}
+
+func (index tvIndex) episode(filename string) (titleOwner, parsedEpisode) {
 	filename = episodeRevision.ReplaceAllString(normalizeEpisodeTokens(filename), "${1}")
 	if !videoFile(filename) || multiEpisode.MatchString(filename) || len(episodeToken.FindAllString(filename, 2)) != 1 {
-		return titleOwner{}, 0, 0
+		return titleOwner{}, parsedEpisode{}
 	}
 	match := episodePattern.FindStringSubmatch(filename)
 	if match == nil {
-		return titleOwner{}, 0, 0
+		return titleOwner{}, parsedEpisode{}
 	}
-	season, _ := strconv.Atoi(match[2])
-	ep, _ := strconv.Atoi(match[3])
-	return index.resolve(normalize(match[1]), season), season, ep
+	ep := parsedEpisode{prefix: match[1]}
+	ep.season, _ = strconv.Atoi(match[2])
+	ep.number, _ = strconv.Atoi(match[3])
+	// Revisions and alternate markers change the byte offset of the title.
+	stem := strings.TrimSuffix(filename, filepath.Ext(filename))
+	if len(match[0]) < len(stem) {
+		ep.tail = stem[len(match[0]):]
+	}
+	return index.resolve(normalize(ep.prefix), ep.season), ep
 }
 
 func (index tvIndex) matches(src Source) bool {
-	owner, season, ep := index.episode(src.mediaName())
+	owner, ep := index.episode(src.mediaName())
 	return owner.id > 0 && owner.id == src.SeriesID && (src.TVDB == 0 || owner.tvdb == src.TVDB) &&
-		season == src.Season && ep == src.Episode
+		ep.season == src.Season && ep.number == src.Episode
 }

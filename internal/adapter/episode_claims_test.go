@@ -209,7 +209,8 @@ func TestEpisodeClaimLateDiscovery(t *testing.T) {
 	if err := f.Store.Mutate(id, func(j *Job) error { j.Status = "Downloading"; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if err := q.recheck(t.Context(), id, &src); err != nil {
+	index, err := q.recheck(t.Context(), id, &src)
+	if err != nil {
 		t.Fatal(err)
 	}
 	// An unrelated search for the season learns an alias after the last check.
@@ -217,7 +218,7 @@ func TestEpisodeClaimLateDiscovery(t *testing.T) {
 	clear(q.tvmaze.cache)
 	q.tvmaze.next = time.Time{}
 	f.results(t, "1")
-	if _, err := q.reserveDownload(t.Context(), id, src.Size, src.Size, nil, &src.Size); err == nil || err.Error() != errGrabConflict.Error() {
+	if _, err := q.reserveDownload(t.Context(), id, src.Size, src.Size, nil, &src.Size, index); err == nil || err.Error() != errGrabConflict.Error() {
 		t.Fatal(err)
 	}
 	if job(t, f.App, id).AttemptID != 0 {

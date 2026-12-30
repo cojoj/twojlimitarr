@@ -165,6 +165,10 @@ func (s *Store) Close() error {
 	return s.closeError
 }
 func (s *Store) SaveSource(v Source) (Source, error) {
+	return s.saveSource(v, "")
+}
+
+func (s *Store) saveSource(v Source, cachedID string) (Source, error) {
 	v.ID = ""
 	v.Published = time.Time{}
 	b, e := json.Marshal(v)
@@ -173,6 +177,9 @@ func (s *Store) SaveSource(v Source) (Source, error) {
 	}
 	h := sha256.Sum256(b)
 	v.ID = hex.EncodeToString(h[:])
+	if v.ID == cachedID {
+		return v, nil
+	}
 	b, _ = json.Marshal(v)
 	_, e = s.db.Exec("INSERT INTO sources(id,data,seen) VALUES(?,?,unixepoch()) ON CONFLICT(id) DO UPDATE SET seen=unixepoch()", v.ID, b)
 	return v, e
@@ -315,7 +322,10 @@ func (s *Store) add(v Source, paused bool, category string, limit int64, index t
 		shared := previous.sharesFile(v)
 		sameKey := previous.claimKey() == key
 		overlap := index.episodeOverlap(previous, v)
-		if (shared || sameKey || overlap) && !previous.sameMazeClaim(v) {
+		if sameKey && previous.SonarrEpisodeID > 0 && v.SonarrEpisodeID > 0 && previous.SonarrEpisodeID != v.SonarrEpisodeID {
+			return "", errGrabConflict
+		}
+		if (shared || sameKey || overlap) && (!previous.sameMazeClaim(v) || previous.VerifiedEpisode != v.VerifiedEpisode) {
 			return "", errGrabConflict
 		}
 		if (v.isUpgrade() || previous.isUpgrade()) && (shared || sameKey || overlap) {

@@ -22,7 +22,7 @@ var categories = []category{
 
 var hdPattern = regexp.MustCompile(`(?i)\b(?:720p|1080[pi])\b`)
 var yearPattern = regexp.MustCompile(`\b(?:19|20)[0-9]{2}\b`)
-var tvPattern = regexp.MustCompile(`(?i)\bS[0-9]{1,3}(?:E[0-9]{1,4})*\b|\b[0-9]{1,2}x[0-9]{2,3}\b`)
+var seasonPattern = regexp.MustCompile(`(?i)\bS[0-9]{1,3}\b`)
 var consolePattern = regexp.MustCompile(`(?i)\b(?:PS[1-5]|PSP|PSV|XBOX|X360|WIIU?|NSW|SWITCH)\b`)
 var adultPattern = regexp.MustCompile(`(?i)\bXXX\b`)
 var pcPattern = regexp.MustCompile(`(?i)\b(?:WIN32|WIN64|WINDOWS|MACOS|LINUX|PCGAME)\b`)
@@ -49,7 +49,7 @@ func classify(name string) int {
 	case ".nsp", ".xci", ".cia", ".nds", ".3ds":
 		return 1000
 	}
-	if tvPattern.MatchString(name) {
+	if seasonPattern.MatchString(name) || hasEpisodeMarker(name) {
 		if hdPattern.MatchString(name) {
 			return 5040
 		}

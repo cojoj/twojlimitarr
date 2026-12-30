@@ -241,14 +241,15 @@ func TestTVMazeDiscoveryBeforeReservation(t *testing.T) {
 	if err := f.Store.Mutate(id, func(j *Job) error { j.Status = "Downloading"; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if err := q.recheck(t.Context(), id, &g); err != nil {
+	index, err := q.recheck(t.Context(), id, &g)
+	if err != nil {
 		t.Fatal(err)
 	}
 	// Another search finishes after eligibility but before the transfer charge.
 	if len(f.results(t, "2")) != 1 {
 		t.Fatal("missing title")
 	}
-	if _, err := q.reserveDownload(t.Context(), id, g.Size, g.Size, nil, &g.Size); err == nil || err.Error() != errMazeClaim.Error() {
+	if _, err := q.reserveDownload(t.Context(), id, g.Size, g.Size, nil, &g.Size, index); err == nil || err.Error() != errMazeClaim.Error() {
 		t.Fatal(err)
 	}
 	if job(t, f.App, id).AttemptID != 0 {

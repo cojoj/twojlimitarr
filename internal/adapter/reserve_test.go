@@ -137,7 +137,7 @@ func TestReserveReconciliationDefersCrashRecovery(t *testing.T) {
 	if err := q.checkBalance(t.Context(), provider.charge); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := q.reserveDownload(t.Context(), id, int64(len(testData)), provider.charge, nil, &provider.charge); err != nil {
+	if _, err := q.reserveDownload(t.Context(), id, int64(len(testData)), provider.charge, nil, &provider.charge, nil); err != nil {
 		t.Fatal(err)
 	}
 	path := strings.TrimSuffix(a.Store.lockFile.Name(), ".lock")

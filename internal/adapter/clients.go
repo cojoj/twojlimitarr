@@ -492,6 +492,7 @@ func (s *Sonarr) Series(ctx context.Context) ([]Series, error) {
 }
 
 type episode struct {
+	Title     string       `json:"title"`
 	ID        int          `json:"id"`
 	FileID    *int         `json:"episodeFileId"`
 	File      *libraryFile `json:"episodeFile"`
@@ -576,30 +577,30 @@ func (s *Sonarr) UpgradeTargets(ctx context.Context, show Series, profiles quali
 	return targets, nil
 }
 
-func (s *Sonarr) EpisodeEligible(ctx context.Context, src Source, show Series) (bool, error) {
+func (s *Sonarr) EligibleEpisode(ctx context.Context, src Source, show Series) (int, bool, error) {
 	if src.isUpgrade() && src.validateUpgrade(ctx, s) != nil {
-		return false, nil
+		return 0, false, nil
 	}
 	eps, e := s.episodes(ctx, src.SeriesID, src.isUpgrade())
 	if e != nil {
-		return false, e
+		return 0, false, e
 	}
 	var match *episode
 	for _, v := range eps {
 		if v.SeriesID == src.SeriesID && v.Season == src.Season && v.Episode == src.Episode {
 			if match != nil {
-				return false, nil
+				return 0, false, nil
 			}
 			match = &v
 		}
 	}
 	if match == nil {
-		return false, nil
+		return 0, false, nil
 	}
 	if !src.isUpgrade() {
-		return match.missing(), nil
+		return match.ID, match.missing(), nil
 	}
-	return match.upgrade(show) == src.Upgrade && fileUses(eps)[src.Upgrade.FileID] == 1, nil
+	return match.ID, match.upgrade(show) == src.Upgrade && fileUses(eps)[src.Upgrade.FileID] == 1, nil
 }
 func (s *Sonarr) Candidates(ctx context.Context, since, now time.Time, allowed qualityProfiles) ([]Candidate, []Series, error) {
 	shows, e := s.Series(ctx)
