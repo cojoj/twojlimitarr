@@ -41,6 +41,7 @@ type Queue struct {
 	tvTitles        *tvTranslations
 	tvmaze          *tvMaze
 	episodeTitles   *Sonarr
+	correctNumbers  bool
 	radarr          *Radarr
 	directory       string
 	enabled         bool
@@ -299,11 +300,20 @@ func (q *Queue) checkLibrary(ctx context.Context, src *Source) (tvIndex, error) 
 		}
 		index.enrich(ctx, *show, q.tvTitles)
 		owner, ep := index.episode(src.Filename)
-		if owner.id != 0 || ep.season != src.Season || ep.number != src.Episode {
+		if owner.id != 0 || ep.season != src.Season {
 			return nil, errSonarrCheck
 		}
 		guide := q.episodeGuide(ctx, shows, *show, ep.season)
-		if guide.match(index, *show, *src, ep) != src.VerifiedEpisode {
+		number, match := guide.identify(index, *show, *src, ep)
+		if match != src.VerifiedEpisode || number != src.Episode {
+			return nil, errSonarrCheck
+		}
+		if src.correctedEpisode() {
+			if !q.correctNumbers || ep.number == number || correctedFilename(src.Filename, number) != src.ImportName ||
+				!q.validCorrection(ctx, *src, ep.number) {
+				return nil, errSonarrCheck
+			}
+		} else if ep.number != number {
 			return nil, errSonarrCheck
 		}
 		return index, nil
@@ -639,6 +649,10 @@ func fail(s string) error              { return &downloadError{s} }
 func (q *Queue) process(ctx context.Context, j Job, s Source, firstAttempt bool, meter *transferMeter) error {
 	id := j.ID
 	var e error
+	// Older versions can rewrite a job without its correction metadata.
+	if s.correctedEpisode() && (j.CorrectionFrom != s.Filename || j.Name != s.jobName()) {
+		return fail("episode correction changed; remove the job and search again")
+	}
 	if err := s.checkArchive(q.archives); err != nil {
 		return fail(err.Error())
 	}
@@ -1031,8 +1045,9 @@ func (q *Queue) Action(id, action string, deleteData bool) error {
 			j.Status = "Paused"
 			j.RetryAt = 0
 			j.Error = ""
-		case "resume", "retry":
-			if (j.TitleReview && action != "resume") || (j.Status != "Paused" && j.Status != "Failed") {
+		case "approve", "resume", "retry":
+			if (action == "approve") != (j.TitleReview && j.CorrectionFrom != "") ||
+				(j.TitleReview && action == "retry") || (j.Status != "Paused" && j.Status != "Failed") {
 				return errors.New("job cannot be resumed")
 			}
 			if j.Status == "Failed" {

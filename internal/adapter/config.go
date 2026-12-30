@@ -29,6 +29,7 @@ type Config struct {
 	PreferredHosts                                     []string
 	TVMazeSeasonTitles                                 bool
 	SonarrEpisodeTitles                                bool
+	SonarrEpisodeCorrections                           bool
 	HostFallbackEnabled, SeasonPacksEnabled            bool
 	FailureRecoveryEnabled                             bool
 	SonarrUpgrades, RadarrUpgrades                     bool
@@ -183,6 +184,7 @@ func LoadConfig() (Config, error) {
 	}{
 		{"TVMAZE_SEASON_TITLES_ENABLED", &c.TVMazeSeasonTitles},
 		{"SONARR_EPISODE_TITLE_MATCHING_ENABLED", &c.SonarrEpisodeTitles},
+		{"SONARR_EPISODE_NUMBER_CORRECTION_ENABLED", &c.SonarrEpisodeCorrections},
 	} {
 		if *opt.dst, err = flag(opt.name); err != nil {
 			return c, err
@@ -193,6 +195,9 @@ func LoadConfig() (Config, error) {
 		if *opt.dst && c.DownloadsEnabled && !c.Limits.requiresQuote() {
 			return c, fmt.Errorf("%s with downloads requires MIN_TRANSFER_REMAINING_GIB or DAILY_TRANSFER_LIMIT_GIB", opt.name)
 		}
+	}
+	if c.SonarrEpisodeCorrections && !c.SonarrEpisodeTitles {
+		return c, errors.New("SONARR_EPISODE_NUMBER_CORRECTION_ENABLED requires SONARR_EPISODE_TITLE_MATCHING_ENABLED")
 	}
 	if c.FailureRecoveryEnabled, err = flag("ARR_FAILURE_RECOVERY_ENABLED"); err != nil {
 		return c, err

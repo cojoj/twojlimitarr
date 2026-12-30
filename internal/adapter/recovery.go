@@ -17,7 +17,7 @@ var (
 // An inferred directory does not mean that Arr owns the grab. Remember the
 // original release even if fallback later pins a different source.
 func (src Source) recoveryID(category string) string {
-	if src.SeasonPack || len(src.Parts) != 0 || !videoFile(src.Filename) {
+	if src.SeasonPack || src.correctedEpisode() || len(src.Parts) != 0 || !videoFile(src.Filename) {
 		return ""
 	}
 	if src.SeriesID > 0 && category == "tv" || src.MovieID > 0 && category == "movies" {

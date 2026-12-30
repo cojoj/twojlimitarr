@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.20.0
+
+### Review episodes released under a different number
+
+Enable `SONARR_EPISODE_NUMBER_CORRECTION_ENABLED=true` alongside `SONARR_EPISODE_TITLE_MATCHING_ENABLED=true` to find missing episodes when the release numbering differs from Sonarr. The full title must identify a unique episode in the same season. Sonarr must parse the corrected name as that episode with unchanged quality.
+
+Each corrected grab starts paused. Compare both filenames in the queue and approve one job with an admin POST. The adapter keeps the original name for TwojLimit and uses the corrected name for Sonarr and the downloaded file. Downloads require a minimum reserve or daily GiB limit. RSS, upgrades, archives, season packs and automatic failure recovery exclude corrections.
+
+Off by default. No database migration is needed from 0.19.0. Finish or remove pending corrections before rolling back.
+
 ## 0.19.0
 
 ### Find individual episodes with a resolution before the episode number

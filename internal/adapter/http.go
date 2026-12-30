@@ -157,6 +157,10 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 				p.Del("del_files")
 			}
+			if p.Get("name") == "approve" && (role != adminAccess || r.Method != "POST" || p.Get("mode") != "queue" || !jobIDPattern.MatchString(p.Get("value"))) {
+				forbidden(w)
+				return
+			}
 			// A title review can only be cleared, never added to an existing job.
 			if p.Get("name") == "resume" && (role != adminAccess || strings.Contains(p.Get("value"), ",")) && (p.Get("mode") == "queue" || p.Get("mode") == "history") {
 				for id := range strings.SplitSeq(p.Get("value"), ",") {
