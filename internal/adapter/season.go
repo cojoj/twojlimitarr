@@ -93,6 +93,7 @@ func (a *App) withSeasonPacks(ctx context.Context, index tvIndex, show Series, s
 		return rows, nil
 	}
 	groups := map[seasonRelease][]SearchRow{}
+	mazeTitles := map[seasonRelease]*mazeTitle{}
 	for _, s := range rows {
 		k, ok := seasonIdentity(s)
 		if !ok {
@@ -102,6 +103,7 @@ func (a *App) withSeasonPacks(ctx context.Context, index tvIndex, show Series, s
 		if !exists {
 			parts = make([]SearchRow, count)
 			groups[k] = parts
+			mazeTitles[k] = s.MazeTitle
 		}
 		if parts == nil || s.Episode < 1 || s.Episode > count || parts[s.Episode-1].URL != "" {
 			groups[k] = nil
@@ -116,7 +118,7 @@ func (a *App) withSeasonPacks(ctx context.Context, index tvIndex, show Series, s
 		}
 		pack := Source{
 			Filename: k.title, Host: k.host, URL: parts[0].URL, Category: classify(parts[0].Filename),
-			SeriesID: show.ID, TVDB: show.TVDB, Season: season, SeasonPack: true, Parts: parts,
+			SeriesID: show.ID, TVDB: show.TVDB, Season: season, SeasonPack: true, Parts: parts, MazeTitle: mazeTitles[k],
 		}
 		urls := map[string]bool{}
 		for _, p := range parts {
@@ -199,9 +201,38 @@ func (index tvIndex) seasonOverlap(a, b Source) bool {
 }
 
 func (s Source) overlapsSeason(other Source, index tvIndex) bool {
-	if !s.SeasonPack || len(s.Parts) == 0 {
+	return s.SeasonPack && len(s.Parts) > 0 && s.matchesSeason(other, index)
+}
+
+// A generic ticket has only a file key. Compare it to the names held by
+// the managed job, regardless of which one was admitted first.
+func (index tvIndex) episodeOverlap(a, b Source) bool {
+	if a.SeasonPack || b.SeasonPack || a.MovieID != 0 || b.MovieID != 0 {
 		return false
 	}
+	if a.SeriesID == 0 || (a.TVDB == 0 && b.TVDB > 0) {
+		a, b = b, a
+	}
+	if a.SeriesID == 0 {
+		return false
+	}
+	if b.SeriesID != 0 {
+		return a.Episode == b.Episode && a.matchesSeason(b, index)
+	}
+	if !a.matchesSeason(b, index) {
+		return false
+	}
+	name := episodeRevision.ReplaceAllString(normalizeEpisodeTokens(b.mediaName()), "${1}")
+	// A range or ambiguous token cannot disprove overlap.
+	match := episodePattern.FindStringSubmatch(name)
+	if match == nil || multiEpisode.MatchString(name) || len(episodeToken.FindAllString(name, 2)) != 1 {
+		return true
+	}
+	ep, _ := strconv.Atoi(match[3])
+	return ep == a.Episode
+}
+
+func (s Source) matchesSeason(other Source, index tvIndex) bool {
 	if other.SeriesID != 0 {
 		if s.Season != other.Season {
 			return false
@@ -215,21 +246,13 @@ func (s Source) overlapsSeason(other Source, index tvIndex) bool {
 		}
 	}
 	// Generic grabs and pre-upgrade tickets lack a stable series ID.
-	name := other.mediaName()
-	if other.SeasonPack && len(other.Parts) > 0 {
-		name = other.Parts[0].Filename
-	}
-	m := seasonEpisode.FindStringSubmatch(normalizeEpisodeTokens(name))
-	if m == nil {
+	season, title := other.episodeTitle()
+	if season != s.Season || title == "" {
 		return false
 	}
-	season, _ := strconv.Atoi(m[2])
-	if season != s.Season {
-		return false
-	}
-	title := normalize(m[1])
 	owner := index.resolve(title, season)
-	if slices.Contains(s.SeasonTitles, title) {
+	_, original := s.episodeTitle()
+	if original == title || slices.Contains(s.SeasonTitles, title) {
 		return true
 	}
 	if s.TVDB > 0 && owner.tvdb > 0 {

@@ -188,7 +188,7 @@ func (q *Queue) pinHost(ctx context.Context, id string, src, next Source, copyID
 		if j.SourceID != src.ID || j.PendingCopyID != "" || j.Server != nil {
 			return errInterrupted
 		}
-		j.SourceID, j.EpisodeKey, j.PendingCopyID = next.ID, next.Key(), copyID
+		j.SourceID, j.EpisodeKey, j.PendingCopyID = next.ID, next.claimKey(), copyID
 		j.MirrorLookup = nil
 		return nil
 	})

@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.18.0
+
+### Discover season titles with TVmaze
+
+Enable `TVMAZE_SEASON_TITLES_ENABLED=true` to find missing episodes and optional season packs released under a different season title. Sonarr searches can use an original series name when a TVmaze alternate name matches the library. Renamed seasons, inferred Polish titles and matches without a declared episode count wait for an administrator to review and resume the job. A conflicting episode count or air date blocks the match. RSS and quality upgrades keep their existing title sources.
+
+The adapter sends the show's TVmaze ID to [TVmaze](https://www.tvmaze.com/api) and checks the IDs, title and full season calendar against Sonarr. Downloads require `MIN_TRANSFER_REMAINING_GIB` or `DAILY_TRANSFER_LIMIT_GIB`. The match is checked again before each purchase.
+
+Sonarr receives the TVDB ID with each managed result. Known alternate titles and conflicts survive restarts so generic grabs cannot skip approval or overlap existing season packs.
+
+TVmaze is off by default and requires no API key. An unrelated slow lookup no longer blocks cached shows.
+
+### Prevent duplicate episode purchases
+
+Single episodes use TVDB IDs across Sonarr library rebuilds. The queue checks generic downloads against verified names even when the file host changes. These checks cover completed jobs awaiting import. Startup automatically upgrades the database to schema 9. Back up state before upgrading and restore the matching backup if you roll back.
+
 ## 0.17.0
 
 ### Reuse finished copies across file hosts

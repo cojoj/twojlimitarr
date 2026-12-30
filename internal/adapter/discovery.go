@@ -183,7 +183,7 @@ func (d *Discovery) Refresh(ctx context.Context, now time.Time) (err error) {
 			if v.isUpgrade() {
 				targets = upgradeTargets{{v.Season, v.Episode}: v.Upgrade}
 			}
-			rows, e = d.app.searchEpisodes(ctx, index, v.show, v.Season, v.Episode, "", false, targets)
+			rows, e = d.app.searchEpisodes(ctx, index, nil, v.show, v.Season, v.Episode, "", false, targets)
 		}
 		if e != nil {
 			if err = d.app.Store.Record(v.Key(), nil, now); err != nil {

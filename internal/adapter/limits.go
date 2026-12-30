@@ -411,6 +411,19 @@ func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int
 	if err != nil || j.Status != "Downloading" || j.Archived || j.Server != nil || j.MirrorLookup != nil {
 		return 0, errInterrupted
 	}
+	// Alias discovery can finish between the library recheck and this lock.
+	src, err := s.claimedSource(j)
+	if err != nil {
+		return 0, fail(errSonarrCheck.Error())
+	}
+	if err := s.checkMazeClaim(src); err != nil {
+		return 0, fail(err.Error())
+	}
+	if src.SeriesID > 0 || src.genericEpisode() {
+		if err := s.checkTVClaimLocked(&j, src, nil); err != nil {
+			return 0, fail(err.Error())
+		}
+	}
 	if j.PendingCopyID != "" && (server == nil || server.ID != j.PendingCopyID) {
 		return 0, errInterrupted
 	}

@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,6 +39,7 @@ type Queue struct {
 	provider        Provider
 	catalog         Catalog
 	tvTitles        *tvTranslations
+	tvmaze          *tvMaze
 	radarr          *Radarr
 	directory       string
 	enabled         bool
@@ -163,7 +165,7 @@ func (q *Queue) recheck(ctx context.Context, id string, src *Source) error {
 		return err
 	}
 	if index != nil {
-		if err := q.store.recheckSeasonClaim(id, matched, index); err != nil {
+		if err := q.store.recheckTVClaim(id, matched, index); err != nil {
 			return err
 		}
 	}
@@ -188,7 +190,7 @@ func (q *Queue) recheck(ctx context.Context, id string, src *Source) error {
 		if j.Status != "Downloading" || j.Archived || j.SourceID != src.ID {
 			return errInterrupted
 		}
-		j.SourceID, j.EpisodeKey = matched.ID, matched.Key()
+		j.SourceID, j.EpisodeKey = matched.ID, matched.claimKey()
 		j.Name = matched.jobName()
 		return nil
 	})
@@ -200,12 +202,15 @@ func (q *Queue) recheck(ctx context.Context, id string, src *Source) error {
 }
 
 func (q *Queue) eligible(ctx context.Context, src Source) error {
+	if err := q.store.checkMazeClaim(src); err != nil {
+		return err
+	}
 	_, err := q.checkLibrary(ctx, &src)
 	return err
 }
 
 // Return the same title snapshot used for eligibility so the store can
-// check pack overlaps under its lock without making network calls.
+// check episode and pack overlaps under its lock without making network calls.
 func (q *Queue) checkLibrary(ctx context.Context, src *Source) (tvIndex, error) {
 	if src.isUpgrade() {
 		if !q.limits.requiresQuote() || len(src.Parts) != 0 || !videoFile(src.Filename) ||
@@ -220,8 +225,9 @@ func (q *Queue) checkLibrary(ctx context.Context, src *Source) (tvIndex, error) 
 		if !src.genericEpisode() {
 			return nil, nil
 		}
+		// Recheck aliases when another job may already own this episode.
 		// Disabling new packs does not release existing jobs' claims.
-		active, err := q.store.hasSeasonPack(ctx)
+		active, err := q.store.hasTVClaims(ctx, q.catalog != nil)
 		if err != nil {
 			return nil, errSonarrCheck
 		}
@@ -269,6 +275,19 @@ func (q *Queue) checkLibrary(ctx context.Context, src *Source) (tvIndex, error) 
 	if !show.Monitored {
 		return nil, errEpisodeUnavailable
 	}
+	if src.MazeTitle != nil {
+		if !q.limits.requiresQuote() || src.isUpgrade() || src.TVDB != show.TVDB {
+			return nil, errSonarrCheck
+		}
+		index.enrich(ctx, *show, q.tvTitles)
+		current, err := q.mazeTitles(ctx, shows, *show, src.Season, index)
+		if err != nil || !slices.Contains(current, *src.MazeTitle) {
+			return nil, errSonarrCheck
+		}
+		for _, title := range current {
+			index.add(*show, seriesTitle{Title: title.Name, Season: src.Season})
+		}
+	}
 	if src.SeasonPack {
 		return index, q.checkSeason(ctx, *src, *show, index)
 	}
@@ -288,10 +307,7 @@ func (q *Queue) checkLibrary(ctx context.Context, src *Source) (tvIndex, error) 
 		}
 		return nil, errEpisodeUnavailable
 	}
-	if generic {
-		return index, nil
-	}
-	return nil, nil
+	return index, nil
 }
 
 // Media probing is optional; without it a download is accepted on the transfer checks alone.
@@ -358,7 +374,7 @@ func (q *Queue) Add(ctx context.Context, id string, paused bool, category string
 	return q.store.add(s, paused, category, q.maxQueue, index, q.recoveryTime())
 }
 func (q *Queue) runnable(j Job, now time.Time) bool {
-	if j.Archived {
+	if j.Archived || j.TitleReview {
 		return false
 	}
 	if j.Status != "Paused" || j.RetryAt <= 0 {
@@ -977,12 +993,13 @@ func (q *Queue) Action(id, action string, deleteData bool) error {
 			j.RetryAt = 0
 			j.Error = ""
 		case "resume", "retry":
-			if j.Status != "Paused" && j.Status != "Failed" {
+			if (j.TitleReview && action != "resume") || (j.Status != "Paused" && j.Status != "Failed") {
 				return errors.New("job cannot be resumed")
 			}
 			if j.Status == "Failed" {
 				j.SeasonCosts = nil
 			}
+			j.TitleReview = false
 			j.Status = "Queued"
 			j.RetryAt = 0
 			j.Error = ""
