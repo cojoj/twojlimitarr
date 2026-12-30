@@ -224,7 +224,7 @@ func TestCorrectionApprovalAndDownload(t *testing.T) {
 	if !bytes.Contains(b, []byte(shiftedName)) || !bytes.Contains(b, []byte(strings.TrimSuffix(resolvedName, ".mkv"))) || !bytes.Contains(b, []byte("Paused")) {
 		t.Fatal(string(b))
 	}
-	approve := "/api?mode=queue&name=approve&value=" + id
+	approve := "/api?mode=queue&name=approve&review_revision=1&value=" + id
 	call("GET", admin, approve, 403)
 	call("POST", client, approve, 403)
 	call("POST", admin, approve+","+id, 403)
@@ -268,7 +268,7 @@ func TestCorrectionRecheckBeforePayment(t *testing.T) {
 			f := setupCorrections(t)
 			id := addJob(t, f.App)
 			q := f.Queue
-			if err := q.Action(id, "approve", false); err != nil {
+			if err := q.action(id, "approve", false, "1"); err != nil {
 				t.Fatal(err)
 			}
 			switch reason {
@@ -365,7 +365,7 @@ func TestCorrectionCannotInheritApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = f.Queue.Action(id, "approve", false); err != nil {
+	if err = f.Queue.action(id, "approve", false, "1"); err != nil {
 		t.Fatal(err)
 	}
 	if dup, err := f.Queue.Add(ctx, s.ID, false, "tv"); err != nil || dup != id {
@@ -402,7 +402,7 @@ func TestCorrectionHostFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = f.Queue.Action(id, "approve", false); err != nil {
+	if err = f.Queue.action(id, "approve", false, "1"); err != nil {
 		t.Fatal(err)
 	}
 	f.Queue.provider = seasonProvider{f.p, func(file Source) (FileQuote, error) {

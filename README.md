@@ -28,7 +28,7 @@ Copy [compose.yaml](compose.yaml) into an empty directory. The example assumes t
 ```yaml
 services:
   twojlimitarr:
-    image: ghcr.io/cojoj/twojlimitarr:0.21.0
+    image: ghcr.io/cojoj/twojlimitarr:0.22.0
     user: "1000:1000"
     read_only: true
     tmpfs:
@@ -121,7 +121,7 @@ docker run -d \
   -v "$PWD/downloads:/downloads" \
   -p 127.0.0.1:8486:8486 \
   --restart unless-stopped \
-  ghcr.io/cojoj/twojlimitarr:0.21.0
+  ghcr.io/cojoj/twojlimitarr:0.22.0
 ```
 
 ## Parameters
@@ -315,12 +315,7 @@ Enable [episode title matching](#sonarr-episode-title-matching) and set `SONARR_
 - Sonarr must parse the corrected filename and queue name as that exact episode with unchanged quality and revision. The adapter repeats these checks at grab time and before spending. A parser outage hides corrections while ordinary results remain available.
 - Corrections are excluded from RSS, packs, archives, upgrades and automatic failure recovery. Disabling correction stops pending corrections before another purchase.
 
-**Every correction starts paused.** Compare `original_filename` to the corrected `filename` in the queue. Check the episode in Sonarr. To approve one job, replace `<job-id>` with its `nzo_id` and use the admin key for the POST. To decline, remove the job. A normal resume, retry or download key cannot approve a correction.
-
-```sh
-curl -H "X-Api-Key: $ADAPTER_API_KEY" 'http://127.0.0.1:8486/api?mode=queue&output=json'
-curl -X POST -H "X-Api-Key: $ADAPTER_API_KEY" 'http://127.0.0.1:8486/api?mode=queue&name=approve&value=<job-id>'
-```
+**Every correction starts paused.** Compare both filenames and the episode in the [approval queue](#approval-queue) before approving or rejecting the job.
 
 ### TVmaze season titles
 
@@ -333,7 +328,7 @@ Set `TVMAZE_SEASON_TITLES_ENABLED: "true"` with [Sonarr](#sonarr-library) config
 - Verified original names and full season names starting with the show name can be grabbed automatically. Only missing episodes and enabled [season packs](#sonarr-season-packs) qualify. The adapter checks the match at grab time and again before each purchase. If the title can no longer be verified, the grab stops.
 - Later seasons can change names while keeping a shared final word or acronym, as in `Emigracja XD` and `Edukacja XD`. For a Polish show listed as `Series. First subtitle`, the adapter may also combine the series name with a later subtitle. A shared word or bare subtitle alone never matches a file. The filename must identify the full candidate title and the requested season.
 
-**Renamed seasons, inferred names and matches without a declared episode count start paused.** Review the filename, series and episode numbering in the queue. Approve one job with the [resume command](#troubleshooting) using the admin key, or remove it. Give automated clients a separate download key so they cannot approve these matches. Approval leaves all [transfer limits](#transfer-limits) in force.
+**Renamed seasons, inferred names and matches without a declared episode count start paused.** Review the filename, series and episode numbering in the queue. The adapter requires a positive Sonarr ID for each reviewed episode. Preview older jobs with missing IDs to bind the current mapping before approval. Use the [approval queue](#approval-queue) to decide on one job at a time. Give automated clients a separate download key. Approval leaves all [transfer limits](#transfer-limits) in force.
 
 Season data comes from [TVmaze](https://www.tvmaze.com/) under [CC BY-SA](https://www.tvmaze.com/api#licensing). The adapter normalizes names and may combine titles as described above.
 
@@ -369,18 +364,13 @@ A season search can now group MKV and MP4 files from the same release, or accept
 - With the option on, an out-of-range episode or a premature finale marker disqualifies the same release on that host and domain across MKV and MP4, including standard packs. The adapter excludes files with split, sample, trailer or subtitle markers such as `CD1`, `DISC2`, `MultiSubs.PL` and `PL.HardSubs` after the episode number. Individual search results remain available.
 - A valid standard pack takes precedence and keeps its usual approval rules. For a variant, if both containers exist for one episode, the smaller file wins, with MKV preferred on a tie. Multiple candidates in the same container disqualify that variant.
 - Sonarr must recognize the whole season and each individual episode, with the same release group, allowed quality, revision and explicit Polish or English language tags. Each result must meet the profile's minimum custom format score. Filenames cannot verify actual audio. TVmaze titles, numbering corrections, upgrades and RSS are excluded from this option.
-- **Every variant starts paused.** The adapter checks transfer quotes at grab time. Inspect the ordered `season_files` and remaining `max_transfer_bytes` in the queue. Use the same entry's `nzo_id` and `review_revision` in the admin POST, or remove the job. Each revision can be approved once. A normal resume, retry or download key cannot approve it.
-
-```sh
-curl -H "X-Api-Key: $ADAPTER_API_KEY" 'http://127.0.0.1:8486/api?mode=queue&output=json'
-curl -X POST -H "X-Api-Key: $ADAPTER_API_KEY" 'http://127.0.0.1:8486/api?mode=queue&name=approve&value=<job-id>&review_revision=<revision>'
-```
+- **Every variant starts paused.** Inspect the ordered files and remaining transfer in the [approval queue](#approval-queue).
 
 Approval covers the selected files and their individual price ceilings. The adapter rechecks remaining files before starting, checks the current episode and season before each purchase, and verifies all filenames again before publication. If a restart interrupts recording completion after the directory rename, the adapter repeats that verification before reporting completion to Sonarr. A changed mapping leaves the files in place. Restore the mapping and approve the new review to finish without buying them again.
 
 The queue's `max_transfer_bytes` estimates the most a new approval can spend. It excludes completed episodes, downloaded files awaiting validation and server jobs that only need polling. The individual ceilings stay visible in `season_files`. An interrupted direct download still counts toward the estimate because it can require another purchase.
 
-After a failure or a pause during an unfinished direct purchase, check TwojLimit for charges and read the queue again. Approving the new revision may pay for the interrupted episode a second time. A submitted server job resumes polling without a new purchase. Approval cannot raise a price ceiling. If a higher price persists, review staged files and charges before removing the job and grabbing a fresh result. Disabling the option blocks further purchases for pending variants.
+After a failure or a pause during an unfinished direct purchase, check TwojLimit for charges and read the queue again. Approving the new revision may pay for the interrupted episode a second time. A submitted server job resumes polling without a new purchase. To change a ceiling, preview the remaining files and approve a fresh revision. Disabling the option blocks further purchases for pending variants.
 
 ### Archive extraction and multipart downloads
 
@@ -440,6 +430,36 @@ docker compose run --rm --no-deps twojlimitarr --reconcile-balance 91 &&
 
 The command requires exclusive access to the existing state database and a matching fresh reading from TwojLimit. A match confirms only the amount. It cannot prove settlement. Success resets the estimate and clears pending confirmations without erasing spending history. Only normal service startup recovers interrupted downloads. [Retry affected jobs manually](#troubleshooting) after startup.
 
+### Approval queue
+
+Use the admin key in the `X-Api-Key` header. The queue lists TVmaze episodes and standard packs that need review, episode numbering corrections and season variants. Ordinary pauses, budget waits and account settlement stay separate.
+
+```sh
+base=http://127.0.0.1:8486/api/v1/approvals
+curl -fsS -H "X-Api-Key: $ADAPTER_API_KEY" "$base?offset=0&limit=50"
+```
+
+`GET` reads local state only. The response includes `approvals`, `total`, `offset` and the snapshot time `as_of`. The default limit is 50 and the maximum is 100. Inspect one entry before acting.
+
+- Compare each original `filename` with `import_filename`, episode number and Sonarr episode ID when known. Check the TVmaze title or corrected number against Sonarr. Reviewed packs retain the ordered Sonarr IDs across previews and restarts. For variants, the season listing and filename parser must agree. A changed mapping blocks further purchases and publication. Restore the original mapping to finish staged files.
+- `max_transfer_bytes` is the maximum remaining cost. The adapter quotes each file at grab time. Repeating an identical grab returns the existing job without refreshing its price. Use `preview` to request new quotes. A zero ceiling prevents a paid fallback if a reusable copy disappears. A missing quote appears as `null` and blocks approval.
+- `projected_balance_bytes` and `projected_headroom_bytes` show the local balance and room above the reserve and rounding margin after this job alone, floored at zero. Both are null without a usable reserve estimate. See the [transfer API](#transfer-api) for reporting and settlement. Approval does not reserve funds. The worker checks current prices, library eligibility and limits before spending.
+- When `prior_charge_possible` is true, check TwojLimit before authorizing another attempt. A failed or interrupted direct request can cost transfer twice. A bound server job resumes polling. A file saved after a clean end of transfer and disk sync can be validated again locally. An unverified `.part` file at full size requires a fresh download. If an older installation already renamed a file without recording verification, inspect it manually before removing the job.
+
+Use the same entry's `job_id` and `review_revision`. Replace the placeholders with the values you reviewed and choose **one** action.
+
+```sh
+curl -fsS -H "X-Api-Key: $ADAPTER_API_KEY" --json '{"review_revision":<revision>}' "$base/<job-id>/approve"
+```
+
+| POST action | Effect |
+| --- | --- |
+| `preview` | Refresh remaining quotes and recheck the match without purchasing. Inspect the updated `approval` and its new revision before deciding. |
+| `approve` | Queue this revision once, subject to all per-file ceilings. Higher prices stop the job. Use preview to consider a changed price. |
+| `reject` | Archive an untouched job and release its claim. A new grab starts a new review. Prior attempts or staged files block rejection. |
+
+HTTP 409 means the decision is stale or unavailable. Read the queue again. Conflicting server copies invalidate the quote. An empty listing after a restart cannot authorize a new purchase for an affected file. Check the account and preview again once a unique finished copy is available for each affected file. A normal resume, retry or download key cannot approve a job. The SAB queue still accepts an admin POST with `mode=queue&name=approve&value=<job-id>&review_revision=<revision>`. To abandon a pending review with prior activity, verify the charges and staged files first. An explicit admin POST with `name=delete` and the same revision fields removes the job. Omit `del_files` to keep files.
+
 ### Transfer API
 
 Both endpoints return JSON and require the admin key in the `X-Api-Key` header. They accept GET only. Scoped client keys and query-string credentials do not grant access. The examples read the key from the existing environment and pass the header to curl on standard input.
@@ -487,6 +507,7 @@ Every event includes a UTC timestamp and a short message. Route on `event`. The 
 
 | Event | When it fires | Additional fields |
 | --- | --- | --- |
+| `approval.required` | A new job needs approval or an interruption or failure returns a job to review. | `job_id` identifies the entry. |
 | `download.failed` | A download fails, including a failure reported to Arr for recovery. An interrupted direct request that may have consumed transfer is reported on restart. Successful fallback, manual pauses and automatic budget waits stay quiet. | `job_id` matches the queue or history and logs. |
 | `authentication.rejected` | TwojLimit explicitly refuses login. Check credentials and account access. | None |
 | `authentication.rate_limited` | TwojLimit returns HTTP 429 on login. Wait before retrying. | None |
@@ -595,7 +616,7 @@ Start with `docker compose logs twojlimitarr` (or `docker logs twojlimitarr` for
 | Search fails | Check the error category and temporarily enable detailed logging if needed. After a rejected login, TwojLimitarr waits 15 minutes before trying again. |
 | Grab is rejected | Check that `DOWNLOADS_ENABLED` is `true` and search again. For library matches, verify that Sonarr or Radarr is reachable, the item is monitored and it is missing or eligible for a [quality upgrade](#quality-upgrades). |
 | TwojLimit requires a server download (error 1001) | Review [server downloads](#server-downloads), enable `SERVER_DOWNLOADS_ENABLED` and recreate the container. Check the original attempt in your account before retrying. |
-| Download shows as paused | Check the log for the job ID and reason. A [daily budget wait](#transfer-limits) retries at midnight in Warsaw. A pending balance increase is checked again after 30 seconds. Use the dedicated approval command for [numbering corrections](#sonarr-episode-numbering-correction) or [reviewed season packs](#reviewed-season-packs). Review any [TVmaze title](#tvmaze-season-titles) awaiting approval before resuming it. For other pauses, fix the cause and retry with the command below. |
+| Download shows as paused | Check the log for the job ID and reason. A [daily budget wait](#transfer-limits) retries at midnight in Warsaw. A pending balance increase is checked again after 30 seconds. Check the [approval queue](#approval-queue) for pending decisions. For other pauses, fix the cause and retry with the command below. |
 | Import fails | Same downloads folder in both containers, same user, or a Remote Path Mapping. |
 
 To retry a failed download that is still in the queue:
@@ -604,7 +625,7 @@ To retry a failed download that is still in the queue:
 curl -H "X-Api-Key: $ADAPTER_API_KEY" 'http://127.0.0.1:8486/api?mode=queue&name=resume&value=<job-id>'
 ```
 
-Removing the item from the Arr app's queue deletes it instead.
+Removing an ordinary item from the Arr queue deletes it instead. Pending reviews require an admin decision.
 
 ## Updating and backups
 
@@ -614,7 +635,7 @@ SQLite may need temporary files during a migration. If you use an older Compose 
 
 If startup fails with `disk I/O error (6410)`, check that `/tmp` is writable. The example allows up to 64 MiB. Increase it if your database needs more space.
 
-Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.21.0`, then run:
+Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.22.0`, then run:
 
 ```sh
 docker compose pull
@@ -622,6 +643,8 @@ docker compose up -d --wait
 ```
 
 `latest` follows tested releases. The `main` tag only updates during private development. To follow releases automatically, use `:latest` and configure your container manager to pull and recreate the container when the image changes.
+
+Version 0.22.0 upgrades state to schema 10 at startup. Existing variant reviews keep their revisions and ceilings. Unfinished TVmaze jobs requiring review and episode corrections from earlier versions pause for preview and approval. Replace TVmaze resume and unversioned correction commands with [revisioned approvals](#approval-queue). Restore the matching state backup to roll back.
 
 Version 0.21.0 adds [reviewed season packs](#reviewed-season-packs). There is no database migration from 0.20.0. Finish or remove pending variants and discard old variant tickets before rolling back. Older versions do not enforce variant approval.
 

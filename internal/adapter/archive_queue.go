@@ -61,7 +61,7 @@ func (q *Queue) processParts(ctx context.Context, j Job, s Source, folder string
 			if j.Volume != len(s.Parts) {
 				return fail("season folder already exists")
 			}
-			if s.Variant == nil {
+			if j.ReviewKind == "" {
 				return q.verifySeason(s, folder, j)
 			}
 			return q.checkCompletedSeason(ctx, j, &s, folder)
@@ -121,7 +121,7 @@ func (q *Queue) processParts(ctx context.Context, j Job, s Source, folder string
 			if !errors.Is(err, os.ErrNotExist) || i < j.Volume {
 				return fail("missing completed archive volume")
 			}
-			if s.SeasonPack && s.seasonCosts == nil && j.Server == nil && !j.VolumeVerified {
+			if s.SeasonPack && s.transferCosts == nil && j.Server == nil && !j.VolumeVerified {
 				if err = q.checkSeasonPrices(ctx, j, &s); err != nil {
 					return err
 				}
@@ -186,7 +186,7 @@ func (q *Queue) downloadVolume(ctx context.Context, j Job, s *Source, path strin
 	}
 
 	if !s.SeasonPack && j.Volume == 0 && j.Server == nil {
-		if err := q.checkParts(ctx, s, 1); err != nil {
+		if err := q.checkParts(ctx, s, 1, nil); err != nil {
 			return err
 		}
 	}
@@ -200,10 +200,10 @@ func (q *Queue) downloadVolume(ctx context.Context, j Job, s *Source, path strin
 }
 
 // Recheck each episode before submission and never persist a provider hash.
-func (q *Queue) checkParts(ctx context.Context, s *Source, start int) error {
+func (q *Queue) checkParts(ctx context.Context, s *Source, start int, copies reviewCopies) error {
 	var total int64
 	if s.SeasonPack {
-		s.seasonCosts = make([]int64, len(s.Parts))
+		s.transferCosts = make([]int64, len(s.Parts))
 	}
 	var server serverProvider
 	var files []serverFile
@@ -224,23 +224,22 @@ func (q *Queue) checkParts(ctx context.Context, s *Source, start int) error {
 					return err
 				}
 			}
-			existing, err := matchServerFile(files, file, "")
+			reuse, err := copies.check(files, *s, i)
 			if err != nil {
 				return err
 			}
-			if existing != nil {
-				if _, err := existing.ready(); err != nil {
-					return err
-				}
+			if reuse {
 				continue
 			}
+		} else if _, held := copies[i]; held {
+			return errReview
 		}
 		if s.SeasonPack {
 			if quote.Hash == "" || quote.Charge == nil || *quote.Charge < 0 || *quote.Charge > math.MaxInt64-total {
 				return fail("invalid season transfer quote")
 			}
 			total += *quote.Charge
-			s.seasonCosts[i] = *quote.Charge
+			s.transferCosts[i] = *quote.Charge
 		} else if _, err := q.transferCost(quote); err != nil {
 			return err
 		}

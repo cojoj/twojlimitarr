@@ -42,32 +42,28 @@ func (show Series) seasonCount(number int) int {
 }
 
 // A partial episode listing must never turn an incomplete release into a pack.
-func (s *Sonarr) SeasonMissing(ctx context.Context, series, season, count int, now time.Time) (bool, error) {
-	var rows []struct {
-		Series    int       `json:"seriesId"`
-		Season    int       `json:"seasonNumber"`
-		Episode   int       `json:"episodeNumber"`
-		Monitored bool      `json:"monitored"`
-		HasFile   *bool     `json:"hasFile"`
-		Aired     time.Time `json:"airDateUtc"`
-	}
+func (s *Sonarr) MissingSeason(ctx context.Context, series, season, count int, now time.Time) ([]int, error) {
+	var rows []episode
 	if err := s.get(ctx, fmt.Sprintf("episode?seriesId=%d&seasonNumber=%d", series, season), &rows); err != nil {
-		return false, err
+		return nil, err
 	}
 	if len(rows) != count {
-		return false, nil
+		return nil, nil
 	}
+	ids := make([]int, count)
 	seen := make([]bool, count)
 	for _, r := range rows {
-		if r.Series != series || r.Season != season || r.Episode < 1 || r.Episode > count || seen[r.Episode-1] {
-			return false, nil
+		if r.SeriesID != series || r.Season != season || r.Episode < 1 || r.Episode > count || seen[r.Episode-1] {
+			return nil, nil
 		}
-		if !r.Monitored || r.HasFile == nil || *r.HasFile || r.Aired.IsZero() || r.Aired.After(now) {
-			return false, nil
+		aired, err := time.Parse(time.RFC3339, r.AirDate)
+		if !r.missing() || err != nil || aired.IsZero() || aired.After(now) {
+			return nil, nil
 		}
 		seen[r.Episode-1] = true
+		ids[r.Episode-1] = r.ID
 	}
-	return true, nil
+	return ids, nil
 }
 
 type seasonRelease struct{ title, ext, host, domain string }
@@ -141,8 +137,8 @@ func (a *App) withSeasonPacks(ctx context.Context, index tvIndex, show Series, s
 	if len(packs) == 0 {
 		return rows, nil
 	}
-	missing, err := a.Catalog.SeasonMissing(ctx, show.ID, season, count, a.Queue.now())
-	if err != nil || !missing {
+	ids, err := a.Catalog.MissingSeason(ctx, show.ID, season, count, a.Queue.now())
+	if err != nil || len(ids) != count {
 		return rows, nil
 	}
 	// Generic searches lack Sonarr IDs. Remember the unambiguous aliases
@@ -190,7 +186,7 @@ func (index tvIndex) seasonTitles(id, season int, previous []string) []string {
 	return slices.Compact(titles)
 }
 
-func (q *Queue) checkSeason(ctx context.Context, s Source, show Series, index tvIndex) error {
+func (q *Queue) checkSeason(ctx context.Context, s *Source, show Series, index tvIndex) error {
 	if !q.seasonPacks || len(s.Parts) < 2 || show.seasonCount(s.Season) != len(s.Parts) {
 		return errSeasonUnavailable
 	}
@@ -201,18 +197,25 @@ func (q *Queue) checkSeason(ctx context.Context, s Source, show Series, index tv
 			return errSeasonUnavailable
 		}
 	}
-	missing, err := q.catalog.SeasonMissing(ctx, show.ID, s.Season, len(s.Parts), q.now())
+	ids, err := q.catalog.MissingSeason(ctx, show.ID, s.Season, len(s.Parts), q.now())
 	if err != nil {
 		return errSonarrCheck
 	}
-	if !missing {
+	if len(ids) != len(s.Parts) {
 		return errSeasonUnavailable
 	}
-	if s.Variant != nil {
-		if q.packVariants == nil || !q.limits.requiresQuote() || s.MazeTitle != nil || show.ProfileID != s.Variant.Release.ProfileID {
+	if s.reviewKind() == reviewMaze {
+		if !validReviewEpisodes(ids, len(s.Parts)) || s.reviewEpisodes != nil && !slices.Equal(s.reviewEpisodes, ids) {
 			return errSeasonUnavailable
 		}
-		match := q.parseSeason(ctx, s, show.ProfileID)
+		s.reviewEpisodes = ids
+	}
+	if s.Variant != nil {
+		if q.packVariants == nil || !q.limits.requiresQuote() || s.MazeTitle != nil || show.ProfileID != s.Variant.Release.ProfileID ||
+			!slices.Equal(ids, s.Variant.Episodes) {
+			return errSeasonUnavailable
+		}
+		match := q.parseSeason(ctx, *s, show.ProfileID)
 		if match == nil || match.Release != s.Variant.Release || !slices.Equal(match.Episodes, s.Variant.Episodes) {
 			return errSeasonUnavailable
 		}

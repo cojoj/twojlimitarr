@@ -33,8 +33,9 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	p := r.URL.Query()
 	transferAPI := r.URL.Path == balancePath || r.URL.Path == "/api/v1/transfers"
+	approvalAPI := r.URL.Path == approvalsPath || strings.HasPrefix(r.URL.Path, approvalsPath+"/")
 	key := r.Header.Get("X-Api-Key")
-	if key == "" && !transferAPI {
+	if key == "" && !transferAPI && !approvalAPI {
 		key = p.Get("apikey")
 	}
 	if r.URL.Path == "/health" && key == "" {
@@ -70,9 +71,13 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		send(w, 401, map[string]any{"status": false, "error": "API Key Incorrect or invalid reference"}, "application/json")
 		return
 	}
-	if r.URL.Path == "/health" || transferAPI {
+	if r.URL.Path == "/health" || transferAPI || approvalAPI {
 		if role != adminAccess {
 			forbidden(w)
+			return
+		}
+		if approvalAPI {
+			a.serveApprovals(w, r)
 			return
 		}
 		if transferAPI {
@@ -157,7 +162,8 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 				p.Del("del_files")
 			}
-			if p.Get("name") == "approve" && (role != adminAccess || r.Method != "POST" || p.Get("mode") != "queue" || !jobIDPattern.MatchString(p.Get("value"))) {
+			decision := p.Get("name") == "approve" || p.Get("name") == "delete" && p.Has("review_revision")
+			if decision && (r.Header.Get("X-Api-Key") == "" || role != adminAccess || r.Method != "POST" || p.Get("mode") != "queue" || !jobIDPattern.MatchString(p.Get("value"))) {
 				forbidden(w)
 				return
 			}
@@ -165,7 +171,7 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if p.Get("name") == "resume" && (role != adminAccess || strings.Contains(p.Get("value"), ",")) && (p.Get("mode") == "queue" || p.Get("mode") == "history") {
 				for id := range strings.SplitSeq(p.Get("value"), ",") {
 					j, err := a.Store.Job(id)
-					if err != nil || j.TitleReview {
+					if err != nil || j.needsApproval() {
 						forbidden(w)
 						return
 					}
@@ -197,7 +203,7 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func publicError(e error) string {
 	// Only fixed, local messages may cross the API boundary.
 	allowed := []string{"search rate limit reached", "download exceeds file limit", "queue limit reached", "downloads are disabled", "invalid search number", "release is unknown; search again", "invalid release identifier", "not a valid TwojLimitarr reference", "unsupported download category", "unsupported search category", "invalid search query", "ID search is unavailable; use a title query", "TVDB search requires optional Sonarr configuration", "invalid download file", "archive settings changed; search again", "archive extraction is disabled", "archive volumes overlap another download", "season pack overlaps another download", "season pack is disabled or no longer eligible", "only local reference URLs are supported", "episode is unmonitored or already exists in Sonarr", "Sonarr eligibility check failed", "invalid job identifier", "unknown job", "job is archived", "job cannot be paused", "job cannot be resumed", "unsupported job action", "unsupported queue action", "unsupported SABnzbd operation", "unsupported Newznab operation", "invalid request body", "request body too large", "unsupported request body"}
-	allowed = append(allowed, errRadarrCheck.Error(), errMovieUnavailable.Error(), errUpgrade.Error(), errUpgradeConflict.Error(), errRecentlyUnavailable.Error(), errGrabConflict.Error(), errMazeClaim.Error(), errPackReview.Error())
+	allowed = append(allowed, errRadarrCheck.Error(), errMovieUnavailable.Error(), errUpgrade.Error(), errUpgradeConflict.Error(), errRecentlyUnavailable.Error(), errGrabConflict.Error(), errMazeClaim.Error(), errReview.Error(), errNoQuote.Error())
 	for _, v := range allowed {
 		if e.Error() == v {
 			return v

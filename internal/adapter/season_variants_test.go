@@ -336,7 +336,7 @@ func TestSeasonVariantSpending(t *testing.T) {
 			case "missing limits":
 				q.limits = TransferLimits{}
 			case "lost approval":
-				if err := f.Store.Mutate(id, func(j *Job) error { j.PackRevision = 0; return nil }); err != nil {
+				if err := f.Store.Mutate(id, func(j *Job) error { j.ReviewRevision = 0; return nil }); err != nil {
 					t.Fatal(err)
 				}
 			case "reserve":
@@ -386,7 +386,7 @@ func TestSeasonVariantSpending(t *testing.T) {
 			}
 			f.approvePack(t, id)
 			q.Process(t.Context(), id)
-			if j = job(t, f.App, id); j.Status != "Failed" || f.p.resolves.Load() != 0 || len(j.SeasonCosts) != 3 {
+			if j = job(t, f.App, id); j.Status != "Failed" || f.p.resolves.Load() != 0 || len(j.TransferCosts) != 3 {
 				t.Fatal("retry raised ceilings", j)
 			}
 		})
@@ -406,7 +406,7 @@ func TestSeasonVariantServerCopies(t *testing.T) {
 			q := f.Queue
 			q.provider, q.serverDownloads = account, true
 			id := seasonJob(t, f.App)
-			if j := job(t, f.App, id); len(j.SeasonCosts) != 3 || j.SeasonCosts[0] != 0 || j.SeasonCosts[1] != 0 || j.SeasonCosts[2] != 0 {
+			if j := job(t, f.App, id); len(j.TransferCosts) != 3 || j.TransferCosts[0] != 0 || j.TransferCosts[1] != 0 || j.TransferCosts[2] != 0 {
 				t.Fatal("expected free reuse", j)
 			}
 			switch scenario {

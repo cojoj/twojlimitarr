@@ -123,11 +123,41 @@ func (lookup *mirrorLookup) inspect(files []serverFile, src Source, index int) (
 	return "", nil
 }
 
-// Scan every host even after a winner or an error. A later row may invalidate
-// an earlier choice, or identify a copy that a retry must remember.
+// Bindings only accumulate. A known ID can never be replaced.
+type mirrorEvidence struct {
+	copies           int
+	ready, ambiguous bool
+}
+
+func (lookup *mirrorLookup) evidence() mirrorEvidence {
+	if lookup == nil {
+		return mirrorEvidence{}
+	}
+	return mirrorEvidence{len(lookup.CopyIDs), lookup.SawReady, lookup.Ambiguous}
+}
+
 func (q *Queue) readyMirror(job Job, files []serverFile, src Source) (Source, string, error) {
 	lookup := job.MirrorLookup
-	count, sawReady, ambiguous := len(lookup.CopyIDs), lookup.SawReady, lookup.Ambiguous
+	before := lookup.evidence()
+	winner, copyID, err := lookup.selectReady(files, src)
+	if before != lookup.evidence() {
+		// A pause during the listing must keep the evidence too.
+		if err := q.store.Mutate(job.ID, func(j *Job) error {
+			if j.Archived || j.SourceID != src.ID || j.MirrorLookup == nil {
+				return errInterrupted
+			}
+			j.MirrorLookup = lookup
+			return nil
+		}); err != nil {
+			return Source{}, "", err
+		}
+	}
+	return winner, copyID, err
+}
+
+// Scan every host even after a winner or an error. A later row may invalidate
+// an earlier choice, or identify a copy that a retry must remember.
+func (lookup *mirrorLookup) selectReady(files []serverFile, src Source) (Source, string, error) {
 	var winner Source
 	var copyID string
 	var problem, failed error
@@ -144,18 +174,6 @@ func (q *Queue) readyMirror(job Job, files []serverFile, src Source) (Source, st
 			problem = err
 		case id != "" && copyID == "":
 			winner, copyID = candidate, id
-		}
-	}
-	if count != len(lookup.CopyIDs) || sawReady != lookup.SawReady || ambiguous != lookup.Ambiguous {
-		// A pause during the listing must keep the evidence too.
-		if err := q.store.Mutate(job.ID, func(j *Job) error {
-			if j.Archived || j.SourceID != src.ID || j.MirrorLookup == nil {
-				return errInterrupted
-			}
-			j.MirrorLookup = lookup
-			return nil
-		}); err != nil {
-			return Source{}, "", err
 		}
 	}
 	if problem != nil {

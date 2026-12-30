@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.22.0
+
+### Review downloads and transfer costs in one queue
+
+Use the admin-only `GET /api/v1/approvals` to compare original and import filenames, episode mappings, remaining transfer costs and projected balance. Preview, approve or reject one revision at a time. Configured webhooks now receive `approval.required` with the job ID.
+
+A failed or interrupted direct purchase needs a fresh decision before another paid attempt. Per-file ceilings cover TVmaze reviews, episode corrections and season variants. A regular resume can no longer approve a TVmaze match. SAB approvals and removal of pending reviews require an admin POST, the key header and the current `review_revision`.
+
+Reviewed packs retain the Sonarr episode IDs shown at approval. An identical grab returns the existing job without another price check. Conflicting server copies block a new purchase for the affected file. Reviewed files must pass a final library check before publication. The queue remembers pending mirror copies and can reuse a finished copy even if another host failed.
+
+Startup upgrades the database to schema 10. Existing variant approvals carry over. Interrupted direct requests keep their failure counts and recovery alerts. Preview and approve older unfinished title reviews and corrections before continuing. Back up state before upgrading and restore that backup with the previous image to roll back.
+
 ## 0.21.0
 
 ### Review mixed MKV/MP4 season packs and finale markers

@@ -48,7 +48,9 @@ type Source struct {
 	VerifiedEpisode episodeMatch  `json:"verified_episode,omitzero"`
 	SeasonPack      bool          `json:"season_pack,omitempty"`
 	Variant         *seasonMatch  `json:"season_variant,omitempty"`
-	seasonCosts     []int64
+	transferCosts   []int64
+	reviewEpisodes  []int
+	reviewMirrors   *mirrorLookup
 	Parts           []SearchRow `json:"parts,omitempty"`
 	lastSeen        int64
 }
@@ -150,16 +152,19 @@ type Job struct {
 	// A pinned copy still needs local byte accounting.
 	PendingCopyID string `json:",omitempty"`
 
-	Volume         int      `json:",omitempty"`
-	VolumeVerified bool     `json:",omitempty"`
-	TitleReview    bool     `json:",omitempty"`
-	PackRevision   uint64   `json:",omitempty"`
-	CorrectionFrom string   `json:",omitempty"`
-	SeasonTitles   []string `json:",omitempty"`
-	SeasonCosts    []int64  `json:",omitempty"`
-	VolumeOffset   int64    `json:",omitempty"`
-	Extracted      string   `json:",omitempty"`
-	ExtractedSize  int64    `json:",omitempty"`
+	Volume         int          `json:",omitempty"`
+	VolumeVerified bool         `json:",omitempty"`
+	TitleReview    bool         `json:",omitempty"`
+	ReviewKind     string       `json:",omitempty"`
+	ReviewRevision uint64       `json:",omitempty"`
+	CorrectionFrom string       `json:",omitempty"`
+	SeasonTitles   []string     `json:",omitempty"`
+	ReviewEpisodes []int        `json:",omitempty"`
+	ReviewCopies   reviewCopies `json:",omitempty"`
+	TransferCosts  []int64      `json:"SeasonCosts,omitempty"`
+	VolumeOffset   int64        `json:",omitempty"`
+	Extracted      string       `json:",omitempty"`
+	ExtractedSize  int64        `json:",omitempty"`
 
 	RecoveryPending  bool   `json:",omitempty"`
 	RecoverySourceID string `json:",omitempty"`
@@ -244,7 +249,7 @@ type Provider interface {
 }
 type Catalog interface {
 	Series(context.Context) ([]Series, error)
-	SeasonMissing(context.Context, int, int, int, time.Time) (bool, error)
+	MissingSeason(context.Context, int, int, int, time.Time) ([]int, error)
 	EligibleEpisode(context.Context, Source, Series) (int, bool, error)
 	QualityProfiles(context.Context) (qualityProfiles, error)
 	UpgradeTargets(context.Context, Series, qualityProfiles) (upgradeTargets, error)

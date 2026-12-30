@@ -146,12 +146,12 @@ func (q *Queue) noticeFinished(files []serverFile) {
 		f, err := matchServerFile(files, wait.file, wait.server.ID)
 		if err != nil {
 			// A later lookup could hide the conflict or switch to direct mode.
-			q.failBlockedLocked(id, err)
+			q.failBlockedLocked(id, err, files)
 			continue
 		}
 		if f == nil {
 			if wait.server.missingTooLong(q.now()) {
-				q.failBlockedLocked(id, errServerMissing)
+				q.failBlockedLocked(id, errServerMissing, nil)
 			}
 			continue
 		}
@@ -177,18 +177,25 @@ func (q *Queue) noticeFinished(files []serverFile) {
 			}
 		}
 		if ready, err := f.ready(); err != nil {
-			q.failBlockedLocked(id, err)
+			q.failBlockedLocked(id, err, nil)
 		} else if ready {
 			delete(q.blocked, id)
 		}
 	}
 }
 
-func (q *Queue) failBlockedLocked(id string, cause error) {
+func (q *Queue) failBlockedLocked(id string, cause error, conflicts []serverFile) {
 	message := safeDownloadError(cause)
 	if err := q.store.Mutate(id, func(j *Job) error {
 		if j.Status != "Queued" || j.Archived {
 			return errInterrupted
+		}
+		if conflicts != nil && j.ReviewKind != "" {
+			src, err := q.store.Source(j.SourceID)
+			if err != nil {
+				return err
+			}
+			j.holdCopyConflict(listingConflict(conflicts, src, j.Volume, cause))
 		}
 		j.Status, j.Error, j.Finished = "Failed", message, time.Now()
 		return nil

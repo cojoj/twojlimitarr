@@ -228,6 +228,12 @@ func TestTVMazeInferredApproval(t *testing.T) {
 			t.Fatal(w.Code, w.Body.String())
 		}
 	}
+	if q.Process(t.Context(), id) {
+		t.Fatal("resume approved title")
+	}
+	if err := q.action(id, "approve", false, "1"); err != nil {
+		t.Fatal(err)
+	}
 	q.Process(t.Context(), id)
 	if j := job(t, f.App, id); j.Status != "Completed" || f.p.resolves.Load() != 3 || f.calls != 2 {
 		t.Fatal(j, f.calls, f.p.resolves.Load())
@@ -484,7 +490,7 @@ func TestTVMazeOriginalAndRenamedSeason(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := f.Queue.Action(id, "resume", false); err != nil {
+	if err := f.Queue.action(id, "approve", false, "1"); err != nil {
 		t.Fatal(err)
 	}
 	// A later change to the translation must invalidate the approved ticket.
@@ -512,7 +518,7 @@ func TestTVMazeRenameWithoutDeclaredCount(t *testing.T) {
 	if j := job(t, f.App, id); j.Status != "Paused" || !j.TitleReview || f.Queue.Process(t.Context(), id) {
 		t.Fatal(j)
 	}
-	if err := f.Queue.Action(id, "resume", false); err != nil {
+	if err := f.Queue.action(id, "approve", false, "1"); err != nil {
 		t.Fatal(err)
 	}
 	f.Queue.limits.Reserve = 100 * gib

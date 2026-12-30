@@ -72,7 +72,7 @@ func openState(path string, create bool) (*Store, int, error) {
 	if err = db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table'").Scan(&count); err != nil {
 		return fail(err)
 	}
-	if ((!create || count > 0) && app != 1414285127) || version > 9 {
+	if ((!create || count > 0) && app != 1414285127) || version > 10 {
 		return fail(errors.New("state database belongs to another application or schema; use a new Go state path"))
 	}
 	keepLock = true
@@ -144,15 +144,18 @@ func (s *Store) recoverDownload(j *Job, notify bool) error {
 // must not generate another alert on every restart.
 func (s *Store) NotifyRecovered(h *Webhooks) error {
 	for _, id := range s.recoveries {
-		var notify bool
+		var recovered Job
 		if err := s.Mutate(id, func(j *Job) error {
-			notify = j.RecoveryPending && j.Status == "Failed" && !j.Archived
+			if j.RecoveryPending && j.Status == "Failed" && !j.Archived {
+				recovered = *j
+			}
 			j.RecoveryPending = false
 			return nil
 		}); err != nil {
 			return err
 		}
-		if notify {
+		if recovered.ID != "" {
+			h.reviewRequired(recovered)
 			h.notify(webhookEvent{Event: "download.failed", JobID: id, Message: "Download interrupted. Check TwojLimit before retrying."})
 		}
 	}
@@ -230,7 +233,7 @@ func (s *Store) Jobs() ([]Job, error) {
 	return out, rows.Err()
 }
 func (s *Store) Add(v Source, paused bool, category string) (string, error) {
-	return s.add(v, paused, category, 0, nil, 0)
+	return s.add(v, paused, category, 0, nil, 0, nil)
 }
 
 // Keep newly learned aliases on the job. The source is immutable because
@@ -254,7 +257,9 @@ func (s *Store) claimedSource(j Job) (Source, error) {
 	return src, err
 }
 
-func (s *Store) add(v Source, paused bool, category string, limit int64, index tvIndex, recoveryTime int64) (string, error) {
+var errQuoteRequired = errors.New("new review requires a transfer quote")
+
+func (s *Store) add(v Source, paused bool, category string, limit int64, index tvIndex, recoveryTime int64, hooks *Webhooks) (string, error) {
 	if v.SeriesID > 0 {
 		v.SeasonTitles = index.seasonTitles(v.SeriesID, v.Season, v.SeasonTitles)
 	}
@@ -307,7 +312,8 @@ func (s *Store) add(v Source, paused bool, category string, limit int64, index t
 		if index.seasonOverlap(previous, v) {
 			if previous.SeasonPack && v.SeasonPack && previous.SeriesID == v.SeriesID &&
 				previous.TVDB == v.TVDB && slices.Equal(previous.Parts, v.Parts) {
-				if !previous.sameMazeClaim(v) || (previous.Variant != nil || v.Variant != nil) && previous.ID != v.ID {
+				if !previous.sameMazeClaim(v) || (previous.Variant != nil || v.Variant != nil) && previous.ID != v.ID ||
+					job.ReviewKind == reviewMaze && !slices.Equal(job.ReviewEpisodes, v.reviewEpisodes) {
 					return "", errGrabConflict
 				}
 				if err := rememberTitles(s.db, &job, v.SeasonTitles); err != nil {
@@ -322,7 +328,7 @@ func (s *Store) add(v Source, paused bool, category string, limit int64, index t
 		shared := previous.sharesFile(v)
 		sameKey := previous.claimKey() == key
 		overlap := index.episodeOverlap(previous, v)
-		if (previous.correctedEpisode() || v.correctedEpisode()) && previous.ID != v.ID && (shared || sameKey || overlap) {
+		if (previous.reviewKind() != "" || v.reviewKind() != "") && previous.ID != v.ID && (shared || sameKey || overlap) {
 			return "", errGrabConflict
 		}
 		if sameKey && previous.SonarrEpisodeID > 0 && v.SonarrEpisodeID > 0 && previous.SonarrEpisodeID != v.SonarrEpisodeID {
@@ -369,6 +375,9 @@ func (s *Store) add(v Source, paused bool, category string, limit int64, index t
 	if limit > 0 && active >= limit {
 		return "", errors.New("queue limit reached")
 	}
+	if v.reviewKind() != "" && v.transferCosts == nil {
+		return "", errQuoteRequired
+	}
 	// Retention may have run between request validation and admission.
 	if _, err = s.Source(v.ID); err != nil {
 		return "", err
@@ -379,20 +388,22 @@ func (s *Store) add(v Source, paused bool, category string, limit int64, index t
 	}
 	id := "SABnzbd_nzo_" + hex.EncodeToString(b)
 	status := "Queued"
-	review := v.Variant != nil || v.correctedEpisode() || v.MazeTitle != nil && v.MazeTitle.Review
+	kind := v.reviewKind()
+	review := kind != ""
 	if paused || review {
 		status = "Paused"
 	}
 	j := Job{Category: cat, ID: id, SourceID: v.ID, EpisodeKey: key, Name: v.jobName(), Size: v.Size, Status: status, Created: time.Now()}
 	j.TitleReview = review
-	if v.Variant != nil {
-		if !v.SeasonPack || len(v.seasonCosts) != len(v.Parts) {
-			return "", errSeasonUnavailable
-		}
-		j.PackRevision, j.SeasonCosts = 1, v.seasonCosts
-	}
 	if v.correctedEpisode() {
 		j.CorrectionFrom = v.Filename
+	}
+	if review {
+		j.ReviewKind, j.ReviewRevision, j.TransferCosts = kind, 1, v.transferCosts
+		j.ReviewEpisodes, j.MirrorLookup = v.reviewEpisodes, v.reviewMirrors
+		if !j.validReview(v) || !j.quoted(v) {
+			return "", errReview
+		}
 	}
 	j.RecoverySourceID = recoveryID
 	j.SeasonTitles = v.SeasonTitles
@@ -400,6 +411,7 @@ func (s *Store) add(v Source, paused bool, category string, limit int64, index t
 	if _, e := s.db.Exec("INSERT INTO jobs(id,episode_key,status,archived,data) VALUES(?,?,?,?,?)", id, key, status, 0, data); e != nil {
 		return "", e
 	}
+	hooks.reviewRequired(j)
 	log.Printf("job %s %s", id, strings.ToLower(status))
 	return id, nil
 }
@@ -422,6 +434,9 @@ func (s *Store) recheckTVClaim(id string, src Source, index tvIndex) error {
 	j, err := s.Job(id)
 	if err != nil || j.Archived || j.SourceID != src.ID || j.Status != "Downloading" {
 		return errInterrupted
+	}
+	if err := s.checkMazeClaim(src); err != nil {
+		return err
 	}
 	return s.checkTVClaimLocked(&j, src, index)
 }
@@ -676,9 +691,12 @@ func (s *Store) initSecurity(version int, jobs []Job) error {
 			return e
 		}
 	}
-	// Older adapters cannot enforce TVDB episode claims or title approvals.
-	if version < 9 {
-		if _, e = tx.Exec("PRAGMA user_version=9"); e != nil {
+	// Older adapters allow unversioned approvals and unpaid-to-paid retries.
+	if version < 10 {
+		if e = migrateReviews(tx, jobs); e != nil {
+			return e
+		}
+		if _, e = tx.Exec("PRAGMA user_version=10"); e != nil {
 			return e
 		}
 	}
