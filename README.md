@@ -28,7 +28,7 @@ Copy [compose.yaml](compose.yaml) into an empty directory. The example assumes t
 ```yaml
 services:
   twojlimitarr:
-    image: ghcr.io/cojoj/twojlimitarr:0.16.0
+    image: ghcr.io/cojoj/twojlimitarr:0.17.0
     user: "1000:1000"
     read_only: true
     tmpfs:
@@ -121,7 +121,7 @@ docker run -d \
   -v "$PWD/downloads:/downloads" \
   -p 127.0.0.1:8486:8486 \
   --restart unless-stopped \
-  ghcr.io/cojoj/twojlimitarr:0.16.0
+  ghcr.io/cojoj/twojlimitarr:0.17.0
 ```
 
 ## Parameters
@@ -191,7 +191,7 @@ For API clients, `/api?mode=queue&output=json` returns a display string in `queu
 | Setting | Function |
 | --- | --- |
 | `PREFERRED_HOSTS` | Comma-separated [file hosts](#preferred-file-hosts-and-fallback), in order of preference. Empty by default. |
-| `HOST_FALLBACK_ENABLED` | Group matching results and check up to two other hosts if a file is unavailable. Off by default. |
+| `HOST_FALLBACK_ENABLED` | Group matching results from up to three hosts. Try alternatives for unavailable files and reuse finished copies when server downloads are enabled. Off by default. |
 | `ARR_FAILURE_RECOVERY_ENABLED` | Allow [automatic failure recovery](#automatic-failure-recovery) for unavailable episodes and movies. Requires a connected library and a balance reserve or daily GiB limit. Off by default. |
 | `SONARR_QUALITY_UPGRADES_ENABLED` | Allow [quality upgrades](#quality-upgrades) for individual episodes. Requires Sonarr and a balance reserve or daily GiB limit. Off by default. |
 | `RADARR_QUALITY_UPGRADES_ENABLED` | Allow [quality upgrades](#quality-upgrades) for movies. Requires Radarr and a balance reserve or daily GiB limit. Off by default. |
@@ -225,7 +225,10 @@ Set either option independently. Replace the example hosts with TwojLimit hostin
 
 - **Ranking** puts preferred hosts first before pagination. Names are case-insensitive. Subdomains of a configured domain share one fallback slot unless you list them separately. The most specific domain wins. Unlisted hosts remain eligible. RSS uses the latest set of mirrors and keeps the original discovery date. Arr clients can apply their own sorting.
 - **Fallback** groups results from one search with the same exact filename, byte count, category and library identifiers. It keeps one result with up to two alternative hosts. These are metadata matches. The files could still differ, so enable fallback only if you accept that risk.
-- **Before spending**, the adapter checks the selected file. It tries the next host only for explicit unavailability messages in `files/check`, such as `file not found`. Code 3 qualifies only with the Polish host connection error that recommends another link. Unknown errors and bare numeric codes stop the job. If the check reports a byte count, it must match the search result. The chosen host's transfer quote and download mode apply. Configure [transfer limits](#transfer-limits) to cap spending.
+- **Reuse across hosts** requires both `HOST_FALLBACK_ENABLED` and `SERVER_DOWNLOADS_ENABLED`. On the first attempt for a grouped file, the adapter checks your server list even when the preferred host offers a direct download. It chooses the first finished copy in host order with an exact source URL, filename and byte count. For example, a finished copy on the second host takes priority over a new purchase on the first. An unreadable listing, ambiguous match or unsafe link stops the job for review. The local byte cap still applies.
+- **Before selection**, a restart or pause preserves an unfinished mirror check. If the preferred host is offline, the adapter checks the group again after checking the other hosts, even if all of them are offline. A failed server copy can give way to a finished copy on another host, but cannot trigger a new purchase.
+- **On retry**, the adapter remembers verified pending and finished copies even if selection was interrupted or another entry caused the check to fail. If a known copy disappears, changes ID or moves to another URL, the job stops for review. Once the adapter has seen a finished copy or an ambiguous match, a retry can reuse a verified finished copy but cannot make a new purchase. To request a new purchase, check your TwojLimit account first, then remove the job and grab it again.
+- **New purchases** follow the original host order when no ready copy matches. The adapter tries the next host for a new purchase only after an explicit unavailability message in `files/check`, such as `file not found`. Code 3 qualifies only with the Polish host connection error that recommends another link. Unknown errors and bare numeric codes stop the job. If the check reports a byte count, it must match the search result. The chosen host's transfer quote and download mode apply. Configure [transfer limits](#transfer-limits) to cap spending.
 - **After selection**, a timeout, failed download or uncertain charge stops the job without switching hosts. Retries, restarts and partial downloads stay on the selected host. Search again to pick up new mirrors.
 
 ### Automatic failure recovery
@@ -240,7 +243,7 @@ Connect [Sonarr](#sonarr-library) or [Radarr](#radarr-library) and configure the
 
 Recovery applies to new, library-matched single videos grabbed with an explicit matching Arr category. Prowlarr's `*`, omitted categories and older jobs keep manual retry. Repeating the same grab returns the same job ID. A different release or owner cannot reuse a recovery job's ID while it holds the title.
 
-On the first attempt, TwojLimit must explicitly report the selected link unavailable in `files/check`. A conflicting message stops recovery and host fallback. With [host fallback](#preferred-file-hosts-and-fallback) enabled, every attached mirror must also be unavailable. The adapter rechecks library eligibility and confirms that the job has no transfer reservation or partial data. It then moves the job to SABnzbd history as **Failed**, freeing the queue slot and title for a different grab.
+On the first attempt, TwojLimit must explicitly report the selected link unavailable in `files/check`. A conflicting message stops recovery and host fallback. With [host fallback](#preferred-file-hosts-and-fallback) enabled, every attached mirror must also be unavailable. When both mirror fallback and server downloads are enabled for a grouped grab, a final server check must also rule out an existing copy. The adapter rechecks library eligibility and confirms that the job has no transfer reservation or partial data. It then moves the job to SABnzbd history as **Failed**, freeing the queue slot and title for a different grab.
 
 Sonarr or Radarr chooses the replacement. Its search settings, blocklist and available releases determine whether it finds one. A replacement through TwojLimitarr uses the same [transfer limits](#transfer-limits) as any other grab, including upgrades. Other download clients are outside these limits.
 
@@ -262,7 +265,7 @@ Some hosts require TwojLimit to fetch the file to your account first. To allow t
 
 When TwojLimit marks a file for server download (`sdownload=1`), the adapter checks your account for an existing copy with the same source URL, filename and byte size. It reuses a unique match. If an entry could be the same file but lacks a usable source URL, the job stops before spending transfer. Check the file list in your account before retrying.
 
-If there is no match, the adapter applies the configured transfer limits before submitting a single server request. Other files use direct downloads. The adapter never automatically switches modes after a failed request.
+If there is no match, the adapter applies the configured transfer limits before submitting a single server request. Other files use direct downloads unless [host fallback](#preferred-file-hosts-and-fallback) finds a finished copy. The adapter never automatically switches modes after a failed request.
 
 - During preparation the queue shows **Downloading** with zero local speed. The adapter checks every ten seconds for up to two hours. If all local slots are busy when the file is ready, the adapter waits for a slot and refreshes the link. It checks the library again before transferring a matched item.
 - When preparation slots are full, jobs that need another slot stay **Queued**. The adapter checks their quotes and watches the regular server listings for their files. Ambiguous matches stop the job for review even if the next listing changes. Once the adapter identifies a copy, it remembers the server ID across restarts. A missing or mismatched copy stops the job and releases its disk reservation.
@@ -541,7 +544,7 @@ SQLite may need temporary files during a migration. If you use an older Compose 
 
 If startup fails with `disk I/O error (6410)`, check that `/tmp` is writable. The example allows up to 64 MiB. Increase it if your database needs more space.
 
-Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.16.0`, then run:
+Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.17.0`, then run:
 
 ```sh
 docker compose pull
@@ -549,6 +552,8 @@ docker compose up -d --wait
 ```
 
 `latest` follows tested releases. The `main` tag only updates during private development. To follow releases automatically, use `:latest` and configure your container manager to pull and recreate the container when the image changes.
+
+Version 0.17.0 automatically checks for finished copies across grouped hosts when both host fallback and server downloads are enabled. This adds a server listing request for grouped direct downloads. Existing selections stay pinned. There is no database migration from 0.16.0.
 
 Version 0.16.0 automatically separates server preparation from local transfers when `SERVER_DOWNLOADS_ENABLED=true`. Review your [transfer limits](#transfer-limits) before upgrading because more jobs can be active at once. There is no database migration from 0.15.0.
 

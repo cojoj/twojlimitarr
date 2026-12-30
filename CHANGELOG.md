@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.17.0
+
+### Reuse finished copies across file hosts
+
+With `HOST_FALLBACK_ENABLED=true` and `SERVER_DOWNLOADS_ENABLED=true`, a new grouped grab can reuse a finished TwojLimit copy on another host, even when the preferred host is available. The adapter checks only the URLs in the original group and requires the same filename and byte count.
+
+The first matching ready copy in host order wins. Retries and restarts preserve verified pending and finished copy IDs, even if selection was interrupted. Ambiguous matches and conflicting account responses stop the job for review. The adapter checks the server list again before reporting a grouped release unavailable to Sonarr or Radarr. Reused files count toward the local byte cap without a new transfer reservation.
+
+No new settings or database migration are required from 0.16.0.
+
 ## 0.16.0
 
 ### Download ready files while TwojLimit prepares others

@@ -436,11 +436,20 @@ func (q *Queue) Process(parent context.Context, id string) bool {
 		return false
 	}
 	var firstAttempt bool
+	var claimed Job
+	var src Source
+	var sourceErr error
 	e := q.store.Mutate(id, func(j *Job) error {
 		if !q.runnable(*j, q.now()) {
 			return errInterrupted
 		}
+		src, sourceErr = q.store.Source(j.SourceID)
 		firstAttempt = j.Started.IsZero() && j.AttemptID == 0 && j.Downloaded == 0 && j.Validator == "" && j.Server == nil
+		// Record unfinished selection before the worker can be interrupted.
+		// Jobs already started by older versions keep their chosen host.
+		if firstAttempt && q.hostFallback && q.serverDownloads && j.PendingCopyID == "" && len(src.Mirrors) > 0 && len(src.Parts) == 0 {
+			j.MirrorLookup = &mirrorLookup{}
+		}
 		j.Status = "Downloading"
 		j.RecoveryPending = false
 		j.RetryAt = 0
@@ -449,6 +458,7 @@ func (q *Queue) Process(parent context.Context, id string) bool {
 		}
 		j.Started = time.Now()
 		j.Error = ""
+		claimed = *j
 		return nil
 	})
 	if e != nil {
@@ -458,7 +468,10 @@ func (q *Queue) Process(parent context.Context, id string) bool {
 	active := &activeDownload{cancel: cancel}
 	q.active[id] = active
 	q.actionMu.Unlock()
-	e = q.process(ctx, id, firstAttempt, &active.meter)
+	e = sourceErr
+	if e == nil {
+		e = q.process(ctx, claimed, src, firstAttempt, &active.meter)
+	}
 	q.actionMu.Lock()
 	defer q.actionMu.Unlock()
 	delete(q.active, id)
@@ -568,15 +581,9 @@ type downloadError struct{ message string }
 
 func (e *downloadError) Error() string { return e.message }
 func fail(s string) error              { return &downloadError{s} }
-func (q *Queue) process(ctx context.Context, id string, firstAttempt bool, meter *transferMeter) error {
-	j, e := q.store.Job(id)
-	if e != nil {
-		return e
-	}
-	s, e := q.store.Source(j.SourceID)
-	if e != nil {
-		return e
-	}
+func (q *Queue) process(ctx context.Context, j Job, s Source, firstAttempt bool, meter *transferMeter) error {
+	id := j.ID
+	var e error
 	if err := s.checkArchive(q.archives); err != nil {
 		return fail(err.Error())
 	}
@@ -627,8 +634,16 @@ func (q *Queue) process(ctx context.Context, id string, firstAttempt bool, meter
 	if q.maxFileBytes > 0 && s.Size > q.maxFileBytes {
 		return fail("download exceeds file limit")
 	}
+	if j.MirrorLookup != nil && partErr == nil {
+		if !firstAttempt {
+			return fail("unexpected partial file during mirror selection")
+		}
+		if _, err := q.pinHost(ctx, id, s, s, ""); err != nil {
+			return err
+		}
+	}
 	if e = q.download(ctx, j, &s, part, firstAttempt && errors.Is(partErr, os.ErrNotExist), meter); e != nil {
-		if e == errHostsUnavailable && q.canReportFailure(ctx, j, s) && q.root.Remove(folder) == nil {
+		if e == errHostsUnavailable && firstAttempt && q.canReportFailure(ctx, j, s) && q.root.Remove(folder) == nil {
 			return errReleaseUnavailable
 		}
 		return e

@@ -116,7 +116,9 @@ type Job struct {
 	RetryAt    int64           `json:",omitempty"`
 	AttemptID  int64           `json:",omitempty"`
 	Server     *ServerTransfer `json:",omitempty"`
-	// A copy discovered by another job's poll still needs local byte accounting.
+
+	MirrorLookup *mirrorLookup `json:",omitempty"`
+	// A pinned copy still needs local byte accounting.
 	PendingCopyID string `json:",omitempty"`
 
 	Volume         int      `json:",omitempty"`

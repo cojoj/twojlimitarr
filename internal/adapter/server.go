@@ -58,7 +58,7 @@ func (p *TwojLimit) serverFiles(ctx context.Context) ([]serverFile, error) {
 		return nil, err
 	}
 	var files []serverFile
-	if json.Unmarshal(result["files"], &files) != nil || files == nil {
+	if !validAccountStatus(result) || json.Unmarshal(result["files"], &files) != nil || files == nil {
 		return nil, errors.New("invalid TwojLimit server file list")
 	}
 	return files, nil
@@ -77,23 +77,165 @@ func (q *Queue) listServerFiles(ctx context.Context) (serverProvider, []serverFi
 	return p, files, nil
 }
 
-func (q *Queue) prepareServer(ctx context.Context, src Source, pinned string) (serverProvider, *ServerTransfer, error) {
-	p, files, err := q.listServerFiles(ctx)
+// The original group order stays fixed until selection. Remember verified
+// IDs by position even if selection is interrupted, never temporary links.
+type mirrorLookup struct {
+	CopyIDs   map[int]string `json:"Pending,omitempty"`
+	SawReady  bool           `json:",omitempty"`
+	Ambiguous bool           `json:",omitempty"`
+}
+
+func (lookup *mirrorLookup) inspect(files []serverFile, src Source, index int) (string, error) {
+	file, err := matchServerFile(files, src, "")
 	if err != nil {
-		return nil, nil, err
+		lookup.Ambiguous = true
+		return "", err
 	}
+	if known := lookup.CopyIDs[index]; known != "" && (file == nil || file.ID.String() != known) {
+		return "", errServerMissing
+	}
+	if file == nil {
+		return "", nil
+	}
+	id := file.ID.String()
+	if _, err := matchServerFile(files, src, id); err != nil {
+		lookup.Ambiguous = true
+		return "", err
+	}
+	// A reassigned ID must not create a second binding on retry.
+	for other, known := range lookup.CopyIDs {
+		if other != index && known == id {
+			return "", errServerMissing
+		}
+	}
+	ready, err := file.ready()
+	if err != nil {
+		return "", err
+	}
+	if lookup.CopyIDs == nil {
+		lookup.CopyIDs = make(map[int]string)
+	}
+	lookup.CopyIDs[index] = id
+	if ready {
+		lookup.SawReady = true
+		return id, nil
+	}
+	return "", nil
+}
+
+// Scan every host even after a winner or an error. A later row may invalidate
+// an earlier choice, or identify a copy that a retry must remember.
+func (q *Queue) readyMirror(job Job, files []serverFile, src Source) (Source, string, error) {
+	lookup := job.MirrorLookup
+	count, sawReady, ambiguous := len(lookup.CopyIDs), lookup.SawReady, lookup.Ambiguous
+	var winner Source
+	var copyID string
+	var problem, failed error
+	for i := range len(src.Mirrors) + 1 {
+		candidate := src
+		if i > 0 {
+			candidate = src.withMirror(i - 1)
+		}
+		id, err := lookup.inspect(files, candidate, i)
+		switch {
+		case err == errServerDownloadFailed:
+			failed = err
+		case err != nil:
+			problem = err
+		case id != "" && copyID == "":
+			winner, copyID = candidate, id
+		}
+	}
+	if count != len(lookup.CopyIDs) || sawReady != lookup.SawReady || ambiguous != lookup.Ambiguous {
+		// A pause during the listing must keep the evidence too.
+		if err := q.store.Mutate(job.ID, func(j *Job) error {
+			if j.Archived || j.SourceID != src.ID || j.MirrorLookup == nil {
+				return errInterrupted
+			}
+			j.MirrorLookup = lookup
+			return nil
+		}); err != nil {
+			return Source{}, "", err
+		}
+	}
+	if problem != nil {
+		return Source{}, "", problem
+	}
+	if copyID != "" {
+		return winner, copyID, nil
+	}
+	if lookup.SawReady {
+		return Source{}, "", fail("previously finished server copy is no longer ready; check TwojLimit before retrying")
+	}
+	if lookup.Ambiguous {
+		return Source{}, "", fail("previous server copies were ambiguous; verify the account before starting a new grab")
+	}
+	return Source{}, "", failed
+}
+
+// Refresh after checking the alternatives, including before reporting
+// exhaustion to Arr. A server copy may have appeared during those checks.
+func (q *Queue) selectMirror(ctx context.Context, job Job, src *Source, quote FileQuote, offline bool) (FileQuote, serverProvider, *ServerTransfer, error) {
+	selected := *src
+	exhausted := false
+	for {
+		provider, files, err := q.listServerFiles(ctx)
+		if err != nil {
+			return FileQuote{}, nil, nil, err
+		}
+		ready, copyID, err := q.readyMirror(job, files, *src)
+		if err != nil {
+			return FileQuote{}, nil, nil, err
+		}
+		if copyID != "" {
+			selected = ready
+			quote = FileQuote{Server: true}
+		} else if exhausted {
+			if len(job.MirrorLookup.CopyIDs) != 0 {
+				return FileQuote{}, nil, nil, fail("hosts unavailable with a pending TwojLimit copy; retry when ready")
+			}
+			return FileQuote{}, nil, nil, errHostsUnavailable
+		} else if offline {
+			selected, quote, err = q.checkMirrors(ctx, *src)
+			exhausted = err == errHostsUnavailable
+			if err != nil && !exhausted {
+				return FileQuote{}, nil, nil, err
+			}
+			offline = false
+			continue
+		}
+		var server *ServerTransfer
+		if quote.Server {
+			server, err = serverTransferFor(files, selected, copyID)
+			if err != nil {
+				return FileQuote{}, nil, nil, err
+			}
+			copyID = server.ID
+		} else {
+			provider = nil
+		}
+		chosen, err := q.pinHost(ctx, job.ID, *src, selected, copyID)
+		if err != nil {
+			return FileQuote{}, nil, nil, err
+		}
+		*src = chosen
+		return quote, provider, server, nil
+	}
+}
+
+func serverTransferFor(files []serverFile, src Source, pinned string) (*ServerTransfer, error) {
 	file, err := matchServerFile(files, src, pinned)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if file == nil {
 		if pinned != "" {
-			return nil, nil, errServerMissing
+			return nil, errServerMissing
 		}
-		return p, &ServerTransfer{}, nil
+		return &ServerTransfer{}, nil
 	}
 	// Bind existing copies before yielding, even when every poller is busy.
-	return p, &ServerTransfer{ID: file.ID.String()}, nil
+	return &ServerTransfer{ID: file.ID.String()}, nil
 }
 
 func matchServerFile(files []serverFile, src Source, id string) (*serverFile, error) {
@@ -116,6 +258,8 @@ func matchServerFile(files []serverFile, src Source, id string) (*serverFile, er
 	return match, nil
 }
 
+var errServerDownloadFailed = fail("TwojLimit could not download the file to its server")
+
 func (f serverFile) ready() (bool, error) {
 	var status string
 	if json.Unmarshal(f.Status, &status) != nil {
@@ -131,7 +275,7 @@ func (f serverFile) ready() (bool, error) {
 		}
 		return true, nil
 	case "error_download":
-		return false, fail("TwojLimit could not download the file to its server")
+		return false, errServerDownloadFailed
 	case "pending", "initialization", "error_retry":
 		return false, nil
 	}
