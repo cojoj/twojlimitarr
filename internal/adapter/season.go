@@ -72,31 +72,42 @@ func (s *Sonarr) SeasonMissing(ctx context.Context, series, season, count int, n
 
 type seasonRelease struct{ title, ext, host, domain string }
 
-func seasonIdentity(s Source) (seasonRelease, bool) {
+func seasonIdentity(s Source) (seasonRelease, string, bool) {
 	name := s.Filename
 	m := episodePattern.FindStringSubmatch(name)
 	if s.VerifiedEpisode.ID != 0 || s.isUpgrade() || m == nil || !videoFile(name) || len(s.Parts) > 0 || !safeName(name) || !validSourceURL(s.URL) || s.Size <= 0 {
-		return seasonRelease{}, false
+		return seasonRelease{}, "", false
 	}
 	if multiEpisode.MatchString(name) || len(episodeToken.FindAllString(normalizeEpisodeTokens(name), 2)) != 1 {
-		return seasonRelease{}, false
+		return seasonRelease{}, "", false
 	}
 	ext := filepath.Ext(name)
 	suffix := strings.TrimSuffix(name[len(m[0])-1:], ext)
 	title := fmt.Sprintf("%sS%02d.COMPLETE%s", m[1], s.Season, suffix)
-	return seasonRelease{title, ext, s.Host, s.primary().domain()}, safeName(title)
+	return seasonRelease{title, ext, s.Host, s.primary().domain()}, suffix, safeName(title)
 }
 
-func (a *App) withSeasonPacks(ctx context.Context, index tvIndex, show Series, season int, rows []Source) ([]Source, error) {
+func (a *App) withSeasonPacks(ctx context.Context, index tvIndex, show Series, season int, rows, outsideSeason []Source) ([]Source, error) {
 	count := show.seasonCount(season)
 	if count == 0 {
 		return rows, nil
 	}
 	groups := map[seasonRelease][]SearchRow{}
 	mazeTitles := map[seasonRelease]*mazeTitle{}
-	for _, s := range rows {
-		k, ok := seasonIdentity(s)
+	var variants variantGroups
+	if a.Config.SeasonPackVariants && a.Queue.packVariants != nil {
+		variants = make(variantGroups)
+	}
+	candidates := rows
+	if len(outsideSeason) > 0 {
+		candidates = slices.Concat(rows, outsideSeason)
+	}
+	for _, s := range candidates {
+		k, suffix, ok := seasonIdentity(s)
 		if !ok {
+			continue
+		}
+		if variants != nil && !variants.collect(s, k, suffix, count) {
 			continue
 		}
 		parts, exists := groups[k]
@@ -113,24 +124,19 @@ func (a *App) withSeasonPacks(ctx context.Context, index tvIndex, show Series, s
 	}
 	var packs []Source
 	for k, parts := range groups {
-		if len(parts) != count {
+		// Check numbering across containers before giving a standard pack precedence.
+		key := k.withoutContainer()
+		if group := variants[key]; group != nil && group.conflict {
 			continue
 		}
-		pack := Source{
-			Filename: k.title, Host: k.host, URL: parts[0].URL, Category: classify(parts[0].Filename),
-			SeriesID: show.ID, TVDB: show.TVDB, Season: season, SeasonPack: true, Parts: parts, MazeTitle: mazeTitles[k],
-		}
-		urls := map[string]bool{}
-		for _, p := range parts {
-			if p.URL == "" || urls[p.URL] || p.Size > math.MaxInt64-pack.Size {
-				break
-			}
-			urls[p.URL] = true
-			pack.Size += p.Size
-		}
-		if len(urls) == count && (a.Config.MaxFileBytes == 0 || pack.Size <= a.Config.MaxFileBytes) {
+		if pack, ok := a.seasonSource(show, season, k, parts); ok {
+			pack.MazeTitle = mazeTitles[k]
 			packs = append(packs, pack)
+			delete(variants, key)
 		}
+	}
+	if len(variants) > 0 {
+		packs = a.withVariants(ctx, show, season, variants, packs)
 	}
 	if len(packs) == 0 {
 		return rows, nil
@@ -152,6 +158,25 @@ func (a *App) withSeasonPacks(ctx context.Context, index tvIndex, show Series, s
 	}
 	slices.SortFunc(packs, func(x, y Source) int { return strings.Compare(x.ID, y.ID) })
 	return append(packs, rows...), nil
+}
+
+func (a *App) seasonSource(show Series, season int, k seasonRelease, parts []SearchRow) (Source, bool) {
+	if len(parts) < 2 || len(parts) != show.seasonCount(season) {
+		return Source{}, false
+	}
+	pack := Source{
+		Filename: k.title, Host: k.host, URL: parts[0].URL, Category: classify(parts[0].Filename),
+		SeriesID: show.ID, TVDB: show.TVDB, Season: season, SeasonPack: true, Parts: parts,
+	}
+	urls := map[string]bool{}
+	for _, p := range parts {
+		if p.URL == "" || urls[p.URL] || p.Size <= 0 || p.Size > math.MaxInt64-pack.Size {
+			return Source{}, false
+		}
+		urls[p.URL] = true
+		pack.Size += p.Size
+	}
+	return pack, a.Config.MaxFileBytes == 0 || pack.Size <= a.Config.MaxFileBytes
 }
 
 func (index tvIndex) seasonTitles(id, season int, previous []string) []string {
@@ -182,6 +207,15 @@ func (q *Queue) checkSeason(ctx context.Context, s Source, show Series, index tv
 	}
 	if !missing {
 		return errSeasonUnavailable
+	}
+	if s.Variant != nil {
+		if q.packVariants == nil || !q.limits.requiresQuote() || s.MazeTitle != nil || show.ProfileID != s.Variant.Release.ProfileID {
+			return errSeasonUnavailable
+		}
+		match := q.parseSeason(ctx, s, show.ProfileID)
+		if match == nil || match.Release != s.Variant.Release || !slices.Equal(match.Episodes, s.Variant.Episodes) {
+			return errSeasonUnavailable
+		}
 	}
 	return nil
 }

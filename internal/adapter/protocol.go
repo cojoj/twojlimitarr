@@ -262,7 +262,7 @@ func (a *App) Sab(ctx context.Context, p url.Values, upload []byte) (any, error)
 				return nil, errors.New("unsupported queue action")
 			}
 			for _, id := range strings.Split(p.Get("value"), ",") {
-				if e := a.Queue.Action(id, action, p.Get("del_files") == "1"); e != nil {
+				if e := a.Queue.action(id, action, p.Get("del_files") == "1", p.Get("review_revision")); e != nil {
 					return nil, e
 				}
 			}
@@ -295,7 +295,30 @@ func (a *App) Sab(ctx context.Context, p url.Values, upload []byte) (any, error)
 			if j.Status == "Failed" && active {
 				v["status"] = "Paused"
 			}
-			if j.TitleReview && j.CorrectionFrom != "" {
+			if j.needsPackApproval() {
+				source, err := a.Store.Source(j.SourceID)
+				if err != nil || source.Variant == nil || len(source.Parts) != len(j.SeasonCosts) || j.Volume < 0 || j.Volume > len(source.Parts) {
+					v["error"] = "Season review unavailable. Remove this job and search again."
+				} else {
+					var total int64
+					var files []any
+					// Probing a synced file or polling a pinned server copy cannot buy it again.
+					next := j.Volume
+					if j.VolumeVerified || j.Server != nil || j.PendingCopyID != "" {
+						next++
+					}
+					for i, part := range source.Parts {
+						files = append(files, map[string]any{"filename": part.Filename, "size_bytes": part.Size, "max_transfer_bytes": j.SeasonCosts[i]})
+						if i >= next {
+							total += j.SeasonCosts[i]
+						}
+					}
+					v["season_files"], v["max_transfer_bytes"], v["completed_episodes"] = files, total, j.Volume
+					v["review_revision"] = j.PackRevision
+					v["error"] = strings.TrimSpace(j.Error + " Review season files and transfer limits before approving with the admin key.")
+				}
+				v["fail_message"] = v["error"]
+			} else if j.TitleReview && j.CorrectionFrom != "" {
 				v["original_filename"] = j.CorrectionFrom
 				v["error"] = "Review episode numbering and approve this job with the admin key"
 				v["fail_message"] = v["error"]

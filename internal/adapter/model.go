@@ -47,6 +47,7 @@ type Source struct {
 	SonarrEpisodeID int           `json:"sonarr_episode_id,omitempty"`
 	VerifiedEpisode episodeMatch  `json:"verified_episode,omitzero"`
 	SeasonPack      bool          `json:"season_pack,omitempty"`
+	Variant         *seasonMatch  `json:"season_variant,omitempty"`
 	seasonCosts     []int64
 	Parts           []SearchRow `json:"parts,omitempty"`
 	lastSeen        int64
@@ -152,6 +153,7 @@ type Job struct {
 	Volume         int      `json:",omitempty"`
 	VolumeVerified bool     `json:",omitempty"`
 	TitleReview    bool     `json:",omitempty"`
+	PackRevision   uint64   `json:",omitempty"`
 	CorrectionFrom string   `json:",omitempty"`
 	SeasonTitles   []string `json:",omitempty"`
 	SeasonCosts    []int64  `json:",omitempty"`

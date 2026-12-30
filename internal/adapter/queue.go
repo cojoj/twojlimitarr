@@ -31,6 +31,7 @@ var errInterrupted = errors.New("job interrupted")
 var errTransport = errors.New("download transport failed")
 var errSonarrCheck = errors.New("Sonarr eligibility check failed")
 var errEpisodeUnavailable = errors.New("episode is unmonitored or already exists in Sonarr")
+var errPackReview = errors.New("season approval missing or outdated; review the current queue entry")
 var rangePattern = regexp.MustCompile(`^bytes ([0-9]+)-([0-9]+)/([0-9]+)$`)
 
 type Queue struct {
@@ -50,6 +51,7 @@ type Queue struct {
 	failureRecovery bool
 	archives        bool
 	seasonPacks     bool
+	packVariants    *Sonarr
 	sonarrUpgrades  bool
 	radarrUpgrades  bool
 	maxFileBytes    int64
@@ -168,6 +170,20 @@ func (q *Queue) recheck(ctx context.Context, id string, src *Source) (tvIndex, e
 	index, err := q.matchLibrary(ctx, &matched)
 	if err != nil {
 		return nil, err
+	}
+	if matched.Variant != nil {
+		j, err := q.store.Job(id)
+		if err != nil || j.PackRevision < 2 || j.SourceID != matched.ID || j.Volume < 0 || j.Volume > len(matched.Parts) {
+			return nil, errSeasonUnavailable
+		}
+		// At publication Sonarr imports each original name independently.
+		if j.Volume == len(matched.Parts) {
+			if !q.verifyMembers(ctx, matched, 0) {
+				return nil, errSeasonUnavailable
+			}
+		} else if !q.verifyMember(ctx, matched, j.Volume) {
+			return nil, errSeasonUnavailable
+		}
 	}
 	if index != nil {
 		if err := q.store.recheckTVClaim(id, matched, index); err != nil {
@@ -386,10 +402,25 @@ func (q *Queue) Folder(id string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !validDownloadCategory(j.DownloadCategory()) {
+	if j.ID != id || !validDownloadCategory(j.DownloadCategory()) {
 		return "", errors.New("unsupported download category")
 	}
-	return filepath.Join(q.directory, j.DownloadCategory(), id), nil
+	return filepath.Join(q.directory, j.relativeFolder()), nil
+}
+
+func (j Job) relativeFolder() string {
+	name := j.ID
+	if j.PackRevision != 0 {
+		// Sonarr can interpret leading digits in the random ID as an
+		// absolute episode number. Map 0–9 to g–p, keeping a–f distinct.
+		name = "pack-" + strings.Map(func(r rune) rune {
+			if r >= '0' && r <= '9' {
+				return 'g' + (r - '0')
+			}
+			return r
+		}, strings.TrimPrefix(j.ID, "SABnzbd_nzo_"))
+	}
+	return filepath.Join(j.DownloadCategory(), name)
 }
 func (q *Queue) Add(ctx context.Context, id string, paused bool, category string) (string, error) {
 	if !q.enabled {
@@ -419,6 +450,14 @@ func (q *Queue) Add(ctx context.Context, id string, paused bool, category string
 	}
 	if q.maxFileBytes > 0 && s.Size > q.maxFileBytes {
 		return "", errors.New("download exceeds file limit")
+	}
+	if s.Variant != nil {
+		if !q.verifyMembers(ctx, s, 0) {
+			return "", errSeasonUnavailable
+		}
+		if err := q.checkParts(ctx, &s, 0); err != nil {
+			return "", err
+		}
 	}
 	return q.store.add(s, paused, category, q.maxQueue, index, q.recoveryTime())
 }
@@ -649,6 +688,9 @@ func fail(s string) error              { return &downloadError{s} }
 func (q *Queue) process(ctx context.Context, j Job, s Source, firstAttempt bool, meter *transferMeter) error {
 	id := j.ID
 	var e error
+	if (j.PackRevision != 0) != (s.Variant != nil) || s.Variant != nil && (j.PackRevision < 2 || j.TitleReview || len(j.SeasonCosts) != len(s.Parts)) {
+		return fail("season approval missing; remove the job and search again")
+	}
 	// Older versions can rewrite a job without its correction metadata.
 	if s.correctedEpisode() && (j.CorrectionFrom != s.Filename || j.Name != s.jobName()) {
 		return fail("episode correction changed; remove the job and search again")
@@ -665,7 +707,7 @@ func (q *Queue) process(ctx context.Context, j Job, s Source, firstAttempt bool,
 	if !validDownloadCategory(j.DownloadCategory()) {
 		return fail("unsupported download category")
 	}
-	folder := filepath.Join(j.DownloadCategory(), id)
+	folder := j.relativeFolder()
 	create := folder
 	if s.SeasonPack {
 		create = j.DownloadCategory()
@@ -1017,6 +1059,10 @@ func (q *Queue) transfer(ctx context.Context, id string, source Source, raw, par
 	return nil
 }
 func (q *Queue) Action(id, action string, deleteData bool) error {
+	return q.action(id, action, deleteData, "")
+}
+
+func (q *Queue) action(id, action string, deleteData bool, revision string) error {
 	if !q.enabled {
 		return ErrDisabled
 	}
@@ -1045,12 +1091,24 @@ func (q *Queue) Action(id, action string, deleteData bool) error {
 			j.Status = "Paused"
 			j.RetryAt = 0
 			j.Error = ""
+			// A direct link is not persisted. Resuming an unfinished paid
+			// episode would submit a new request, unlike polling a server job.
+			if j.PackRevision != 0 && j.AttemptID != 0 && j.Server == nil && !j.VolumeVerified {
+				j.TitleReview = true
+				j.Error = "Direct transfer interrupted. Check TwojLimit for charges before approving another attempt."
+			}
 		case "approve", "resume", "retry":
-			if (action == "approve") != (j.TitleReview && j.CorrectionFrom != "") ||
+			if (action == "approve") != (j.needsPackApproval() || j.TitleReview && j.CorrectionFrom != "") ||
 				(j.TitleReview && action == "retry") || (j.Status != "Paused" && j.Status != "Failed") {
 				return errors.New("job cannot be resumed")
 			}
-			if j.Status == "Failed" {
+			if j.needsPackApproval() {
+				// Consume this review in the same store mutation as queueing.
+				if revision != strconv.FormatUint(j.PackRevision, 10) {
+					return errPackReview
+				}
+				j.PackRevision++
+			} else if j.Status == "Failed" {
 				j.SeasonCosts = nil
 			}
 			j.TitleReview = false

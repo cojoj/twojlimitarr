@@ -44,6 +44,9 @@ func NewApp(c Config, s *Store, p Provider, cat Catalog, q *Queue) *App {
 	q.limits = c.Limits
 	q.serverDownloads = c.ServerDownloadsEnabled
 	q.seasonPacks = c.SeasonPacksEnabled
+	if c.SeasonPackVariants && c.SeasonPacksEnabled {
+		q.packVariants = NewSonarr(c.SonarrURL, c.SonarrKey)
+	}
 	q.sonarrUpgrades = c.SonarrUpgrades
 	q.correctNumbers = c.SonarrEpisodeCorrections
 	q.radarrUpgrades = c.RadarrUpgrades
@@ -195,6 +198,8 @@ func (a *App) searchEpisodes(ctx context.Context, index tvIndex, shows []Series,
 			queries = append(queries[:min(len(queries), maxTitleQueries-1)], seasonQuery)
 		}
 	}
+	var outsideSeason []Source
+	count := show.seasonCount(season)
 	accept := func(query string, src *Source) bool {
 		owner, parsed := index.episode(src.mediaName())
 		if season != anySeason && season != parsed.season {
@@ -235,6 +240,11 @@ func (a *App) searchEpisodes(ctx context.Context, index tvIndex, shows []Series,
 		}
 		src.SeriesID, src.TVDB = show.ID, show.TVDB
 		src.Season, src.Episode = parsed.season, parsed.number
+		// Upgrade filtering drops unknown episodes before grouping. They
+		// still disprove a complete release, even when hidden as singles.
+		if packs && a.Config.SeasonPackVariants && targets != nil && (src.Episode < 1 || src.Episode > count) {
+			outsideSeason = append(outsideSeason, *src)
+		}
 		return true
 	}
 	rows, err := a.collectQueries(ctx, prefix, queries, accept, func(src Source) bool {
@@ -247,7 +257,7 @@ func (a *App) searchEpisodes(ctx context.Context, index tvIndex, shows []Series,
 		rows = a.Queue.filterCorrections(ctx, index, rows)
 	}
 	if packs && len(rows) > 1 {
-		rows, err = a.withSeasonPacks(ctx, index, show, season, rows)
+		rows, err = a.withSeasonPacks(ctx, index, show, season, rows, outsideSeason)
 		if err != nil {
 			return nil, err
 		}

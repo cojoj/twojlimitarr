@@ -31,6 +31,7 @@ type Config struct {
 	SonarrEpisodeTitles                                bool
 	SonarrEpisodeCorrections                           bool
 	HostFallbackEnabled, SeasonPacksEnabled            bool
+	SeasonPackVariants                                 bool
 	FailureRecoveryEnabled                             bool
 	SonarrUpgrades, RadarrUpgrades                     bool
 	RSSSince                                           time.Time
@@ -185,6 +186,7 @@ func LoadConfig() (Config, error) {
 		{"TVMAZE_SEASON_TITLES_ENABLED", &c.TVMazeSeasonTitles},
 		{"SONARR_EPISODE_TITLE_MATCHING_ENABLED", &c.SonarrEpisodeTitles},
 		{"SONARR_EPISODE_NUMBER_CORRECTION_ENABLED", &c.SonarrEpisodeCorrections},
+		{"SEASON_PACK_VARIANTS_ENABLED", &c.SeasonPackVariants},
 	} {
 		if *opt.dst, err = flag(opt.name); err != nil {
 			return c, err
@@ -195,6 +197,9 @@ func LoadConfig() (Config, error) {
 		if *opt.dst && c.DownloadsEnabled && !c.Limits.requiresQuote() {
 			return c, fmt.Errorf("%s with downloads requires MIN_TRANSFER_REMAINING_GIB or DAILY_TRANSFER_LIMIT_GIB", opt.name)
 		}
+	}
+	if c.SeasonPackVariants && !c.SeasonPacksEnabled {
+		return c, errors.New("SEASON_PACK_VARIANTS_ENABLED requires SEASON_PACKS_ENABLED")
 	}
 	if c.SonarrEpisodeCorrections && !c.SonarrEpisodeTitles {
 		return c, errors.New("SONARR_EPISODE_NUMBER_CORRECTION_ENABLED requires SONARR_EPISODE_TITLE_MATCHING_ENABLED")

@@ -307,7 +307,7 @@ func (s *Store) add(v Source, paused bool, category string, limit int64, index t
 		if index.seasonOverlap(previous, v) {
 			if previous.SeasonPack && v.SeasonPack && previous.SeriesID == v.SeriesID &&
 				previous.TVDB == v.TVDB && slices.Equal(previous.Parts, v.Parts) {
-				if !previous.sameMazeClaim(v) {
+				if !previous.sameMazeClaim(v) || (previous.Variant != nil || v.Variant != nil) && previous.ID != v.ID {
 					return "", errGrabConflict
 				}
 				if err := rememberTitles(s.db, &job, v.SeasonTitles); err != nil {
@@ -379,12 +379,18 @@ func (s *Store) add(v Source, paused bool, category string, limit int64, index t
 	}
 	id := "SABnzbd_nzo_" + hex.EncodeToString(b)
 	status := "Queued"
-	review := v.correctedEpisode() || v.MazeTitle != nil && v.MazeTitle.Review
+	review := v.Variant != nil || v.correctedEpisode() || v.MazeTitle != nil && v.MazeTitle.Review
 	if paused || review {
 		status = "Paused"
 	}
 	j := Job{Category: cat, ID: id, SourceID: v.ID, EpisodeKey: key, Name: v.jobName(), Size: v.Size, Status: status, Created: time.Now()}
 	j.TitleReview = review
+	if v.Variant != nil {
+		if !v.SeasonPack || len(v.seasonCosts) != len(v.Parts) {
+			return "", errSeasonUnavailable
+		}
+		j.PackRevision, j.SeasonCosts = 1, v.seasonCosts
+	}
 	if v.correctedEpisode() {
 		j.CorrectionFrom = v.Filename
 	}

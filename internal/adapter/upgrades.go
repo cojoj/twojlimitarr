@@ -67,6 +67,7 @@ type profileItem struct {
 }
 
 type qualityProfile struct {
+	MinFormatScore *int          `json:"minFormatScore"`
 	ID             int           `json:"id"`
 	UpgradeAllowed bool          `json:"upgradeAllowed"`
 	Cutoff         int           `json:"cutoff"`
