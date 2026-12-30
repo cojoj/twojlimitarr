@@ -54,6 +54,7 @@ func (p *fakeProvider) Download(_ context.Context, _ string, reserve func() erro
 
 type fakeCatalog struct {
 	seasonMissing func(int, int, int) bool
+	seasonIDs     []int
 	exists        atomic.Bool
 	err           error
 	shows         []Series
@@ -61,8 +62,18 @@ type fakeCatalog struct {
 }
 
 func (c *fakeCatalog) Series(context.Context) ([]Series, error) { return c.shows, c.err }
-func (c *fakeCatalog) SeasonMissing(_ context.Context, id, season, count int, _ time.Time) (bool, error) {
-	return c.seasonMissing != nil && c.seasonMissing(id, season, count), c.err
+func (c *fakeCatalog) MissingSeason(_ context.Context, id, season, count int, _ time.Time) ([]int, error) {
+	if c.seasonMissing == nil || !c.seasonMissing(id, season, count) {
+		return nil, c.err
+	}
+	if c.seasonIDs != nil {
+		return c.seasonIDs, c.err
+	}
+	ids := make([]int, count)
+	for i := range ids {
+		ids[i] = 101 + i
+	}
+	return ids, c.err
 }
 func (c *fakeCatalog) QualityProfiles(context.Context) (qualityProfiles, error) {
 	return nil, errSonarrCheck
@@ -70,7 +81,10 @@ func (c *fakeCatalog) QualityProfiles(context.Context) (qualityProfiles, error) 
 func (c *fakeCatalog) UpgradeTargets(context.Context, Series, qualityProfiles) (upgradeTargets, error) {
 	return nil, errSonarrCheck
 }
-func (c *fakeCatalog) EligibleEpisode(context.Context, Source, Series) (int, bool, error) {
+func (c *fakeCatalog) EligibleEpisode(_ context.Context, s Source, _ Series) (int, bool, error) {
+	if s.MazeTitle != nil && s.MazeTitle.Review {
+		return 100 + s.Episode, !c.exists.Load(), c.err
+	}
 	return 0, !c.exists.Load(), c.err
 }
 func (c *fakeCatalog) Candidates(context.Context, time.Time, time.Time, qualityProfiles) ([]Candidate, []Series, error) {

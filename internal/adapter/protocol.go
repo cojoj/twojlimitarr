@@ -295,35 +295,25 @@ func (a *App) Sab(ctx context.Context, p url.Values, upload []byte) (any, error)
 			if j.Status == "Failed" && active {
 				v["status"] = "Paused"
 			}
-			if j.needsPackApproval() {
-				source, err := a.Store.Source(j.SourceID)
-				if err != nil || source.Variant == nil || len(source.Parts) != len(j.SeasonCosts) || j.Volume < 0 || j.Volume > len(source.Parts) {
-					v["error"] = "Season review unavailable. Remove this job and search again."
-				} else {
-					var total int64
-					var files []any
-					// Probing a synced file or polling a pinned server copy cannot buy it again.
-					next := j.Volume
-					if j.VolumeVerified || j.Server != nil || j.PendingCopyID != "" {
-						next++
+			if j.needsApproval() {
+				review := a.Queue.reviewEntry(j, nil)
+				v["review_revision"], v["max_transfer_bytes"] = review.Revision, review.Maximum
+				message := review.Message
+				if len(review.Files) > 0 {
+					switch j.ReviewKind {
+					case reviewCorrection:
+						v["original_filename"] = j.CorrectionFrom
+						message += " Review episode numbering and approve this job with the admin key."
+					case reviewMaze:
+						message += " Review the TVmaze title and approve this job with the admin key."
+					case reviewVariant:
+						message += " Review season files and transfer limits before approving with the admin key."
 					}
-					for i, part := range source.Parts {
-						files = append(files, map[string]any{"filename": part.Filename, "size_bytes": part.Size, "max_transfer_bytes": j.SeasonCosts[i]})
-						if i >= next {
-							total += j.SeasonCosts[i]
-						}
+					if len(review.Files) > 1 {
+						v["season_files"], v["completed_episodes"] = review.Files, j.Volume
 					}
-					v["season_files"], v["max_transfer_bytes"], v["completed_episodes"] = files, total, j.Volume
-					v["review_revision"] = j.PackRevision
-					v["error"] = strings.TrimSpace(j.Error + " Review season files and transfer limits before approving with the admin key.")
 				}
-				v["fail_message"] = v["error"]
-			} else if j.TitleReview && j.CorrectionFrom != "" {
-				v["original_filename"] = j.CorrectionFrom
-				v["error"] = "Review episode numbering and approve this job with the admin key"
-				v["fail_message"] = v["error"]
-			} else if j.TitleReview {
-				v["error"] = "Review the TVmaze title and resume with the admin key to approve"
+				v["error"] = strings.TrimSpace(message)
 				v["fail_message"] = v["error"]
 			} else if j.Status == "Failed" || j.RetryAt > 0 {
 				v["error"] = j.Error

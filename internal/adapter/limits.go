@@ -21,6 +21,7 @@ func (l TransferLimits) requiresQuote() bool {
 }
 
 const gib = 1 << 30
+const reserveMargin = (gib + 99) / 100
 
 // Keep the decimal conversion exact to the byte, rounding down.
 func gibBytes(value string) (int64, error) {
@@ -140,7 +141,7 @@ func (q *Queue) submit(ctx context.Context, id string, src *Source, fresh bool) 
 		if err != nil && !offline {
 			// A failed initial quote keeps the original host on manual retry.
 			// Never discard an outstanding listing check from a prior attempt.
-			if fresh {
+			if fresh && j.ReviewKind == "" {
 				if _, pinErr := q.pinHost(ctx, id, *src, *src, ""); pinErr != nil {
 					return "", nil, pinErr
 				}
@@ -178,7 +179,13 @@ func (q *Queue) submit(ctx context.Context, id string, src *Source, fresh bool) 
 		}
 		server, err = serverTransferFor(files, file, j.PendingCopyID)
 		if err != nil {
+			if j.ReviewKind != "" && j.PendingCopyID == "" {
+				return "", nil, listingConflict(files, *src, j.Volume, err)
+			}
 			return "", nil, err
+		}
+		if bound, held := j.ReviewCopies[j.Volume]; held && server.ID != bound {
+			return "", nil, errServerMissing
 		}
 		if server.ID != "" && j.PendingCopyID == "" {
 			// A budget pause or restart must not turn a known copy into a purchase.
@@ -202,6 +209,9 @@ func (q *Queue) submit(ctx context.Context, id string, src *Source, fresh bool) 
 	charge, err := q.transferCost(quote)
 	if err != nil {
 		return "", nil, err
+	}
+	if j.ReviewKind != "" && !src.SeasonPack && (!j.quoted(*src) || charge > j.TransferCosts[0]) {
+		return "", nil, errReviewPrice
 	}
 	if !src.SeasonPack && q.limits.Reserve > 0 && charge > 0 {
 		if err := q.checkBalance(ctx, charge); err != nil {
@@ -391,9 +401,8 @@ func (q *Queue) checkBalance(ctx context.Context, charge int64) error {
 		return fail("could not reconcile TwojLimit transfer balance")
 	}
 	// Leave room for rounding in the provider's displayed standard balance.
-	const margin = (gib + 99) / 100
 	covers := func(balance int64) bool {
-		return balance >= q.limits.Reserve && balance-q.limits.Reserve-margin >= charge
+		return balance >= q.limits.Reserve && balance-q.limits.Reserve-reserveMargin >= charge
 	}
 	if covers(available) {
 		return nil
@@ -431,6 +440,20 @@ func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int
 	if src.SeriesID > 0 || src.genericEpisode() {
 		if err := s.checkTVClaimLocked(&j, src, index); err != nil {
 			return 0, fail(err.Error())
+		}
+	}
+	if !j.approvedFor(src) {
+		return 0, errReview
+	}
+	if j.ReviewKind != "" {
+		if j.Volume >= len(j.TransferCosts) || !q.limits.requiresQuote() || j.AttemptID != 0 || j.VolumeVerified {
+			return 0, errReview
+		}
+		if bound, held := j.ReviewCopies[j.Volume]; held && (server == nil || server.ID != bound) {
+			return 0, errReview
+		}
+		if charge > j.TransferCosts[j.Volume] {
+			return 0, errReviewPrice
 		}
 	}
 	if j.PendingCopyID != "" && (server == nil || server.ID != j.PendingCopyID) {

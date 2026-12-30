@@ -72,13 +72,9 @@ func (q *Queue) verifySeason(s Source, folder string, j Job) error {
 
 var errSeasonPrice = fail("season episode price changed; retry to refresh quotes")
 
-func (j Job) needsPackApproval() bool {
-	return j.PackRevision != 0 && (j.TitleReview || j.Status == "Failed")
-}
-
 func (s Source) priceChange() error {
-	if s.Variant != nil {
-		return fail("season price exceeds approval; check charges before removing and searching again")
+	if s.reviewKind() != "" {
+		return errReviewPrice
 	}
 	return errSeasonPrice
 }
@@ -88,24 +84,24 @@ func (q *Queue) checkSeasonPrices(ctx context.Context, j Job, s *Source) error {
 	if s.Variant != nil && !q.verifyMembers(ctx, *s, j.Volume) {
 		return fail(errSeasonUnavailable.Error())
 	}
-	if err := q.checkParts(ctx, s, j.Volume); err != nil {
+	if err := q.checkParts(ctx, s, j.Volume, j.ReviewCopies); err != nil {
 		return err
 	}
-	if len(j.SeasonCosts) != 0 {
-		if len(j.SeasonCosts) != len(s.Parts) {
+	if len(j.TransferCosts) != 0 {
+		if len(j.TransferCosts) != len(s.Parts) {
 			return fail("invalid season price limits")
 		}
 		// Fresh quotes cover only the remaining files. Keep the approved
 		// ceilings for earlier episodes visible in any later review.
-		copy(s.seasonCosts[:j.Volume], j.SeasonCosts[:j.Volume])
+		copy(s.transferCosts[:j.Volume], j.TransferCosts[:j.Volume])
 		for i := j.Volume; i < len(s.Parts); i++ {
-			if s.seasonCosts[i] > j.SeasonCosts[i] {
+			if s.transferCosts[i] > j.TransferCosts[i] {
 				return s.priceChange()
 			}
 		}
 	}
 	return q.changePartial(ctx, j.ID, func(current *Job) error {
-		current.SeasonCosts = s.seasonCosts
+		current.TransferCosts = s.transferCosts
 		return nil
 	})
 }
@@ -114,17 +110,17 @@ func (q *Queue) checkSeasonPrices(ctx context.Context, j Job, s *Source) error {
 // headroom, then let the usual per-file reservation record actual spending.
 func (q *Queue) seasonBudget(ctx context.Context, id string, s Source, quote FileQuote, reuse bool) error {
 	j, err := q.store.Job(id)
-	if err != nil || j.SourceID != s.ID || len(s.seasonCosts) != len(s.Parts) || j.Volume < 0 || j.Volume >= len(s.Parts) {
+	if err != nil || j.SourceID != s.ID || len(s.transferCosts) != len(s.Parts) || j.Volume < 0 || j.Volume >= len(s.Parts) {
 		return errInterrupted
 	}
 	var cost int64
 	if !reuse {
-		if quote.Charge == nil || *quote.Charge < 0 || *quote.Charge > s.seasonCosts[j.Volume] {
+		if quote.Charge == nil || *quote.Charge < 0 || *quote.Charge > s.transferCosts[j.Volume] {
 			return s.priceChange()
 		}
 		cost = *quote.Charge
 	}
-	for _, n := range s.seasonCosts[j.Volume+1:] {
+	for _, n := range s.transferCosts[j.Volume+1:] {
 		cost += n
 	}
 	now := q.now()

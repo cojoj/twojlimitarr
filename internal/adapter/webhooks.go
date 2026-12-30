@@ -62,6 +62,12 @@ func (h *Webhooks) notify(event webhookEvent) bool {
 	}
 }
 
+func (h *Webhooks) reviewRequired(j Job) {
+	if j.needsApproval() {
+		h.notify(webhookEvent{Event: "approval.required", JobID: j.ID, Message: "A download needs administrator review."})
+	}
+}
+
 func (h *Webhooks) refreshBalance() {
 	if h == nil || h.refresh == nil {
 		return

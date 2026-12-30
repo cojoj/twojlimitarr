@@ -31,7 +31,6 @@ var errInterrupted = errors.New("job interrupted")
 var errTransport = errors.New("download transport failed")
 var errSonarrCheck = errors.New("Sonarr eligibility check failed")
 var errEpisodeUnavailable = errors.New("episode is unmonitored or already exists in Sonarr")
-var errPackReview = errors.New("season approval missing or outdated; review the current queue entry")
 var rangePattern = regexp.MustCompile(`^bytes ([0-9]+)-([0-9]+)/([0-9]+)$`)
 
 type Queue struct {
@@ -173,7 +172,7 @@ func (q *Queue) recheck(ctx context.Context, id string, src *Source) (tvIndex, e
 	}
 	if matched.Variant != nil {
 		j, err := q.store.Job(id)
-		if err != nil || j.PackRevision < 2 || j.SourceID != matched.ID || j.Volume < 0 || j.Volume > len(matched.Parts) {
+		if err != nil || j.ReviewRevision < 2 || j.SourceID != matched.ID || j.Volume < 0 || j.Volume > len(matched.Parts) {
 			return nil, errSeasonUnavailable
 		}
 		// At publication Sonarr imports each original name independently.
@@ -229,10 +228,14 @@ func (q *Queue) claimLibraryMatch(id string, src *Source, matched Source) error 
 }
 
 func (q *Queue) eligible(ctx context.Context, src Source) error {
-	if err := q.store.checkMazeClaim(src); err != nil {
+	return q.checkEligibility(ctx, &src)
+}
+
+func (q *Queue) checkEligibility(ctx context.Context, src *Source) error {
+	if err := q.store.checkMazeClaim(*src); err != nil {
 		return err
 	}
-	_, err := q.checkLibrary(ctx, &src)
+	_, err := q.checkLibrary(ctx, src)
 	return err
 }
 
@@ -348,7 +351,7 @@ func (q *Queue) checkLibrary(ctx context.Context, src *Source) (tvIndex, error) 
 		}
 	}
 	if src.SeasonPack {
-		return index, q.checkSeason(ctx, *src, *show, index)
+		return index, q.checkSeason(ctx, src, *show, index)
 	}
 	if !index.matches(*src) {
 		index.enrich(ctx, *show, q.tvTitles)
@@ -366,7 +369,7 @@ func (q *Queue) checkLibrary(ctx context.Context, src *Source) (tvIndex, error) 
 		}
 		return nil, errEpisodeUnavailable
 	}
-	if src.SonarrEpisodeID > 0 && id != src.SonarrEpisodeID {
+	if src.reviewKind() == reviewMaze && id <= 0 || src.SonarrEpisodeID > 0 && id != src.SonarrEpisodeID {
 		return nil, errSonarrCheck
 	}
 	if !src.isUpgrade() && id > 0 {
@@ -410,7 +413,7 @@ func (q *Queue) Folder(id string) (string, error) {
 
 func (j Job) relativeFolder() string {
 	name := j.ID
-	if j.PackRevision != 0 {
+	if j.ReviewKind == reviewVariant {
 		// Sonarr can interpret leading digits in the random ID as an
 		// absolute episode number. Map 0–9 to g–p, keeping a–f distinct.
 		name = "pack-" + strings.Map(func(r rune) rune {
@@ -451,15 +454,20 @@ func (q *Queue) Add(ctx context.Context, id string, paused bool, category string
 	if q.maxFileBytes > 0 && s.Size > q.maxFileBytes {
 		return "", errors.New("download exceeds file limit")
 	}
-	if s.Variant != nil {
-		if !q.verifyMembers(ctx, s, 0) {
-			return "", errSeasonUnavailable
-		}
-		if err := q.checkParts(ctx, &s, 0); err != nil {
-			return "", err
-		}
+	// Resolve duplicate grabs before consulting TwojLimit. After quoting
+	// outside the store lock, check the claims again before inserting.
+	admit := func() (string, error) {
+		return q.store.add(s, paused, category, q.maxQueue, index, q.recoveryTime(), q.Webhooks)
 	}
-	return q.store.add(s, paused, category, q.maxQueue, index, q.recoveryTime())
+	jobID, err := admit()
+	if err != errQuoteRequired {
+		return jobID, err
+	}
+	s.transferCosts, err = q.reviewQuote(ctx, &s, Job{})
+	if err != nil {
+		return "", err
+	}
+	return admit()
 }
 func (q *Queue) runnable(j Job, now time.Time) bool {
 	if j.Archived || j.TitleReview {
@@ -551,7 +559,7 @@ func (q *Queue) Process(parent context.Context, id string) bool {
 		firstAttempt = j.Started.IsZero() && j.AttemptID == 0 && j.Downloaded == 0 && j.Validator == "" && j.Server == nil
 		// Record unfinished selection before the worker can be interrupted.
 		// Jobs already started by older versions keep their chosen host.
-		if firstAttempt && q.hostFallback && q.serverDownloads && j.PendingCopyID == "" && len(src.Mirrors) > 0 && len(src.Parts) == 0 {
+		if firstAttempt && j.MirrorLookup == nil && len(j.ReviewCopies) == 0 && q.hostFallback && q.serverDownloads && j.PendingCopyID == "" && len(src.Mirrors) > 0 && len(src.Parts) == 0 {
 			j.MirrorLookup = &mirrorLookup{}
 		}
 		j.Status = "Downloading"
@@ -583,11 +591,19 @@ func (q *Queue) Process(parent context.Context, id string) bool {
 	var busy *serverBusy
 	keepSpace := false
 	var failure, outcome string
+	var held Job
 	saveErr := q.store.Mutate(id, func(j *Job) error {
+		// Pausing during a listing must not lose a detected conflict.
+		conflict := !j.Archived && j.holdCopyConflict(e)
+		if conflict && j.Status != "Downloading" {
+			j.Status, j.TitleReview, j.Error = "Paused", true, safeDownloadError(e)
+			held = *j
+			return nil
+		}
 		if j.Status != "Downloading" {
 			return nil
 		}
-		if ctx.Err() != nil {
+		if ctx.Err() != nil && !conflict {
 			return q.store.recoverDownload(j, q.Webhooks != nil)
 		}
 		if errors.As(e, &busy) {
@@ -629,6 +645,8 @@ func (q *Queue) Process(parent context.Context, id string) bool {
 	}
 	if saveErr != nil {
 		log.Printf("job %s could not persist download state", id)
+	} else if held.ID != "" {
+		q.Webhooks.reviewRequired(held)
 	} else if outcome != "" {
 		q.reportOutcome(id, outcome, failure)
 	}
@@ -641,7 +659,10 @@ func (q *Queue) Process(parent context.Context, id string) bool {
 
 func (q *Queue) reportOutcome(id, outcome, failure string) {
 	log.Printf("job %s %s", id, outcome)
-	if failure != "" {
+	if failure != "" && q.Webhooks != nil {
+		if j, err := q.store.Job(id); err == nil {
+			q.Webhooks.reviewRequired(j)
+		}
 		q.Webhooks.notify(webhookEvent{Event: "download.failed", Message: failure, JobID: id})
 	}
 }
@@ -688,16 +709,13 @@ func fail(s string) error              { return &downloadError{s} }
 func (q *Queue) process(ctx context.Context, j Job, s Source, firstAttempt bool, meter *transferMeter) error {
 	id := j.ID
 	var e error
-	if (j.PackRevision != 0) != (s.Variant != nil) || s.Variant != nil && (j.PackRevision < 2 || j.TitleReview || len(j.SeasonCosts) != len(s.Parts)) {
-		return fail("season approval missing; remove the job and search again")
-	}
-	// Older versions can rewrite a job without its correction metadata.
-	if s.correctedEpisode() && (j.CorrectionFrom != s.Filename || j.Name != s.jobName()) {
-		return fail("episode correction changed; remove the job and search again")
+	if !j.approvedFor(s) {
+		return fail("approval missing or inconsistent; review the job before retrying")
 	}
 	if err := s.checkArchive(q.archives); err != nil {
 		return fail(err.Error())
 	}
+	s.reviewEpisodes = j.ReviewEpisodes
 	if err := q.eligible(ctx, s); err != nil {
 		return fail(err.Error())
 	}
@@ -725,7 +743,10 @@ func (q *Queue) process(ctx context.Context, j Job, s Source, firstAttempt bool,
 		if !info.Mode().IsRegular() || info.Size() != s.Size {
 			return fail("existing target is not the expected media file")
 		}
-		return q.validateFile(ctx, s, filepath.Join(q.directory, target))
+		if j.ReviewKind != "" && !j.VolumeVerified {
+			return fail("existing reviewed file has no verification record; check the download before retrying")
+		}
+		return q.checkCompletedFile(ctx, j, s, target)
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return e
 	}
@@ -733,20 +754,20 @@ func (q *Queue) process(ctx context.Context, j Job, s Source, firstAttempt bool,
 	if partErr == nil && !info.Mode().IsRegular() {
 		return fail("partial download is not a regular file")
 	}
-	if partErr == nil && info.Size() == s.Size {
-		if e = q.validateFile(ctx, s, filepath.Join(q.directory, part)); e != nil {
-			return e
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
+	if partErr == nil && info.Size() == s.Size && (j.ReviewKind == "" || j.VolumeVerified) {
+		if err := q.checkCompletedFile(ctx, j, s, part); err != nil {
+			return err
 		}
 		return q.root.Rename(part, target)
+	}
+	if j.VolumeVerified {
+		return fail("missing or incomplete verified download")
 	}
 	if q.maxFileBytes > 0 && s.Size > q.maxFileBytes {
 		return fail("download exceeds file limit")
 	}
 	if j.MirrorLookup != nil && partErr == nil {
-		if !firstAttempt {
+		if !firstAttempt || j.ReviewKind != "" {
 			return fail("unexpected partial file during mirror selection")
 		}
 		if _, err := q.pinHost(ctx, id, s, s, ""); err != nil {
@@ -759,13 +780,22 @@ func (q *Queue) process(ctx context.Context, j Job, s Source, firstAttempt bool,
 		}
 		return e
 	}
-	if e = q.validateFile(ctx, s, filepath.Join(q.directory, part)); e != nil {
-		return e
-	}
-	if ctx.Err() != nil {
-		return ctx.Err()
+	if err := q.checkCompletedFile(ctx, j, s, part); err != nil {
+		return err
 	}
 	return q.root.Rename(part, filepath.Join(folder, s.releaseName()))
+}
+
+func (q *Queue) checkCompletedFile(ctx context.Context, j Job, s Source, path string) error {
+	if err := q.validateFile(ctx, s, filepath.Join(q.directory, path)); err != nil {
+		return err
+	}
+	if j.ReviewKind != "" {
+		if _, err := q.recheck(ctx, j.ID, &s); err != nil {
+			return fail(err.Error())
+		}
+	}
+	return ctx.Err()
 }
 
 func (q *Queue) download(ctx context.Context, j Job, s *Source, part string, fresh bool, meter *transferMeter) error {
@@ -847,7 +877,7 @@ func (q *Queue) preflight(ctx context.Context, j Job, source Source, part string
 	}
 	// Reclaim an unusable partial and reserve the full restart together,
 	// so another worker cannot take that space between the two steps.
-	discard := offset > 0 && ((j.Validator == "" && offset < s.Size) || (len(source.Parts) > 0 && offset == s.Size))
+	discard := offset > 0 && ((j.Validator == "" && offset < s.Size) || ((len(source.Parts) > 0 || j.ReviewKind != "") && offset == s.Size))
 	q.spaceMu.Lock()
 	defer q.spaceMu.Unlock()
 	if ctx.Err() != nil {
@@ -1005,7 +1035,7 @@ func (q *Queue) transfer(ctx context.Context, id string, source Source, raw, par
 		n, readErr := resp.Body.Read(buffer)
 		if n > 0 {
 			if int64(n) > s.Size-offset {
-				if len(source.Parts) > 0 {
+				if len(source.Parts) > 0 || j.ReviewKind != "" {
 					if err := f.Truncate(0); err != nil {
 						return err
 					}
@@ -1047,10 +1077,10 @@ func (q *Queue) transfer(ctx context.Context, id string, source Source, raw, par
 		return errTransport
 	}
 	// A full-length .part can still have a broken final chunk. Record clean
-	// EOF and sync before a pause or restart can promote an archive volume.
+	// EOF and sync before a pause or restart can promote a reviewed file or volume.
 	if e = q.store.Mutate(id, func(j *Job) error {
 		j.Downloaded = j.VolumeOffset + offset
-		j.VolumeVerified = len(source.Parts) > 0
+		j.VolumeVerified = len(source.Parts) > 0 || j.ReviewKind != ""
 		return nil
 	}); e != nil {
 		return e
@@ -1068,17 +1098,34 @@ func (q *Queue) action(id, action string, deleteData bool, revision string) erro
 	}
 	q.actionMu.Lock()
 	defer q.actionMu.Unlock()
+	var interrupted Job
 	e := q.store.Mutate(id, func(j *Job) error {
 		if j.Archived && !(j.reportedFailure() && action == "delete") {
+			if action == "approve" || action == "reject" {
+				return errReview
+			}
 			return errors.New("job is archived")
 		}
 		switch action {
+		case "reject":
+			if !j.currentReview(revision) || !j.canReject(q.store.neverSubmitted(*j)) || q.active[id] != nil {
+				return errReview
+			}
+			j.ReviewRevision++
+			j.Status, j.Archived, j.DeleteData = "Deleted", true, false
 		case "delete":
+			// A client cleanup must not discard a pending review or its files.
+			if (j.needsApproval() || revision != "") && !j.currentReview(revision) {
+				return errReview
+			}
 			deleteData = deleteData && !j.reportedFailure()
 			j.Status = "Deleted"
 			j.Archived = true
 			j.DeleteData = deleteData
 		case "pause":
+			if j.needsApproval() && j.Status == "Paused" {
+				return nil
+			}
 			if j.Status != "Queued" && j.Status != "Downloading" && j.Status != "Paused" {
 				return errors.New("job cannot be paused")
 			}
@@ -1093,23 +1140,22 @@ func (q *Queue) action(id, action string, deleteData bool, revision string) erro
 			j.Error = ""
 			// A direct link is not persisted. Resuming an unfinished paid
 			// episode would submit a new request, unlike polling a server job.
-			if j.PackRevision != 0 && j.AttemptID != 0 && j.Server == nil && !j.VolumeVerified {
+			if j.ReviewKind != "" && j.AttemptID != 0 && j.Server == nil && !j.VolumeVerified {
 				j.TitleReview = true
 				j.Error = "Direct transfer interrupted. Check TwojLimit for charges before approving another attempt."
+				interrupted = *j
 			}
 		case "approve", "resume", "retry":
-			if (action == "approve") != (j.needsPackApproval() || j.TitleReview && j.CorrectionFrom != "") ||
-				(j.TitleReview && action == "retry") || (j.Status != "Paused" && j.Status != "Failed") {
-				return errors.New("job cannot be resumed")
-			}
-			if j.needsPackApproval() {
-				// Consume this review in the same store mutation as queueing.
-				if revision != strconv.FormatUint(j.PackRevision, 10) {
-					return errPackReview
+			if action == "approve" {
+				src, err := q.store.Source(j.SourceID)
+				if err != nil || !j.currentReview(revision) || !j.validReview(src) || !j.quoted(src) || q.active[id] != nil || !q.limits.requiresQuote() {
+					return errReview
 				}
-				j.PackRevision++
+				j.ReviewRevision++
+			} else if j.needsApproval() || (j.Status != "Paused" && j.Status != "Failed") {
+				return errors.New("job cannot be resumed")
 			} else if j.Status == "Failed" {
-				j.SeasonCosts = nil
+				j.TransferCosts = nil
 			}
 			j.TitleReview = false
 			j.Status = "Queued"
@@ -1123,6 +1169,7 @@ func (q *Queue) action(id, action string, deleteData bool, revision string) erro
 	if e != nil {
 		return e
 	}
+	q.Webhooks.reviewRequired(interrupted)
 	log.Printf("job %s: %s", id, action)
 	delete(q.blocked, id)
 	if active := q.active[id]; active != nil {

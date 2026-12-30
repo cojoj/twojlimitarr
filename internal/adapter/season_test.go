@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -127,12 +128,12 @@ func TestSeasonRejectUnsafeGroups(t *testing.T) {
 func TestSeasonSonarrEligibility(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	base := func(n int) map[string]any {
-		return map[string]any{"seriesId": 10, "seasonNumber": 1, "episodeNumber": n, "monitored": true, "hasFile": false, "airDateUtc": now.Add(-time.Hour)}
+		return map[string]any{"id": 100 + n, "seriesId": 10, "seasonNumber": 1, "episodeNumber": n, "monitored": true, "hasFile": false, "airDateUtc": now.Add(-time.Hour)}
 	}
 	for _, tc := range []struct {
 		field string
 		value any
-	}{{"", nil}, {"seriesId", 11}, {"seasonNumber", 0}, {"episodeNumber", 1}, {"hasFile", true}, {"hasFile", nil}, {"monitored", false}, {"airDateUtc", nil}, {"airDateUtc", now.Add(time.Hour)}} {
+	}{{"", nil}, {"seriesId", 11}, {"seasonNumber", 0}, {"episodeNumber", 1}, {"hasFile", true}, {"hasFile", nil}, {"episodeFileId", 398}, {"episodeFile", map[string]int{"id": 398}}, {"monitored", false}, {"airDateUtc", nil}, {"airDateUtc", now.Add(time.Hour)}} {
 		t.Run(tc.field, func(t *testing.T) {
 			row := base(2)
 			row[tc.field] = tc.value
@@ -144,11 +145,11 @@ func TestSeasonSonarrEligibility(t *testing.T) {
 			}))
 			defer srv.Close()
 			sonarr := NewSonarr(srv.URL, "fixture")
-			ok, err := sonarr.SeasonMissing(t.Context(), 10, 1, 2, now)
-			if err != nil || ok != (tc.field == "") {
-				t.Fatal(ok, err)
+			ids, err := sonarr.MissingSeason(t.Context(), 10, 1, 2, now)
+			if err != nil || (ids != nil) != (tc.field == "") || ids != nil && !slices.Equal(ids, []int{101, 102}) {
+				t.Fatal(ids, err)
 			}
-			if ok, _ := sonarr.SeasonMissing(t.Context(), 10, 1, 3, now); ok {
+			if ids, _ := sonarr.MissingSeason(t.Context(), 10, 1, 3, now); ids != nil {
 				t.Fatal("partial list")
 			}
 		})
