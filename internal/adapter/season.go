@@ -239,7 +239,15 @@ func (index tvIndex) episodeOverlap(a, b Source) bool {
 		return true
 	}
 	ep, _ := strconv.Atoi(match[3])
-	return ep == a.Episode
+	if ep == a.Episode {
+		return true
+	}
+	// A generic mirror still carries the provider's original number.
+	if a.correctedEpisode() {
+		_, original := index.episode(a.Filename)
+		return ep == original.number
+	}
+	return false
 }
 
 func (s Source) matchesSeason(other Source, index tvIndex) bool {

@@ -62,8 +62,12 @@ func (s Source) sameLibraryMatch(other Source) bool {
 	return s.Key() == other.Key() && s.episodeID() == other.episodeID()
 }
 
+func (s Source) correctedEpisode() bool {
+	return s.VerifiedEpisode.ID > 0 && s.ImportName != ""
+}
+
 func (s Source) releaseName() string {
-	if s.MovieID > 0 && s.ImportName != "" {
+	if s.MovieID > 0 && s.ImportName != "" || s.correctedEpisode() {
 		return s.ImportName
 	}
 	return s.Filename
@@ -148,6 +152,7 @@ type Job struct {
 	Volume         int      `json:",omitempty"`
 	VolumeVerified bool     `json:",omitempty"`
 	TitleReview    bool     `json:",omitempty"`
+	CorrectionFrom string   `json:",omitempty"`
 	SeasonTitles   []string `json:",omitempty"`
 	SeasonCosts    []int64  `json:",omitempty"`
 	VolumeOffset   int64    `json:",omitempty"`

@@ -156,7 +156,8 @@ func (a *App) searchMovie(ctx context.Context, m *movie, title string, year int)
 	if u := m.upgrade(); u != (upgradeTarget{}) {
 		targets = upgradeTargets{{}: u}
 	}
-	rows, err := a.collectTitles(ctx, key, titles, " "+strconv.Itoa(year), func(src *Source) bool {
+	queries := titleQueries(titles, " "+strconv.Itoa(year))
+	rows, err := a.collectQueries(ctx, key, queries, func(_ string, src *Source) bool {
 		return src.CategoryID() == 2000 && m.bindFile(src)
 	}, nil, false, targets)
 	if err != nil {

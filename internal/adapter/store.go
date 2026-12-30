@@ -322,6 +322,9 @@ func (s *Store) add(v Source, paused bool, category string, limit int64, index t
 		shared := previous.sharesFile(v)
 		sameKey := previous.claimKey() == key
 		overlap := index.episodeOverlap(previous, v)
+		if (previous.correctedEpisode() || v.correctedEpisode()) && previous.ID != v.ID && (shared || sameKey || overlap) {
+			return "", errGrabConflict
+		}
 		if sameKey && previous.SonarrEpisodeID > 0 && v.SonarrEpisodeID > 0 && previous.SonarrEpisodeID != v.SonarrEpisodeID {
 			return "", errGrabConflict
 		}
@@ -376,12 +379,15 @@ func (s *Store) add(v Source, paused bool, category string, limit int64, index t
 	}
 	id := "SABnzbd_nzo_" + hex.EncodeToString(b)
 	status := "Queued"
-	review := v.MazeTitle != nil && v.MazeTitle.Review
+	review := v.correctedEpisode() || v.MazeTitle != nil && v.MazeTitle.Review
 	if paused || review {
 		status = "Paused"
 	}
 	j := Job{Category: cat, ID: id, SourceID: v.ID, EpisodeKey: key, Name: v.jobName(), Size: v.Size, Status: status, Created: time.Now()}
 	j.TitleReview = review
+	if v.correctedEpisode() {
+		j.CorrectionFrom = v.Filename
+	}
 	j.RecoverySourceID = recoveryID
 	j.SeasonTitles = v.SeasonTitles
 	data, _ := json.Marshal(j)

@@ -48,6 +48,7 @@ type episodeMatch struct {
 
 type episodeGuide struct {
 	native  tvIndex
+	count   int
 	titles  map[string]int
 	missing map[int]episodeMatch
 }
@@ -83,7 +84,7 @@ func (q *Queue) episodeGuide(ctx context.Context, shows []Series, show Series, s
 	if q.episodeTitles.get(ctx, path, &rows) != nil || len(rows) != count {
 		return nil
 	}
-	g := &episodeGuide{native: indexTV(shows, nil), titles: map[string]int{}, missing: map[int]episodeMatch{}}
+	g := &episodeGuide{native: indexTV(shows, nil), count: count, titles: map[string]int{}, missing: map[int]episodeMatch{}}
 	ids, numbers := map[int]bool{}, map[int]bool{}
 	for _, r := range rows {
 		key := episodeTitleKey(r.Title)
@@ -104,41 +105,39 @@ func (q *Queue) episodeGuide(ctx context.Context, shows []Series, show Series, s
 	return g
 }
 
-func (g *episodeGuide) match(index tvIndex, show Series, src Source, ep parsedEpisode) episodeMatch {
-	if g == nil || g.missing[ep.number].ID == 0 || src.isUpgrade() || src.SeasonPack || src.MazeTitle != nil || !src.singleVideo() {
-		return episodeMatch{}
+func (g *episodeGuide) identify(index tvIndex, show Series, src Source, ep parsedEpisode) (int, episodeMatch) {
+	if g == nil || ep.number < 1 || ep.number > g.count || src.isUpgrade() || src.SeasonPack || src.MazeTitle != nil || !src.singleVideo() {
+		return 0, episodeMatch{}
 	}
 	if len(index[normalize(ep.prefix)]) != 0 {
-		return episodeMatch{}
+		return 0, episodeMatch{}
 	}
 	base := resolutionBase(ep.prefix)
 	if base == "" || g.native.owner(base, ep.season) != show.ID || index.owner(base, ep.season) != show.ID {
-		return episodeMatch{}
+		return 0, episodeMatch{}
 	}
-	if !g.matchesTitle(ep.tail, ep.number) {
-		return episodeMatch{}
-	}
-	return g.missing[ep.number]
+	n := g.titleNumber(ep.tail)
+	return n, g.missing[n]
 }
 
 // A word like "Final" can be part of a title. Conflicting interpretations
 // must not select an episode just because its number matches.
-func (g *episodeGuide) matchesTitle(tail string, ep int) bool {
+func (g *episodeGuide) titleNumber(tail string) int {
 	// Brackets and extra separators cannot turn release tags into a title.
 	tail = strings.Trim(tagSeparators.ReplaceAllString(tail, "."), ".-")
 	if releaseSuffix.MatchString(tail) {
-		return false
+		return 0
 	}
-	found := false
+	found := 0
 	for i := 1; i <= len(tail); i++ {
 		if i < len(tail) && (tail[i-1] != '.' && tail[i-1] != '-' || !releaseSuffix.MatchString(tail[i:])) {
 			continue
 		}
 		if n, ok := g.titles[episodeTitleKey(tail[:i])]; ok {
-			if n != ep {
-				return false
+			if n == 0 || found != 0 && n != found {
+				return 0
 			}
-			found = true
+			found = n
 		}
 	}
 	return found

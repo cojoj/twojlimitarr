@@ -258,7 +258,7 @@ func (a *App) Sab(ctx context.Context, p url.Values, upload []byte) (any, error)
 		return map[string]any{"status": true, "nzo_id": p.Get("value")}, nil
 	case "queue", "history":
 		if action != "" {
-			if action != "delete" && action != "pause" && action != "resume" {
+			if action != "delete" && action != "pause" && action != "resume" && action != "approve" {
 				return nil, errors.New("unsupported queue action")
 			}
 			for _, id := range strings.Split(p.Get("value"), ",") {
@@ -295,7 +295,11 @@ func (a *App) Sab(ctx context.Context, p url.Values, upload []byte) (any, error)
 			if j.Status == "Failed" && active {
 				v["status"] = "Paused"
 			}
-			if j.TitleReview {
+			if j.TitleReview && j.CorrectionFrom != "" {
+				v["original_filename"] = j.CorrectionFrom
+				v["error"] = "Review episode numbering and approve this job with the admin key"
+				v["fail_message"] = v["error"]
+			} else if j.TitleReview {
 				v["error"] = "Review the TVmaze title and resume with the admin key to approve"
 				v["fail_message"] = v["error"]
 			} else if j.Status == "Failed" || j.RetryAt > 0 {

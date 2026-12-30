@@ -28,7 +28,7 @@ Copy [compose.yaml](compose.yaml) into an empty directory. The example assumes t
 ```yaml
 services:
   twojlimitarr:
-    image: ghcr.io/cojoj/twojlimitarr:0.19.0
+    image: ghcr.io/cojoj/twojlimitarr:0.20.0
     user: "1000:1000"
     read_only: true
     tmpfs:
@@ -121,7 +121,7 @@ docker run -d \
   -v "$PWD/downloads:/downloads" \
   -p 127.0.0.1:8486:8486 \
   --restart unless-stopped \
-  ghcr.io/cojoj/twojlimitarr:0.19.0
+  ghcr.io/cojoj/twojlimitarr:0.20.0
 ```
 
 ## Parameters
@@ -196,6 +196,7 @@ For API clients, `/api?mode=queue&output=json` returns a display string in `queu
 | `SONARR_QUALITY_UPGRADES_ENABLED` | Allow [quality upgrades](#quality-upgrades) for individual episodes. Requires Sonarr and a balance reserve or daily GiB limit. Off by default. |
 | `RADARR_QUALITY_UPGRADES_ENABLED` | Allow [quality upgrades](#quality-upgrades) for movies. Requires Radarr and a balance reserve or daily GiB limit. Off by default. |
 | `SONARR_EPISODE_TITLE_MATCHING_ENABLED` | Check [episode titles](#sonarr-episode-title-matching) for filenames with a resolution before the episode number. Off by default. |
+| `SONARR_EPISODE_NUMBER_CORRECTION_ENABLED` | Offer [numbering corrections](#sonarr-episode-numbering-correction) for manual approval. Requires episode title matching. Off by default. |
 | `TVMAZE_SEASON_TITLES_ENABLED` | Look up [original series names and season titles on TVmaze](#tvmaze-season-titles) for Sonarr searches. Off by default. |
 | `SEASON_PACKS_ENABLED` | Offer [Sonarr season packs](#sonarr-season-packs) for fully missing seasons. Requires Sonarr. Off by default. |
 | `ARCHIVE_EXTRACTION_ENABLED` | [Extract archives and group multipart downloads](#archive-extraction-and-multipart-downloads). Off by default. |
@@ -295,13 +296,30 @@ Each upgrade is tied to the file, quality and profile present during the search.
 
 Set `SONARR_EPISODE_TITLE_MATCHING_ENABLED: "true"` with [Sonarr](#sonarr-library) configured and recreate the adapter. Start with a season or episode search in Sonarr. Search-only mode works without a transfer limit. Downloads require `MIN_TRANSFER_REMAINING_GIB` or `DAILY_TRANSFER_LIMIT_GIB`.
 
-For example, `Example.Show.1080p.S02E02.Back.to.Work.WEB-DL.mkv` can match *Example Show* when Sonarr lists *Back to Work* exactly once in season 2, at episode 2. If the title belongs to a different episode, the adapter skips that file. It never shifts episode numbers.
+For example, `Example.Show.1080p.S02E02.Back.to.Work.WEB-DL.mkv` can match *Example Show* when Sonarr lists *Back to Work* exactly once in season 2, at episode 2. By default the adapter skips a file if its title belongs to a different episode.
 
 - The extra check applies to individual videos with `480p`, `720p`, `1080p` or `2160p` immediately before the episode number. It recognizes `S01E02`, `S01.E02`, `1x02` and revisions such as `S01E02v2`. An existing series name including the resolution takes precedence. The shorter name must identify one series in Sonarr.
 - The adapter reads the season from Sonarr and compares the full episode title, ignoring case, spacing, punctuation and recognized release tags. It skips incomplete listings, ambiguous titles and episodes that are unaired, unmonitored or already in the library. It makes no additional TwojLimit queries for these matches.
 - Use the Sonarr result for a grab. A generic search result cannot authorize this match. The original filename is preserved. The adapter checks the series, episode ID, title and availability again at grab time and before spending. Disabling the setting blocks pending matches before another purchase.
 - If Sonarr corrects an episode title, number or ID, search again. A new search can reuse cached filenames. For individual episodes, the adapter records the Sonarr episode ID when available, including for ordinary grabs. A job in the queue or history with that ID blocks another grab of the same episode in the same series after renumbering. Older jobs without an ID still protect their original episode number. Verify the import and remove the old job before grabbing the corrected result.
 - RSS, archives, season packs and quality upgrades keep their existing matching rules. TVmaze is optional.
+
+### Sonarr episode numbering correction
+
+Some releases count a special as a regular episode. If Sonarr lists *Strike* as S02E01, a search can offer `Example.Show.1080p.S02E02.Strike.WEB-DL.mkv` as `Example.Show.1080p.S02E01.Strike.WEB-DL.mkv`. The adapter changes only the episode digits and keeps the original filename for TwojLimit. A title match cannot verify the contents of the video.
+
+Enable [episode title matching](#sonarr-episode-title-matching) and set `SONARR_EPISODE_NUMBER_CORRECTION_ENABLED: "true"`. Downloads require a [minimum reserve or daily GiB limit](#transfer-limits). Recreate the adapter and run an episode or season search. For a missing episode, the adapter can use one of the four query slots to search the season under the series name. Only corrections from that extra search are offered. The adapter caches these provider results for one minute.
+
+- Corrections require a single video with a resolution immediately before a plain `S02E02` marker. Both numbers must be regular episodes in the same complete season. The full title must identify exactly one aired, monitored, missing episode. Each file is checked independently.
+- Sonarr must parse the corrected filename and queue name as that exact episode with unchanged quality and revision. The adapter repeats these checks at grab time and before spending. A parser outage hides corrections while ordinary results remain available.
+- Corrections are excluded from RSS, packs, archives, upgrades and automatic failure recovery. Disabling correction stops pending corrections before another purchase.
+
+**Every correction starts paused.** Compare `original_filename` to the corrected `filename` in the queue. Check the episode in Sonarr. To approve one job, replace `<job-id>` with its `nzo_id` and use the admin key for the POST. To decline, remove the job. A normal resume, retry or download key cannot approve a correction.
+
+```sh
+curl -H "X-Api-Key: $ADAPTER_API_KEY" 'http://127.0.0.1:8486/api?mode=queue&output=json'
+curl -X POST -H "X-Api-Key: $ADAPTER_API_KEY" 'http://127.0.0.1:8486/api?mode=queue&name=approve&value=<job-id>'
+```
 
 ### TVmaze season titles
 
@@ -554,7 +572,7 @@ Start with `docker compose logs twojlimitarr` (or `docker logs twojlimitarr` for
 | Search fails | Check the error category and temporarily enable detailed logging if needed. After a rejected login, TwojLimitarr waits 15 minutes before trying again. |
 | Grab is rejected | Check that `DOWNLOADS_ENABLED` is `true` and search again. For library matches, verify that Sonarr or Radarr is reachable, the item is monitored and it is missing or eligible for a [quality upgrade](#quality-upgrades). |
 | TwojLimit requires a server download (error 1001) | Review [server downloads](#server-downloads), enable `SERVER_DOWNLOADS_ENABLED` and recreate the container. Check the original attempt in your account before retrying. |
-| Download shows as paused | Check the log for the job ID and reason. A [daily budget wait](#transfer-limits) retries at midnight in Warsaw. A pending balance increase is checked again after 30 seconds. Review any [TVmaze title](#tvmaze-season-titles) awaiting approval before resuming it. For other pauses, fix the cause and retry with the command below. |
+| Download shows as paused | Check the log for the job ID and reason. A [daily budget wait](#transfer-limits) retries at midnight in Warsaw. A pending balance increase is checked again after 30 seconds. Use the dedicated approval command for [numbering corrections](#sonarr-episode-numbering-correction). Review any [TVmaze title](#tvmaze-season-titles) awaiting approval before resuming it. For other pauses, fix the cause and retry with the command below. |
 | Import fails | Same downloads folder in both containers, same user, or a Remote Path Mapping. |
 
 To retry a failed download that is still in the queue:
@@ -573,7 +591,7 @@ SQLite may need temporary files during a migration. If you use an older Compose 
 
 If startup fails with `disk I/O error (6410)`, check that `/tmp` is writable. The example allows up to 64 MiB. Increase it if your database needs more space.
 
-Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.19.0`, then run:
+Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.20.0`, then run:
 
 ```sh
 docker compose pull
@@ -581,6 +599,8 @@ docker compose up -d --wait
 ```
 
 `latest` follows tested releases. The `main` tag only updates during private development. To follow releases automatically, use `:latest` and configure your container manager to pull and recreate the container when the image changes.
+
+Version 0.20.0 adds optional [Sonarr episode numbering correction](#sonarr-episode-numbering-correction). There is no database migration from 0.19.0. Finish or remove pending corrections before rolling back.
 
 Version 0.19.0 adds optional [Sonarr episode title matching](#sonarr-episode-title-matching). There is no database migration from 0.18.0. Finish or remove pending matches before rolling back.
 
