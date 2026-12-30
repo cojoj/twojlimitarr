@@ -196,7 +196,7 @@ func (q *Queue) submit(ctx context.Context, id string, src *Source, fresh bool) 
 		}
 	}
 	if server != nil && server.ID != "" {
-		return q.reuseCopy(ctx, id, file.Size, server)
+		return q.reuseCopy(ctx, id, src, file.Size, server)
 	}
 	// A capacity wait automatically retries. Reject unsafe quotes first.
 	charge, err := q.transferCost(quote)
@@ -224,7 +224,8 @@ func (q *Queue) submit(ctx context.Context, id string, src *Source, fresh bool) 
 	var attempt int64
 	var reservationErr error
 	reserve := func() error {
-		if e := q.recheck(ctx, id, src); e != nil {
+		index, e := q.recheck(ctx, id, src)
+		if e != nil {
 			reservationErr = fail(e.Error())
 			return reservationErr
 		}
@@ -232,7 +233,7 @@ func (q *Queue) submit(ctx context.Context, id string, src *Source, fresh bool) 
 		if reservationErr = q.checkSpace(); reservationErr != nil {
 			return reservationErr
 		}
-		attempt, reservationErr = q.reserveDownload(ctx, id, file.Size, charge, server, quote.Charge)
+		attempt, reservationErr = q.reserveDownload(ctx, id, file.Size, charge, server, quote.Charge, index)
 		return reservationErr
 	}
 	var raw string
@@ -266,8 +267,16 @@ func (q *Queue) submit(ctx context.Context, id string, src *Source, fresh bool) 
 }
 
 // A stored copy needs no new charge, but still counts against a local byte cap.
-func (q *Queue) reuseCopy(ctx context.Context, id string, size int64, server *ServerTransfer) (string, *ServerTransfer, error) {
-	if _, err := q.reserveDownload(ctx, id, size, 0, server, nil); err != nil {
+func (q *Queue) reuseCopy(ctx context.Context, id string, src *Source, size int64, server *ServerTransfer) (string, *ServerTransfer, error) {
+	var index tvIndex
+	if src.SeriesID > 0 || src.genericEpisode() {
+		var err error
+		index, err = q.recheck(ctx, id, src)
+		if err != nil {
+			return "", nil, fail(err.Error())
+		}
+	}
+	if _, err := q.reserveDownload(ctx, id, size, 0, server, nil, index); err != nil {
 		return "", nil, err
 	}
 	return "", server, nil
@@ -400,7 +409,7 @@ func (q *Queue) checkBalance(ctx context.Context, charge int64) error {
 
 // Reserve only after waiting for the provider and its login. A retry starts
 // with no attempt ID until its own reservation and both ledgers commit.
-func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int64, server *ServerTransfer, quoted *int64) (int64, error) {
+func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int64, server *ServerTransfer, quoted *int64, index tvIndex) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -420,7 +429,7 @@ func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int
 		return 0, fail(err.Error())
 	}
 	if src.SeriesID > 0 || src.genericEpisode() {
-		if err := s.checkTVClaimLocked(&j, src, nil); err != nil {
+		if err := s.checkTVClaimLocked(&j, src, index); err != nil {
 			return 0, fail(err.Error())
 		}
 	}

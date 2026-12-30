@@ -209,7 +209,7 @@ func (a *App) bindUpgrades(rows []Source, targets upgradeTargets) ([]Source, err
 			continue
 		}
 		if target != (upgradeTarget{}) {
-			if src.MazeTitle != nil || !videoFile(src.Filename) || len(src.Parts) != 0 {
+			if src.VerifiedEpisode.ID != 0 || src.MazeTitle != nil || !videoFile(src.Filename) || len(src.Parts) != 0 {
 				continue
 			}
 			src.Upgrade = target

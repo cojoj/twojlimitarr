@@ -355,7 +355,7 @@ func (q *Queue) waitForServer(ctx context.Context, id string, src *Source, serve
 			delay = false
 			continue
 		}
-		if err := q.recheck(ctx, id, src); err != nil {
+		if _, err := q.recheck(ctx, id, src); err != nil {
 			return "", fail(err.Error())
 		}
 		return file.URL, nil

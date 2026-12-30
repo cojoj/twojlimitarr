@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -40,13 +41,25 @@ type Source struct {
 	Mirrors    []mirror  `json:"mirrors,omitempty"`
 	Published  time.Time `json:"published"`
 
-	Upgrade      upgradeTarget `json:"upgrade,omitzero"`
-	SeasonTitles []string      `json:"season_titles,omitempty"`
-	MazeTitle    *mazeTitle    `json:"tvmaze,omitempty"`
-	SeasonPack   bool          `json:"season_pack,omitempty"`
-	seasonCosts  []int64
-	Parts        []SearchRow `json:"parts,omitempty"`
-	lastSeen     int64
+	Upgrade         upgradeTarget `json:"upgrade,omitzero"`
+	SeasonTitles    []string      `json:"season_titles,omitempty"`
+	MazeTitle       *mazeTitle    `json:"tvmaze,omitempty"`
+	SonarrEpisodeID int           `json:"sonarr_episode_id,omitempty"`
+	VerifiedEpisode episodeMatch  `json:"verified_episode,omitzero"`
+	SeasonPack      bool          `json:"season_pack,omitempty"`
+	seasonCosts     []int64
+	Parts           []SearchRow `json:"parts,omitempty"`
+	lastSeen        int64
+}
+
+// Ordinary grabs learn their episode ID at admission. Only a verified
+// title or an upgrade carries one in the original search result.
+func (s Source) episodeID() int {
+	return cmp.Or(s.VerifiedEpisode.ID, s.Upgrade.EpisodeID, s.SonarrEpisodeID)
+}
+
+func (s Source) sameLibraryMatch(other Source) bool {
+	return s.Key() == other.Key() && s.episodeID() == other.episodeID()
 }
 
 func (s Source) releaseName() string {
@@ -225,7 +238,7 @@ type Provider interface {
 type Catalog interface {
 	Series(context.Context) ([]Series, error)
 	SeasonMissing(context.Context, int, int, int, time.Time) (bool, error)
-	EpisodeEligible(context.Context, Source, Series) (bool, error)
+	EligibleEpisode(context.Context, Source, Series) (int, bool, error)
 	QualityProfiles(context.Context) (qualityProfiles, error)
 	UpgradeTargets(context.Context, Series, qualityProfiles) (upgradeTargets, error)
 	Candidates(context.Context, time.Time, time.Time, qualityProfiles) ([]Candidate, []Series, error)

@@ -83,28 +83,33 @@ func (s *Store) includeMazeTitles(src *Source) error {
 	return rows.Err()
 }
 
-func (src Source) episodeTitle() (int, string) {
+// A generic ticket may refer to either name. A managed ticket only uses
+// the shorter name when episode verification established that identity.
+func (src Source) episodeNames() (season int, title, base string) {
 	name := src.mediaName()
 	if src.SeasonPack && len(src.Parts) > 0 {
 		name = src.Parts[0].Filename
 	}
 	match := seasonEpisode.FindStringSubmatch(normalizeEpisodeTokens(name))
 	if match == nil {
-		return 0, ""
+		return 0, "", ""
 	}
-	season, _ := strconv.Atoi(match[2])
-	return season, normalize(match[1])
+	season, _ = strconv.Atoi(match[2])
+	if src.VerifiedEpisode.ID != 0 || src.SeriesID == 0 && src.MovieID == 0 {
+		base = resolutionBase(match[1])
+	}
+	return season, normalize(match[1]), base
 }
 
 // A generic ticket has no verified owner and cannot inherit approval from
 // another search. Recheck under the same lock as the durable reservation.
 func (s *Store) checkMazeClaim(src Source) error {
-	season, title := src.episodeTitle()
+	season, title, base := src.episodeNames()
 	if season <= 0 || title == "" {
 		return nil
 	}
 	var conflict bool
-	err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM tvmaze_titles WHERE season=? AND title=? AND tvdb<>?)", season, title, src.TVDB).Scan(&conflict)
+	err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM tvmaze_titles WHERE season=? AND title IN (?,?) AND tvdb<>?)", season, title, base, src.TVDB).Scan(&conflict)
 	if err != nil {
 		return errSonarrCheck
 	}
@@ -140,11 +145,15 @@ func (s *Store) retainMazeTitles(cutoff time.Time) error {
 		if err != nil {
 			return err
 		}
-		season, title := src.episodeTitle()
+		season, title, base := src.episodeNames()
 		if season <= 0 {
 			continue
 		}
-		for _, key := range append(src.SeasonTitles, title) {
+		keys := append(src.SeasonTitles, title)
+		if base != "" {
+			keys = append(keys, base)
+		}
+		for _, key := range keys {
 			if _, err := s.db.Exec("UPDATE tvmaze_titles SET seen=? WHERE season=? AND title=? AND seen<?", cutoff.Unix(), season, key, cutoff.Unix()); err != nil {
 				return err
 			}

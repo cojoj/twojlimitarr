@@ -28,7 +28,7 @@ Copy [compose.yaml](compose.yaml) into an empty directory. The example assumes t
 ```yaml
 services:
   twojlimitarr:
-    image: ghcr.io/cojoj/twojlimitarr:0.18.0
+    image: ghcr.io/cojoj/twojlimitarr:0.19.0
     user: "1000:1000"
     read_only: true
     tmpfs:
@@ -121,7 +121,7 @@ docker run -d \
   -v "$PWD/downloads:/downloads" \
   -p 127.0.0.1:8486:8486 \
   --restart unless-stopped \
-  ghcr.io/cojoj/twojlimitarr:0.18.0
+  ghcr.io/cojoj/twojlimitarr:0.19.0
 ```
 
 ## Parameters
@@ -195,6 +195,7 @@ For API clients, `/api?mode=queue&output=json` returns a display string in `queu
 | `ARR_FAILURE_RECOVERY_ENABLED` | Allow [automatic failure recovery](#automatic-failure-recovery) for unavailable episodes and movies. Requires a connected library and a balance reserve or daily GiB limit. Off by default. |
 | `SONARR_QUALITY_UPGRADES_ENABLED` | Allow [quality upgrades](#quality-upgrades) for individual episodes. Requires Sonarr and a balance reserve or daily GiB limit. Off by default. |
 | `RADARR_QUALITY_UPGRADES_ENABLED` | Allow [quality upgrades](#quality-upgrades) for movies. Requires Radarr and a balance reserve or daily GiB limit. Off by default. |
+| `SONARR_EPISODE_TITLE_MATCHING_ENABLED` | Check [episode titles](#sonarr-episode-title-matching) for filenames with a resolution before the episode number. Off by default. |
 | `TVMAZE_SEASON_TITLES_ENABLED` | Look up [original series names and season titles on TVmaze](#tvmaze-season-titles) for Sonarr searches. Off by default. |
 | `SEASON_PACKS_ENABLED` | Offer [Sonarr season packs](#sonarr-season-packs) for fully missing seasons. Requires Sonarr. Off by default. |
 | `ARCHIVE_EXTRACTION_ENABLED` | [Extract archives and group multipart downloads](#archive-extraction-and-multipart-downloads). Off by default. |
@@ -290,13 +291,25 @@ Sonarr and Radarr choose releases using their own rules. At grab time and again 
 
 Each upgrade is tied to the file, quality and profile present during the search. If those change, search again. Disabling the switch blocks pending upgrades before another purchase. Changing settings cannot reverse an existing charge. If an earlier download still claims the title, verify its import and remove the old job from the download client before grabbing another release.
 
+### Sonarr episode title matching
+
+Set `SONARR_EPISODE_TITLE_MATCHING_ENABLED: "true"` with [Sonarr](#sonarr-library) configured and recreate the adapter. Start with a season or episode search in Sonarr. Search-only mode works without a transfer limit. Downloads require `MIN_TRANSFER_REMAINING_GIB` or `DAILY_TRANSFER_LIMIT_GIB`.
+
+For example, `Example.Show.1080p.S02E02.Back.to.Work.WEB-DL.mkv` can match *Example Show* when Sonarr lists *Back to Work* exactly once in season 2, at episode 2. If the title belongs to a different episode, the adapter skips that file. It never shifts episode numbers.
+
+- The extra check applies to individual videos with `480p`, `720p`, `1080p` or `2160p` immediately before the episode number. It recognizes `S01E02`, `S01.E02`, `1x02` and revisions such as `S01E02v2`. An existing series name including the resolution takes precedence. The shorter name must identify one series in Sonarr.
+- The adapter reads the season from Sonarr and compares the full episode title, ignoring case, spacing, punctuation and recognized release tags. It skips incomplete listings, ambiguous titles and episodes that are unaired, unmonitored or already in the library. It makes no additional TwojLimit queries for these matches.
+- Use the Sonarr result for a grab. A generic search result cannot authorize this match. The original filename is preserved. The adapter checks the series, episode ID, title and availability again at grab time and before spending. Disabling the setting blocks pending matches before another purchase.
+- If Sonarr corrects an episode title, number or ID, search again. A new search can reuse cached filenames. For individual episodes, the adapter records the Sonarr episode ID when available, including for ordinary grabs. A job in the queue or history with that ID blocks another grab of the same episode in the same series after renumbering. Older jobs without an ID still protect their original episode number. Verify the import and remove the old job before grabbing the corrected result.
+- RSS, archives, season packs and quality upgrades keep their existing matching rules. TVmaze is optional.
+
 ### TVmaze season titles
 
 Set `TVMAZE_SEASON_TITLES_ENABLED: "true"` with [Sonarr](#sonarr-library) configured and recreate the adapter. Try a season or episode search by TVDB ID or a title Sonarr knows. No TVmaze key is needed. This also works in search-only mode. With downloads enabled, set `MIN_TRANSFER_REMAINING_GIB` or `DAILY_TRANSFER_LIMIT_GIB` for [spending protection](#transfer-limits).
 
 - The adapter sends the selected show's TVmaze ID to [TVmaze](https://www.tvmaze.com/api) and caches public metadata in memory for up to an hour. It searches TwojLimit for additional names within the existing four-query limit. Generic searches, RSS and upgrade-only searches skip the lookup. When a season has both missing episodes and upgrade candidates, alternate names for missing episodes can take a query slot that would otherwise go to another Sonarr title.
 - The adapter checks both the TVmaze and TVDB IDs. If Sonarr uses a translated name, a TVmaze alternate name must identify that series unambiguously before the adapter searches for the original name. A conflict or lookup failure leaves the normal searches available.
-- Sonarr receives the verified TVDB ID for each managed episode and pack. Once the adapter learns an alternate title, use a Sonarr search by TVDB ID to grab it. Generic grabs for that title and season are blocked, even after a restart. If two shows claim the same alternate title for that season, neither can use it. The queue checks alternate names against existing episodes and packs, including completed jobs awaiting import.
+- Sonarr receives the verified TVDB ID for each managed episode and pack. Once the adapter learns an alternate title, use a Sonarr search by TVDB ID to grab it. Generic grabs for that title and season stay blocked after a restart, including filenames with a resolution before the episode number. If two shows claim the same alternate title for that season, neither can use it. The queue checks alternate names against existing episodes and packs, including completed jobs awaiting import.
 - The monitored season must have 2–32 episodes. The episode list must match Sonarr in length, numbering and every air date. A conflicting episode count blocks the match. If TVmaze omits its expected count, a complete matching list can still qualify for manual review.
 - Verified original names and full season names starting with the show name can be grabbed automatically. Only missing episodes and enabled [season packs](#sonarr-season-packs) qualify. The adapter checks the match at grab time and again before each purchase. If the title can no longer be verified, the grab stops.
 - Later seasons can change names while keeping a shared final word or acronym, as in `Emigracja XD` and `Edukacja XD`. For a Polish show listed as `Series. First subtitle`, the adapter may also combine the series name with a later subtitle. A shared word or bare subtitle alone never matches a file. The filename must identify the full candidate title and the requested season.
@@ -318,7 +331,7 @@ A season search can return a single `S01.COMPLETE` result alongside individual e
 
 With `FFPROBE_PATH` configured, the adapter checks each episode before requesting another one. If the probe fails, retrying checks the staged file again without a new purchase. Fix a temporary probe problem before retrying. For a corrupt file, review the charges and remove the failed job before selecting a different release.
 
-The overlap check covers names such as `S01E01E02`, `1x01x02` and `S01E01v2`. A pack keeps the aliases known when it was queued and learns new ones before each purchase. Disabling season packs stops new packs. Existing jobs still block duplicate grabs until you remove them.
+The overlap check covers names such as `S01E01E02`, `1x01x02` and `S01E01v2`. It also checks generic downloads such as `Example.Show.720p.S01E02.zip` against individual episodes and packs, even when episode title matching is off. A pack keeps the aliases known when it was queued and learns new ones before each purchase. Disabling season packs stops new packs. Existing jobs still block duplicate grabs until you remove them.
 
 When Sonarr adds an alias that makes two queued jobs overlap, remove the redundant job before retrying the other. Only an identical pack for the same Sonarr series reuses an existing job ID. A changed set of files, host or quality conflicts with the original job until you remove it.
 
@@ -560,7 +573,7 @@ SQLite may need temporary files during a migration. If you use an older Compose 
 
 If startup fails with `disk I/O error (6410)`, check that `/tmp` is writable. The example allows up to 64 MiB. Increase it if your database needs more space.
 
-Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.18.0`, then run:
+Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.19.0`, then run:
 
 ```sh
 docker compose pull
@@ -568,6 +581,8 @@ docker compose up -d --wait
 ```
 
 `latest` follows tested releases. The `main` tag only updates during private development. To follow releases automatically, use `:latest` and configure your container manager to pull and recreate the container when the image changes.
+
+Version 0.19.0 adds optional [Sonarr episode title matching](#sonarr-episode-title-matching). There is no database migration from 0.18.0. Finish or remove pending matches before rolling back.
 
 Version 0.18.0 adds optional [TVmaze season titles](#tvmaze-season-titles). Startup automatically upgrades state to schema 9 even with TVmaze disabled. The queue uses TVDB IDs to prevent duplicate episode purchases across Sonarr library rebuilds and checks existing jobs under their original keys. The adapter stores normalized TVmaze titles, season numbers, TVDB IDs and last-seen times. To roll back, restore the matching pre-upgrade state backup.
 

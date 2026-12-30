@@ -75,7 +75,7 @@ type seasonRelease struct{ title, ext, host, domain string }
 func seasonIdentity(s Source) (seasonRelease, bool) {
 	name := s.Filename
 	m := episodePattern.FindStringSubmatch(name)
-	if s.isUpgrade() || m == nil || !videoFile(name) || len(s.Parts) > 0 || !safeName(name) || !validSourceURL(s.URL) || s.Size <= 0 {
+	if s.VerifiedEpisode.ID != 0 || s.isUpgrade() || m == nil || !videoFile(name) || len(s.Parts) > 0 || !safeName(name) || !validSourceURL(s.URL) || s.Size <= 0 {
 		return seasonRelease{}, false
 	}
 	if multiEpisode.MatchString(name) || len(episodeToken.FindAllString(normalizeEpisodeTokens(name), 2)) != 1 {
@@ -171,8 +171,8 @@ func (q *Queue) checkSeason(ctx context.Context, s Source, show Series, index tv
 	}
 	index.enrich(ctx, show, q.tvTitles)
 	for i, p := range s.Parts {
-		owner, season, ep := index.episode(p.Filename)
-		if owner.id != show.ID || season != s.Season || ep != i+1 || !safeName(p.Filename) {
+		owner, ep := index.episode(p.Filename)
+		if owner.id != show.ID || ep.season != s.Season || ep.number != i+1 || !safeName(p.Filename) {
 			return errSeasonUnavailable
 		}
 	}
@@ -192,8 +192,12 @@ var seasonEpisode = regexp.MustCompile(`(?i)^(.*?)\bS([0-9]{1,3})(?:E[0-9]{1,4})
 
 var episodeRevision = regexp.MustCompile(`(?i)(\bS[0-9]+E[0-9]+)v[0-9]+\b`)
 
+func hasEpisodeMarker(name string) bool {
+	return seasonEpisode.MatchString(normalizeEpisodeTokens(name))
+}
+
 func (s Source) genericEpisode() bool {
-	return s.SeriesID == 0 && s.MovieID == 0 && seasonEpisode.MatchString(normalizeEpisodeTokens(s.mediaName()))
+	return s.SeriesID == 0 && s.MovieID == 0 && hasEpisodeMarker(s.mediaName())
 }
 
 func (index tvIndex) seasonOverlap(a, b Source) bool {
@@ -217,6 +221,12 @@ func (index tvIndex) episodeOverlap(a, b Source) bool {
 		return false
 	}
 	if b.SeriesID != 0 {
+		// Sonarr can renumber an episode while its first copy awaits import.
+		// Local episode IDs are only comparable within the same series.
+		if a.episodeID() > 0 && a.episodeID() == b.episodeID() &&
+			a.SeriesID == b.SeriesID && a.TVDB > 0 && a.TVDB == b.TVDB {
+			return true
+		}
 		return a.Episode == b.Episode && a.matchesSeason(b, index)
 	}
 	if !a.matchesSeason(b, index) {
@@ -246,17 +256,39 @@ func (s Source) matchesSeason(other Source, index tvIndex) bool {
 		}
 	}
 	// Generic grabs and pre-upgrade tickets lack a stable series ID.
-	season, title := other.episodeTitle()
+	season, title, base := other.episodeNames()
 	if season != s.Season || title == "" {
 		return false
 	}
-	owner := index.resolve(title, season)
-	_, original := s.episodeTitle()
+	_, original, verifiedBase := s.episodeNames()
 	if original == title || slices.Contains(s.SeasonTitles, title) {
 		return true
 	}
+	// A proven full name takes precedence over an inferred shorter one.
+	owner := index.resolve(title, season)
 	if s.TVDB > 0 && owner.tvdb > 0 {
 		return s.TVDB == owner.tvdb
 	}
-	return owner.id == s.SeriesID
+	// Ambiguity prevents binding a show, but cannot rule out a duplicate.
+	if owner.id == s.SeriesID || index.possibleOwner(title, s) {
+		return true
+	}
+	if other.SeriesID != 0 || base == "" {
+		return false
+	}
+	// A decorated generic file can overlap a native single or pack even
+	// when it cannot itself qualify for verified title matching.
+	if base == original || base == verifiedBase || slices.Contains(s.SeasonTitles, base) {
+		return true
+	}
+	return index.possibleOwner(base, s)
+}
+
+func (index tvIndex) possibleOwner(name string, s Source) bool {
+	for _, claim := range index[name] {
+		if claim.alias.applies(s.Season) && (s.TVDB > 0 && claim.tvdb == s.TVDB || s.TVDB == 0 && claim.id == s.SeriesID) {
+			return true
+		}
+	}
+	return false
 }

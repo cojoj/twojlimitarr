@@ -40,6 +40,7 @@ type Queue struct {
 	catalog         Catalog
 	tvTitles        *tvTranslations
 	tvmaze          *tvMaze
+	episodeTitles   *Sonarr
 	radarr          *Radarr
 	directory       string
 	enabled         bool
@@ -129,7 +130,15 @@ func NewQueue(s *Store, p Provider, c Catalog, dir, ffprobe string, enabled bool
 func (q *Queue) Close() error { q.client.CloseIdleConnections(); return q.root.Close() }
 
 func (q *Queue) unmatchedMovie(src Source) bool {
-	return q.radarr != nil && src.MovieID == 0 && src.SeriesID == 0 && src.CategoryID() == 2000
+	if q.radarr == nil || src.MovieID != 0 || src.SeriesID != 0 {
+		return false
+	}
+	if src.CategoryID() == 2000 {
+		return true
+	}
+	// Keep checking ambiguous generic revisions even after classifying them as TV.
+	name := normalizeEpisodeTokens(src.mediaName())
+	return videoFile(name) && episodeRevision.MatchString(name) && yearPattern.MatchString(name)
 }
 
 // A year and an episode revision can make the same release look like a movie
@@ -145,33 +154,34 @@ func (q *Queue) matchLibrary(ctx context.Context, src *Source) (tvIndex, error) 
 	if movie.MovieID == 0 {
 		return q.checkLibrary(ctx, src)
 	}
-	if q.sonarrUpgrades && src.genericEpisode() {
-		if _, err := q.checkLibrary(ctx, src); err != nil {
-			return nil, err
-		}
-		if src.SeriesID != 0 {
-			return nil, errSonarrCheck
-		}
+	if src.genericEpisode() {
+		return nil, errSonarrCheck
 	}
 	*src = movie
 	return q.checkLibrary(ctx, src)
 }
 
 // Claim a late library match before spending, including after a restart.
-func (q *Queue) recheck(ctx context.Context, id string, src *Source) error {
+func (q *Queue) recheck(ctx context.Context, id string, src *Source) (tvIndex, error) {
 	matched := *src
 	index, err := q.matchLibrary(ctx, &matched)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if index != nil {
 		if err := q.store.recheckTVClaim(id, matched, index); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	if matched.Key() == src.Key() {
-		return nil
+	if !matched.sameLibraryMatch(*src) {
+		if err := q.claimLibraryMatch(id, src, matched); err != nil {
+			return nil, err
+		}
 	}
+	return index, nil
+}
+
+func (q *Queue) claimLibraryMatch(id string, src *Source, matched Source) error {
 	if matched.releaseName() != src.releaseName() {
 		j, err := q.store.Job(id)
 		if err != nil || !validDownloadCategory(j.DownloadCategory()) || !safeName(matched.releaseName()) {
@@ -182,7 +192,7 @@ func (q *Queue) recheck(ctx context.Context, id string, src *Source) error {
 			return errors.New("cannot safely use the matched movie filename")
 		}
 	}
-	matched, err = q.store.SaveSource(matched)
+	matched, err := q.store.SaveSource(matched)
 	if err != nil {
 		return errors.New("could not save library match")
 	}
@@ -219,11 +229,21 @@ func (q *Queue) checkLibrary(ctx context.Context, src *Source) (tvIndex, error) 
 		}
 	}
 	if src.MovieID != 0 {
+		// Old movie tickets may predate recognition of episode revisions.
+		if hasEpisodeMarker(src.mediaName()) {
+			return nil, errRadarrCheck
+		}
 		return nil, q.radarr.eligible(ctx, *src, "")
 	}
+	var season int
+	var title, base string
 	if src.SeriesID == 0 {
 		if !src.genericEpisode() {
 			return nil, nil
+		}
+		season, title, base = src.episodeNames()
+		if q.episodeTitles == nil || !src.singleVideo() {
+			base = ""
 		}
 		// Recheck aliases when another job may already own this episode.
 		// Disabling new packs does not release existing jobs' claims.
@@ -231,7 +251,7 @@ func (q *Queue) checkLibrary(ctx context.Context, src *Source) (tvIndex, error) 
 		if err != nil {
 			return nil, errSonarrCheck
 		}
-		if !active && !q.sonarrUpgrades {
+		if !active && !q.sonarrUpgrades && base == "" {
 			return nil, nil
 		}
 	}
@@ -243,22 +263,20 @@ func (q *Queue) checkLibrary(ctx context.Context, src *Source) (tvIndex, error) 
 		return nil, errSonarrCheck
 	}
 	index := indexTV(shows, q.tvTitles)
-	generic := src.SeriesID == 0
-	if generic {
+	if src.SeriesID == 0 {
+		// Only a unique owner in this season can claim the full resolution name.
+		if base != "" && len(index[base]) != 0 && index.owner(title, season) == 0 {
+			return nil, errSonarrCheck
+		}
 		// Plain search tickets cannot authorize upgrades of known episodes.
-		if !q.sonarrUpgrades {
+		if !q.sonarrUpgrades || len(index[title]) == 0 {
 			return index, nil
 		}
-		name := normalizeEpisodeTokens(src.mediaName())
-		match := seasonEpisode.FindStringSubmatch(name)
-		if match == nil || len(index[normalize(match[1])]) == 0 {
-			return index, nil
-		}
-		owner, season, episode := index.episode(name)
+		owner, ep := index.episode(src.mediaName())
 		if owner.id == 0 {
 			return nil, errSonarrCheck
 		}
-		src.SeriesID, src.TVDB, src.Season, src.Episode = owner.id, owner.tvdb, season, episode
+		src.SeriesID, src.TVDB, src.Season, src.Episode = owner.id, owner.tvdb, ep.season, ep.number
 	}
 	var show *Series
 	for i := range shows {
@@ -274,6 +292,21 @@ func (q *Queue) checkLibrary(ctx context.Context, src *Source) (tvIndex, error) 
 	}
 	if !show.Monitored {
 		return nil, errEpisodeUnavailable
+	}
+	if src.VerifiedEpisode.ID != 0 {
+		if !q.limits.requiresQuote() || src.TVDB != show.TVDB {
+			return nil, errSonarrCheck
+		}
+		index.enrich(ctx, *show, q.tvTitles)
+		owner, ep := index.episode(src.Filename)
+		if owner.id != 0 || ep.season != src.Season || ep.number != src.Episode {
+			return nil, errSonarrCheck
+		}
+		guide := q.episodeGuide(ctx, shows, *show, ep.season)
+		if guide.match(index, *show, *src, ep) != src.VerifiedEpisode {
+			return nil, errSonarrCheck
+		}
+		return index, nil
 	}
 	if src.MazeTitle != nil {
 		if !q.limits.requiresQuote() || src.isUpgrade() || src.TVDB != show.TVDB {
@@ -297,7 +330,7 @@ func (q *Queue) checkLibrary(ctx context.Context, src *Source) (tvIndex, error) 
 			return nil, errSonarrCheck
 		}
 	}
-	ok, err := q.catalog.EpisodeEligible(ctx, *src, *show)
+	id, ok, err := q.catalog.EligibleEpisode(ctx, *src, *show)
 	if err != nil {
 		return nil, errSonarrCheck
 	}
@@ -306,6 +339,12 @@ func (q *Queue) checkLibrary(ctx context.Context, src *Source) (tvIndex, error) 
 			return nil, errUpgrade
 		}
 		return nil, errEpisodeUnavailable
+	}
+	if src.SonarrEpisodeID > 0 && id != src.SonarrEpisodeID {
+		return nil, errSonarrCheck
+	}
+	if !src.isUpgrade() && id > 0 {
+		src.SonarrEpisodeID = id
 	}
 	return index, nil
 }
@@ -353,12 +392,12 @@ func (q *Queue) Add(ctx context.Context, id string, paused bool, category string
 	if err := s.checkArchive(q.archives); err != nil {
 		return "", err
 	}
-	originalKey := s.Key()
+	original := s
 	index, e := q.matchLibrary(ctx, &s)
 	if e != nil {
 		return "", e
 	}
-	if s.Key() != originalKey {
+	if !s.sameLibraryMatch(original) {
 		// Persist a missing-only match separately from the original signed ticket.
 		s, e = q.store.SaveSource(s)
 		if e != nil {

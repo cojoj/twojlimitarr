@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.19.0
+
+### Find individual episodes with a resolution before the episode number
+
+Enable `SONARR_EPISODE_TITLE_MATCHING_ENABLED=true` to find missing episodes under filenames such as `Example.Show.1080p.S02E02.Back.to.Work.mkv`. The complete episode title must identify the same episode number in Sonarr. Conflicting numbering and ambiguous titles are skipped. The adapter keeps the original filename and rechecks the match before spending.
+
+This option is off by default. Downloads require a minimum balance reserve or a daily GiB limit. RSS, season packs, archives and quality upgrades keep their existing title matching rules.
+
+Episode revisions such as `S01E02v2` now appear in TV searches even when the filename includes a year. Old movie tickets for these episodes are rejected. The queue checks Sonarr episode IDs across numbering changes and blocks generic grabs when an ambiguous alias could duplicate an existing episode or pack.
+
+No database migration is needed from 0.18.0. Finish or remove pending matches before rolling back.
+
 ## 0.18.0
 
 ### Discover season titles with TVmaze

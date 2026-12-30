@@ -157,7 +157,7 @@ func (q *Queue) processParts(ctx context.Context, j Job, s Source, folder string
 			return err
 		}
 	}
-	if err := q.recheck(ctx, j.ID, &s); err != nil {
+	if _, err := q.recheck(ctx, j.ID, &s); err != nil {
 		return fail(err.Error())
 	}
 	if s.SeasonPack {

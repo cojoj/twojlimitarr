@@ -70,8 +70,8 @@ func (c *fakeCatalog) QualityProfiles(context.Context) (qualityProfiles, error) 
 func (c *fakeCatalog) UpgradeTargets(context.Context, Series, qualityProfiles) (upgradeTargets, error) {
 	return nil, errSonarrCheck
 }
-func (c *fakeCatalog) EpisodeEligible(context.Context, Source, Series) (bool, error) {
-	return !c.exists.Load(), c.err
+func (c *fakeCatalog) EligibleEpisode(context.Context, Source, Series) (int, bool, error) {
+	return 0, !c.exists.Load(), c.err
 }
 func (c *fakeCatalog) Candidates(context.Context, time.Time, time.Time, qualityProfiles) ([]Candidate, []Series, error) {
 	return c.candidates, c.shows, c.err
@@ -654,6 +654,11 @@ func TestDiscoveryFairnessAndLimit(t *testing.T) {
 }
 func TestHTTPNewznabAndSABFlow(t *testing.T) {
 	a, p, _ := fixture(t)
+	checkHTTPDownload(t, a, p, testName)
+}
+
+func checkHTTPDownload(t *testing.T, a *App, p *fakeProvider, wantName string) {
+	t.Helper()
 	server := httptest.NewServer(a)
 	defer server.Close()
 	a.Config.PublicURL = server.URL
@@ -685,7 +690,7 @@ func TestHTTPNewznabAndSABFlow(t *testing.T) {
 			Title string `xml:"title"`
 		} `xml:"channel>item"`
 	}
-	if e := xml.Unmarshal(b, &feed); e != nil || len(feed.Items) != 1 || feed.Items[0].Title != testName {
+	if e := xml.Unmarshal(b, &feed); e != nil || len(feed.Items) != 1 || feed.Items[0].Title != wantName {
 		t.Fatal(string(b), e)
 	}
 	resp, e := http.Get(feed.Items[0].Link)

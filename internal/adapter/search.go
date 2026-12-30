@@ -16,8 +16,9 @@ import (
 )
 
 type cachedSearch struct {
-	Until time.Time
-	Rows  []Source
+	Until    time.Time
+	Rows     []Source
+	SavedIDs []string
 }
 type App struct {
 	Config    Config
@@ -63,6 +64,9 @@ func NewApp(c Config, s *Store, p Provider, cat Catalog, q *Queue) *App {
 	q.tvTitles = a.tvTitles
 	if c.TVMazeSeasonTitles {
 		q.tvmaze = newTVMaze(NewSonarr(c.SonarrURL, c.SonarrKey))
+	}
+	if c.SonarrEpisodeTitles {
+		q.episodeTitles = NewSonarr(c.SonarrURL, c.SonarrKey)
 	}
 	return a
 }
@@ -162,7 +166,11 @@ func (a *App) searchEpisodes(ctx context.Context, index tvIndex, shows []Series,
 	prefix := "tv:" + strconv.Itoa(show.ID) + ":" + strconv.Itoa(show.TVDB) + ":"
 	// Only explicit season searches get a private, augmented index. RSS shares its index.
 	var maze []mazeTitle
+	var guide *episodeGuide
 	if targets.includesMissing(season, ep) {
+		if len(shows) > 0 {
+			guide = a.Queue.episodeGuide(ctx, shows, show, season)
+		}
 		var err error
 		maze, err = a.Queue.mazeTitles(ctx, shows, show, season, index)
 		if err != nil {
@@ -175,22 +183,32 @@ func (a *App) searchEpisodes(ctx context.Context, index tvIndex, shows []Series,
 		prefix += fmt.Sprintf("maze:%d:%t:%d:%q:%q:", title.ID, title.Review, title.Count, title.Parent, title.Name)
 	}
 	rows, err := a.collectTitles(ctx, prefix, queries, suffix, func(src *Source) bool {
-		owner, seasonNumber, episodeNumber := index.episode(src.mediaName())
-		if owner.id != show.ID || season != anySeason && season != seasonNumber || ep > 0 && ep != episodeNumber {
+		owner, parsed := index.episode(src.mediaName())
+		if season != anySeason && season != parsed.season || ep > 0 && ep != parsed.number {
 			return false
+		}
+		if owner.id != show.ID {
+			if owner.id != 0 || !targets.includesMissing(parsed.season, parsed.number) {
+				return false
+			}
+			match := guide.match(index, show, *src, parsed)
+			if match.ID == 0 {
+				return false
+			}
+			src.VerifiedEpisode = match
 		}
 		for i, title := range maze {
 			if owner.alias.Title != title.Name {
 				continue
 			}
-			if episodeNumber < 1 || episodeNumber > title.Count || !videoFile(src.Filename) || len(src.Parts) > 0 {
+			if parsed.number < 1 || parsed.number > title.Count || !src.singleVideo() {
 				return false
 			}
 			src.MazeTitle = &maze[i]
 			break
 		}
 		src.SeriesID, src.TVDB = show.ID, show.TVDB
-		src.Season, src.Episode = seasonNumber, episodeNumber
+		src.Season, src.Episode = parsed.season, parsed.number
 		return true
 	}, func(src Source) bool {
 		return !known || season != anySeason || index.owner(key, src.Season) == show.ID
@@ -303,40 +321,44 @@ func (a *App) search(ctx context.Context, key, query string, accept func(*Source
 func (a *App) providerSearch(ctx context.Context, key, query string, accept func(*Source) bool) ([]Source, error) {
 	a.searchMu.Lock()
 	defer a.searchMu.Unlock()
-	now := time.Now()
-	if cached, ok := a.cache[key]; ok && now.Before(cached.Until) {
-		// Library titles and years can change while a provider search is cached.
-		rows := make([]Source, 0, len(cached.Rows))
-		for _, src := range cached.Rows {
-			if accept(&src) {
-				rows = append(rows, src)
-			}
-		}
-		return rows, nil
-	}
-	if !a.searches.allow(now, 60) {
-		return nil, errors.New("search rate limit reached")
-	}
-	results, err := a.Provider.Search(ctx, query)
+	cached, err := a.providerCandidates(ctx, key, query)
 	if err != nil {
 		return nil, err
 	}
+	// Always bind a copy of the original candidate to the current library.
+	// A previous search may have rejected it or issued a different ticket.
 	rows := []Source{}
 	seen := map[string]bool{}
-	for _, src := range searchSources(results[:min(len(results), 100)], a.Config.ArchiveExtractionEnabled) {
+	for i, src := range cached.Rows {
 		if src.joinedSize() > maxExtractedBytes || !accept(&src) {
 			continue
 		}
-		src, err = a.Store.SaveSource(src)
+		src, err = a.Store.saveSource(src, cached.SavedIDs[i])
 		if err != nil {
 			return nil, errSaveResults
 		}
+		cached.SavedIDs[i] = src.ID
 		if !seen[src.ID] {
 			rows = append(rows, src)
 			seen[src.ID] = true
 		}
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].ID < rows[j].ID })
+	return rows, nil
+}
+
+func (a *App) providerCandidates(ctx context.Context, key, query string) (cachedSearch, error) {
+	now := time.Now()
+	if cached, ok := a.cache[key]; ok && now.Before(cached.Until) {
+		return cached, nil
+	}
+	if !a.searches.allow(now, 60) {
+		return cachedSearch{}, errors.New("search rate limit reached")
+	}
+	results, err := a.Provider.Search(ctx, query)
+	if err != nil {
+		return cachedSearch{}, err
+	}
 	for key, cached := range a.cache {
 		if now.After(cached.Until) {
 			delete(a.cache, key)
@@ -345,8 +367,10 @@ func (a *App) providerSearch(ctx context.Context, key, query string, accept func
 	if len(a.cache) >= 256 {
 		a.cache = map[string]cachedSearch{}
 	}
-	a.cache[key] = cachedSearch{now.Add(time.Minute), rows}
-	return append([]Source{}, rows...), nil
+	rows := searchSources(results[:min(len(results), 100)], a.Config.ArchiveExtractionEnabled)
+	cached := cachedSearch{Until: now.Add(time.Minute), Rows: rows, SavedIDs: make([]string, len(rows))}
+	a.cache[key] = cached
+	return cached, nil
 }
 
 func pad(n int) string {
