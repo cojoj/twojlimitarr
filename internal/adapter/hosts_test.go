@@ -582,7 +582,7 @@ func TestHostFallback(t *testing.T) {
 			}
 			if posts > 0 {
 				chosen, err := a.Store.Source(j.SourceID)
-				if err != nil || chosen.URL != checked[len(checked)-1] || j.EpisodeKey != "1:1:2" {
+				if err != nil || chosen.URL != checked[len(checked)-1] || j.EpisodeKey != "episode:tvdb:100:1:2" {
 					t.Fatal("wrong persisted choice", chosen, err)
 				}
 			}

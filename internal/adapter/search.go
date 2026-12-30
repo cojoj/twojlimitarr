@@ -3,7 +3,9 @@ package adapter
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -59,6 +61,9 @@ func NewApp(c Config, s *Store, p Provider, cat Catalog, q *Queue) *App {
 		a.tvTitles = newTVTranslations(c.TMDBToken)
 	}
 	q.tvTitles = a.tvTitles
+	if c.TVMazeSeasonTitles {
+		q.tvmaze = newTVMaze(NewSonarr(c.SonarrURL, c.SonarrKey))
+	}
 	return a
 }
 func number(p url.Values, key string) (int, error) {
@@ -128,10 +133,10 @@ func (a *App) searchTV(ctx context.Context, p url.Values) ([]Source, error) {
 			return nil, errSonarrCheck
 		}
 	}
-	return a.searchEpisodes(ctx, index, matches[0], season, ep, title, packs, targets)
+	return a.searchEpisodes(ctx, index, shows, matches[0], season, ep, title, packs, targets)
 }
 
-func (a *App) searchEpisodes(ctx context.Context, index tvIndex, show Series, season, ep int, requested string, packs bool, targets upgradeTargets) ([]Source, error) {
+func (a *App) searchEpisodes(ctx context.Context, index tvIndex, shows []Series, show Series, season, ep int, requested string, packs bool, targets upgradeTargets) ([]Source, error) {
 	suffix := ""
 	if season != anySeason {
 		suffix += " S" + pad(season)
@@ -155,10 +160,34 @@ func (a *App) searchEpisodes(ctx context.Context, index tvIndex, show Series, se
 		queries = append([]string{stripParens.Replace(requested)}, queries...)
 	}
 	prefix := "tv:" + strconv.Itoa(show.ID) + ":" + strconv.Itoa(show.TVDB) + ":"
+	// Only explicit season searches get a private, augmented index. RSS shares its index.
+	var maze []mazeTitle
+	if targets.includesMissing(season, ep) {
+		var err error
+		maze, err = a.Queue.mazeTitles(ctx, shows, show, season, index)
+		if err != nil {
+			return nil, err
+		}
+	}
+	for i, title := range maze {
+		index.add(show, seriesTitle{Title: title.Name, Season: season})
+		queries = slices.Insert(queries, min(i+1, len(queries)), title.Name)
+		prefix += fmt.Sprintf("maze:%d:%t:%d:%q:%q:", title.ID, title.Review, title.Count, title.Parent, title.Name)
+	}
 	rows, err := a.collectTitles(ctx, prefix, queries, suffix, func(src *Source) bool {
 		owner, seasonNumber, episodeNumber := index.episode(src.mediaName())
 		if owner.id != show.ID || season != anySeason && season != seasonNumber || ep > 0 && ep != episodeNumber {
 			return false
+		}
+		for i, title := range maze {
+			if owner.alias.Title != title.Name {
+				continue
+			}
+			if episodeNumber < 1 || episodeNumber > title.Count || !videoFile(src.Filename) || len(src.Parts) > 0 {
+				return false
+			}
+			src.MazeTitle = &maze[i]
+			break
 		}
 		src.SeriesID, src.TVDB = show.ID, show.TVDB
 		src.Season, src.Episode = seasonNumber, episodeNumber

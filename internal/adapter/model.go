@@ -42,6 +42,7 @@ type Source struct {
 
 	Upgrade      upgradeTarget `json:"upgrade,omitzero"`
 	SeasonTitles []string      `json:"season_titles,omitempty"`
+	MazeTitle    *mazeTitle    `json:"tvmaze,omitempty"`
 	SeasonPack   bool          `json:"season_pack,omitempty"`
 	seasonCosts  []int64
 	Parts        []SearchRow `json:"parts,omitempty"`
@@ -81,6 +82,16 @@ func (s Source) Key() string {
 	}
 	return s.FileKey()
 }
+
+// Sonarr's local ID scopes search snapshots. A purchase follows the show
+// across library rebuilds, even when Sonarr assigns a new local ID.
+func (s Source) claimKey() string {
+	if s.SeriesID > 0 && s.TVDB > 0 && !s.SeasonPack {
+		return fmt.Sprintf("episode:tvdb:%d:%d:%d", s.TVDB, s.Season, s.Episode)
+	}
+	return s.Key()
+}
+
 func (s Source) CategoryID() int {
 	if s.Category != 0 {
 		return s.Category
@@ -123,6 +134,7 @@ type Job struct {
 
 	Volume         int      `json:",omitempty"`
 	VolumeVerified bool     `json:",omitempty"`
+	TitleReview    bool     `json:",omitempty"`
 	SeasonTitles   []string `json:",omitempty"`
 	SeasonCosts    []int64  `json:",omitempty"`
 	VolumeOffset   int64    `json:",omitempty"`
@@ -137,6 +149,7 @@ type Series struct {
 	ProfileID     int    `json:"qualityProfileId"`
 	ID            int    `json:"id"`
 	TVDB          int    `json:"tvdbId"`
+	TVMaze        int    `json:"tvMazeId"`
 	TMDB          int    `json:"tmdbId"`
 	Title         string `json:"title"`
 	OriginalTitle string `json:"originalTitle"`

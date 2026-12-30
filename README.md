@@ -28,7 +28,7 @@ Copy [compose.yaml](compose.yaml) into an empty directory. The example assumes t
 ```yaml
 services:
   twojlimitarr:
-    image: ghcr.io/cojoj/twojlimitarr:0.17.0
+    image: ghcr.io/cojoj/twojlimitarr:0.18.0
     user: "1000:1000"
     read_only: true
     tmpfs:
@@ -121,7 +121,7 @@ docker run -d \
   -v "$PWD/downloads:/downloads" \
   -p 127.0.0.1:8486:8486 \
   --restart unless-stopped \
-  ghcr.io/cojoj/twojlimitarr:0.17.0
+  ghcr.io/cojoj/twojlimitarr:0.18.0
 ```
 
 ## Parameters
@@ -195,6 +195,7 @@ For API clients, `/api?mode=queue&output=json` returns a display string in `queu
 | `ARR_FAILURE_RECOVERY_ENABLED` | Allow [automatic failure recovery](#automatic-failure-recovery) for unavailable episodes and movies. Requires a connected library and a balance reserve or daily GiB limit. Off by default. |
 | `SONARR_QUALITY_UPGRADES_ENABLED` | Allow [quality upgrades](#quality-upgrades) for individual episodes. Requires Sonarr and a balance reserve or daily GiB limit. Off by default. |
 | `RADARR_QUALITY_UPGRADES_ENABLED` | Allow [quality upgrades](#quality-upgrades) for movies. Requires Radarr and a balance reserve or daily GiB limit. Off by default. |
+| `TVMAZE_SEASON_TITLES_ENABLED` | Look up [original series names and season titles on TVmaze](#tvmaze-season-titles) for Sonarr searches. Off by default. |
 | `SEASON_PACKS_ENABLED` | Offer [Sonarr season packs](#sonarr-season-packs) for fully missing seasons. Requires Sonarr. Off by default. |
 | `ARCHIVE_EXTRACTION_ENABLED` | [Extract archives and group multipart downloads](#archive-extraction-and-multipart-downloads). Off by default. |
 | `SERVER_DOWNLOADS_ENABLED` | Allow TwojLimit to store a temporary copy for files flagged for [server download](#server-downloads). Off by default. |
@@ -288,6 +289,21 @@ Recreate the adapter and try an interactive search on a monitored item below cut
 Sonarr and Radarr choose releases using their own rules. At grab time and again before a paid request, the adapter asks the library to parse the release title and checks its current quality profile. The release must identify the same movie or single episode and rank above the existing file in an allowed quality tier. Qualities grouped together count as equal. The adapter excludes score-only changes, repacks within one tier, archives, season packs and episodes that share a video file. Search results can include releases that fail these checks.
 
 Each upgrade is tied to the file, quality and profile present during the search. If those change, search again. Disabling the switch blocks pending upgrades before another purchase. Changing settings cannot reverse an existing charge. If an earlier download still claims the title, verify its import and remove the old job from the download client before grabbing another release.
+
+### TVmaze season titles
+
+Set `TVMAZE_SEASON_TITLES_ENABLED: "true"` with [Sonarr](#sonarr-library) configured and recreate the adapter. Try a season or episode search by TVDB ID or a title Sonarr knows. No TVmaze key is needed. This also works in search-only mode. With downloads enabled, set `MIN_TRANSFER_REMAINING_GIB` or `DAILY_TRANSFER_LIMIT_GIB` for [spending protection](#transfer-limits).
+
+- The adapter sends the selected show's TVmaze ID to [TVmaze](https://www.tvmaze.com/api) and caches public metadata in memory for up to an hour. It searches TwojLimit for additional names within the existing four-query limit. Generic searches, RSS and upgrade-only searches skip the lookup. When a season has both missing episodes and upgrade candidates, alternate names for missing episodes can take a query slot that would otherwise go to another Sonarr title.
+- The adapter checks both the TVmaze and TVDB IDs. If Sonarr uses a translated name, a TVmaze alternate name must identify that series unambiguously before the adapter searches for the original name. A conflict or lookup failure leaves the normal searches available.
+- Sonarr receives the verified TVDB ID for each managed episode and pack. Once the adapter learns an alternate title, use a Sonarr search by TVDB ID to grab it. Generic grabs for that title and season are blocked, even after a restart. If two shows claim the same alternate title for that season, neither can use it. The queue checks alternate names against existing episodes and packs, including completed jobs awaiting import.
+- The monitored season must have 2–32 episodes. The episode list must match Sonarr in length, numbering and every air date. A conflicting episode count blocks the match. If TVmaze omits its expected count, a complete matching list can still qualify for manual review.
+- Verified original names and full season names starting with the show name can be grabbed automatically. Only missing episodes and enabled [season packs](#sonarr-season-packs) qualify. The adapter checks the match at grab time and again before each purchase. If the title can no longer be verified, the grab stops.
+- Later seasons can change names while keeping a shared final word or acronym, as in `Emigracja XD` and `Edukacja XD`. For a Polish show listed as `Series. First subtitle`, the adapter may also combine the series name with a later subtitle. A shared word or bare subtitle alone never matches a file. The filename must identify the full candidate title and the requested season.
+
+**Renamed seasons, inferred names and matches without a declared episode count start paused.** Review the filename, series and episode numbering in the queue. Approve one job with the [resume command](#troubleshooting) using the admin key, or remove it. Give automated clients a separate download key so they cannot approve these matches. Approval leaves all [transfer limits](#transfer-limits) in force.
+
+Season data comes from [TVmaze](https://www.tvmaze.com/) under [CC BY-SA](https://www.tvmaze.com/api#licensing). The adapter normalizes names and may combine titles as described above.
 
 ### Sonarr season packs
 
@@ -449,7 +465,7 @@ Add optional settings to the service environment. File size, queue size and dail
 | `MAX_CONCURRENT_DOWNLOADS` | One local transfer (default) or two. Also sets the separate limit for jobs waiting on TwojLimit. Other values prevent startup. |
 | `MAX_QUEUE_SIZE` | Limit active jobs, including failures waiting for manual retry. Jobs in history do not count. Duplicate grabs reuse the existing job. |
 | `DAILY_TRANSFER_BYTES` | Reserve the full advertised size after the file check and login, just before requesting the download link. The ledger survives restarts and resets at midnight UTC. |
-| `RETENTION_DAYS` | Defaults to 30. Hourly cleanup removes stale, unreferenced sources, archived jobs and expired discovery records. Set to 0 to disable cleanup. |
+| `RETENTION_DAYS` | Defaults to 30. Hourly cleanup removes stale, unreferenced sources, archived jobs, expired discovery records and stale TVmaze title matches. Unarchived jobs keep their title matches. Set to 0 to disable cleanup. |
 | `DETAILED_LOGS` | Defaults to false. Enable temporarily to include filenames and redacted provider messages. |
 | `ALLOW_DOWNLOAD_DELETE` | Defaults to false. Allows the download key to remove job files when requested. Admins already have this permission. |
 
@@ -525,7 +541,7 @@ Start with `docker compose logs twojlimitarr` (or `docker logs twojlimitarr` for
 | Search fails | Check the error category and temporarily enable detailed logging if needed. After a rejected login, TwojLimitarr waits 15 minutes before trying again. |
 | Grab is rejected | Check that `DOWNLOADS_ENABLED` is `true` and search again. For library matches, verify that Sonarr or Radarr is reachable, the item is monitored and it is missing or eligible for a [quality upgrade](#quality-upgrades). |
 | TwojLimit requires a server download (error 1001) | Review [server downloads](#server-downloads), enable `SERVER_DOWNLOADS_ENABLED` and recreate the container. Check the original attempt in your account before retrying. |
-| Download shows as paused | Check the log for the job ID and reason. A [daily budget wait](#transfer-limits) retries at midnight in Warsaw. A pending balance increase is checked again after 30 seconds. For other pauses, fix the cause and retry with the command below. |
+| Download shows as paused | Check the log for the job ID and reason. A [daily budget wait](#transfer-limits) retries at midnight in Warsaw. A pending balance increase is checked again after 30 seconds. Review any [TVmaze title](#tvmaze-season-titles) awaiting approval before resuming it. For other pauses, fix the cause and retry with the command below. |
 | Import fails | Same downloads folder in both containers, same user, or a Remote Path Mapping. |
 
 To retry a failed download that is still in the queue:
@@ -544,7 +560,7 @@ SQLite may need temporary files during a migration. If you use an older Compose 
 
 If startup fails with `disk I/O error (6410)`, check that `/tmp` is writable. The example allows up to 64 MiB. Increase it if your database needs more space.
 
-Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.17.0`, then run:
+Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.18.0`, then run:
 
 ```sh
 docker compose pull
@@ -552,6 +568,8 @@ docker compose up -d --wait
 ```
 
 `latest` follows tested releases. The `main` tag only updates during private development. To follow releases automatically, use `:latest` and configure your container manager to pull and recreate the container when the image changes.
+
+Version 0.18.0 adds optional [TVmaze season titles](#tvmaze-season-titles). Startup automatically upgrades state to schema 9 even with TVmaze disabled. The queue uses TVDB IDs to prevent duplicate episode purchases across Sonarr library rebuilds and checks existing jobs under their original keys. The adapter stores normalized TVmaze titles, season numbers, TVDB IDs and last-seen times. To roll back, restore the matching pre-upgrade state backup.
 
 Version 0.17.0 automatically checks for finished copies across grouped hosts when both host fallback and server downloads are enabled. This adds a server listing request for grouped direct downloads. Existing selections stay pinned. There is no database migration from 0.16.0.
 

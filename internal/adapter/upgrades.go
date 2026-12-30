@@ -31,6 +31,18 @@ func (targets upgradeTargets) includes(season, episode int) bool {
 	return false
 }
 
+func (targets upgradeTargets) includesMissing(season, episode int) bool {
+	if targets == nil {
+		return true
+	}
+	for key, target := range targets {
+		if key[0] == season && (episode == 0 || key[1] == episode) && target == (upgradeTarget{}) {
+			return true
+		}
+	}
+	return false
+}
+
 var errUpgradeConflict = errors.New("another release for this title is still in the queue or history")
 var errUpgrade = errors.New("quality upgrade is disabled or no longer eligible")
 
@@ -197,7 +209,7 @@ func (a *App) bindUpgrades(rows []Source, targets upgradeTargets) ([]Source, err
 			continue
 		}
 		if target != (upgradeTarget{}) {
-			if !videoFile(src.Filename) || len(src.Parts) != 0 {
+			if src.MazeTitle != nil || !videoFile(src.Filename) || len(src.Parts) != 0 {
 				continue
 			}
 			src.Upgrade = target

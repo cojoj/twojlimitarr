@@ -27,6 +27,7 @@ type Config struct {
 	DownloadsEnabled, RSSEnabled                       bool
 	ServerDownloadsEnabled, ArchiveExtractionEnabled   bool
 	PreferredHosts                                     []string
+	TVMazeSeasonTitles                                 bool
 	HostFallbackEnabled, SeasonPacksEnabled            bool
 	FailureRecoveryEnabled                             bool
 	SonarrUpgrades, RadarrUpgrades                     bool
@@ -174,6 +175,15 @@ func LoadConfig() (Config, error) {
 	c.Limits.Reserve, err = transferSetting("MIN_TRANSFER_REMAINING_GIB")
 	if err != nil {
 		return c, err
+	}
+	if c.TVMazeSeasonTitles, err = flag("TVMAZE_SEASON_TITLES_ENABLED"); err != nil {
+		return c, err
+	}
+	if c.TVMazeSeasonTitles && c.SonarrURL == "" {
+		return c, errors.New("TVMAZE_SEASON_TITLES_ENABLED requires Sonarr configuration")
+	}
+	if c.TVMazeSeasonTitles && c.DownloadsEnabled && !c.Limits.requiresQuote() {
+		return c, errors.New("TVMAZE_SEASON_TITLES_ENABLED with downloads requires MIN_TRANSFER_REMAINING_GIB or DAILY_TRANSFER_LIMIT_GIB")
 	}
 	if c.FailureRecoveryEnabled, err = flag("ARR_FAILURE_RECOVERY_ENABLED"); err != nil {
 		return c, err

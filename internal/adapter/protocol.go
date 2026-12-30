@@ -160,6 +160,9 @@ func (a *App) Feed(rows []Source, offset, limit int, placeholder bool, testCateg
 		}
 		link := a.resultLink(v.ID)
 		attrs := []attribute{{"category", strconv.Itoa(v.CategoryID())}, {"size", strconv.FormatInt(v.Size, 10)}}
+		if v.SeriesID > 0 && v.TVDB > 0 {
+			attrs = append(attrs, attribute{"tvdbid", strconv.Itoa(v.TVDB)})
+		}
 		if v.TMDB > 0 {
 			attrs = append(attrs, attribute{"tmdbid", strconv.Itoa(v.TMDB)})
 		}
@@ -292,7 +295,10 @@ func (a *App) Sab(ctx context.Context, p url.Values, upload []byte) (any, error)
 			if j.Status == "Failed" && active {
 				v["status"] = "Paused"
 			}
-			if j.Status == "Failed" || j.RetryAt > 0 {
+			if j.TitleReview {
+				v["error"] = "Review the TVmaze title and resume with the admin key to approve"
+				v["fail_message"] = v["error"]
+			} else if j.Status == "Failed" || j.RetryAt > 0 {
 				v["error"] = j.Error
 				v["fail_message"] = j.Error
 			}

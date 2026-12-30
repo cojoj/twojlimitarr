@@ -242,7 +242,9 @@ func TestSonarrMonitoringAndCalendarBoundaries(t *testing.T) {
 	defer srv.Close()
 	s := NewSonarr(srv.URL, "fixture-sonarr-key")
 	src := Source{SeriesID: 1, Season: 1, Episode: 2, Filename: "Fixture.S01E02.mkv"}
-	q := Queue{catalog: s}
+	a, _, _ := fixture(t)
+	q := a.Queue
+	q.catalog = s
 	if err := q.eligible(t.Context(), src); err != nil {
 		t.Fatal(err)
 	}

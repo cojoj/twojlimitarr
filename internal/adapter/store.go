@@ -72,7 +72,7 @@ func openState(path string, create bool) (*Store, int, error) {
 	if err = db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table'").Scan(&count); err != nil {
 		return fail(err)
 	}
-	if ((!create || count > 0) && app != 1414285127) || version > 8 {
+	if ((!create || count > 0) && app != 1414285127) || version > 9 {
 		return fail(errors.New("state database belongs to another application or schema; use a new Go state path"))
 	}
 	keepLock = true
@@ -93,6 +93,7 @@ func OpenStore(path string) (*Store, error) {
  CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,episode_key TEXT NOT NULL,status TEXT NOT NULL,archived INTEGER NOT NULL,data TEXT NOT NULL);
  CREATE UNIQUE INDEX IF NOT EXISTS one_episode ON jobs(episode_key) WHERE archived=0;
  CREATE TABLE IF NOT EXISTS releases(id TEXT PRIMARY KEY,first_seen INTEGER NOT NULL);
+ CREATE TABLE IF NOT EXISTS tvmaze_titles(season INTEGER NOT NULL,title TEXT NOT NULL,tvdb INTEGER NOT NULL,seen INTEGER NOT NULL,PRIMARY KEY(season,title,tvdb));
  CREATE TABLE IF NOT EXISTS checks(episode_key TEXT PRIMARY KEY,checked INTEGER NOT NULL);`)
 	if err != nil {
 		return fail(err)
@@ -227,7 +228,7 @@ func (s *Store) Add(v Source, paused bool, category string) (string, error) {
 
 // Keep newly learned aliases on the job. The source is immutable because
 // its ID is also used by signed tickets and restart recovery.
-func (s *Store) rememberTitles(j *Job, titles []string) error {
+func rememberTitles(db sqlWriter, j *Job, titles []string) error {
 	merged := slices.Concat(j.SeasonTitles, titles)
 	slices.Sort(merged)
 	merged = slices.Compact(merged)
@@ -235,23 +236,32 @@ func (s *Store) rememberTitles(j *Job, titles []string) error {
 		return nil
 	}
 	j.SeasonTitles = merged
-	return writeJob(s.db, *j)
+	return writeJob(db, *j)
 }
 
 func (s *Store) claimedSource(j Job) (Source, error) {
 	src, err := s.Source(j.SourceID)
-	if src.SeasonPack && len(j.SeasonTitles) > 0 {
+	if len(j.SeasonTitles) > 0 {
 		src.SeasonTitles = j.SeasonTitles
 	}
 	return src, err
 }
 
 func (s *Store) add(v Source, paused bool, category string, limit int64, index tvIndex, recoveryTime int64) (string, error) {
-	if v.SeasonPack {
+	if v.SeriesID > 0 {
 		v.SeasonTitles = index.seasonTitles(v.SeriesID, v.Season, v.SeasonTitles)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if v.TVDB > 0 {
+		if err := s.includeMazeTitles(&v); err != nil {
+			return "", errSonarrCheck
+		}
+	}
+	claimErr := s.checkMazeClaim(v)
+	if claimErr != nil && !v.genericEpisode() {
+		return "", claimErr
+	}
 	cat := category
 	if cat == "" {
 		cat = categoryDirectory(v.CategoryID())
@@ -275,6 +285,7 @@ func (s *Store) add(v Source, paused bool, category string, limit int64, index t
 		return "", err
 	}
 	var active int64
+	key := v.claimKey()
 	for _, job := range jobs {
 		if !job.Archived && job.Status != "Completed" {
 			active++
@@ -289,7 +300,10 @@ func (s *Store) add(v Source, paused bool, category string, limit int64, index t
 		if index.seasonOverlap(previous, v) {
 			if previous.SeasonPack && v.SeasonPack && previous.SeriesID == v.SeriesID &&
 				previous.TVDB == v.TVDB && slices.Equal(previous.Parts, v.Parts) {
-				if err := s.rememberTitles(&job, v.SeasonTitles); err != nil {
+				if !previous.sameMazeClaim(v) {
+					return "", errGrabConflict
+				}
+				if err := rememberTitles(s.db, &job, v.SeasonTitles); err != nil {
 					return "", err
 				}
 				return job.ID, nil
@@ -299,33 +313,45 @@ func (s *Store) add(v Source, paused bool, category string, limit int64, index t
 		// A prior download for the same title cannot stand in for the
 		// replacement that Arr selected, even if it is still in history.
 		shared := previous.sharesFile(v)
-		if (v.isUpgrade() || previous.isUpgrade()) && (shared || previous.Key() == v.Key()) {
+		sameKey := previous.claimKey() == key
+		overlap := index.episodeOverlap(previous, v)
+		if (shared || sameKey || overlap) && !previous.sameMazeClaim(v) {
+			return "", errGrabConflict
+		}
+		if (v.isUpgrade() || previous.isUpgrade()) && (shared || sameKey || overlap) {
 			if previous.Upgrade != v.Upgrade || previous.releaseKey() != v.releaseKey() || job.DownloadCategory() != cat {
 				return "", errUpgradeConflict
 			}
 		}
-		// Arr attributes a failure to the release it grabbed under this ID.
-		// A second release or a wildcard grab must not inherit that failure.
-		if recoveryTime != 0 && (shared || job.EpisodeKey == v.Key()) && job.RecoverySourceID != recoveryID {
+		// An old local key or a generic job blocks another purchase but
+		// cannot stand in for the new Sonarr grab.
+		reuseManaged := shared && v.SeriesID == 0 && previous.SeriesID > 0
+		if overlap && !reuseManaged && (!sameKey || previous.SeriesID != v.SeriesID) {
 			return "", errGrabConflict
 		}
-		if shared {
+		if shared && previous.TVDB > 0 && v.TVDB > 0 && previous.TVDB != v.TVDB {
+			return "", errGrabConflict
+		}
+		// Arr attributes a failure to the release it grabbed under this ID.
+		// A second release or a wildcard grab must not inherit that failure.
+		if recoveryTime != 0 && (shared || sameKey) && job.RecoverySourceID != recoveryID {
+			return "", errGrabConflict
+		}
+		if shared || sameKey {
+			if claimErr != nil {
+				return "", claimErr
+			}
 			if previous.SeasonPack || v.SeasonPack {
 				return "", errSeasonOverlap
 			}
-			if !slices.Equal(previous.Parts, v.Parts) {
+			if shared && !slices.Equal(previous.Parts, v.Parts) {
 				return "", errors.New("archive volumes overlap another download")
 			}
 			return job.ID, nil
 		}
 	}
-	var id string
-	e := s.db.QueryRow("SELECT id FROM jobs WHERE episode_key=? AND archived=0", v.Key()).Scan(&id)
-	if e == nil {
-		return id, nil
-	}
-	if e != sql.ErrNoRows {
-		return "", e
+	if claimErr != nil {
+		return "", claimErr
 	}
 	if limit > 0 && active >= limit {
 		return "", errors.New("queue limit reached")
@@ -335,64 +361,89 @@ func (s *Store) add(v Source, paused bool, category string, limit int64, index t
 		return "", err
 	}
 	b := make([]byte, 16)
-	if _, e = rand.Read(b); e != nil {
+	if _, e := rand.Read(b); e != nil {
 		return "", e
 	}
-	id = "SABnzbd_nzo_" + hex.EncodeToString(b)
+	id := "SABnzbd_nzo_" + hex.EncodeToString(b)
 	status := "Queued"
-	if paused {
+	review := v.MazeTitle != nil && v.MazeTitle.Review
+	if paused || review {
 		status = "Paused"
 	}
-	j := Job{Category: cat, ID: id, SourceID: v.ID, EpisodeKey: v.Key(), Name: v.jobName(), Size: v.Size, Status: status, Created: time.Now()}
+	j := Job{Category: cat, ID: id, SourceID: v.ID, EpisodeKey: key, Name: v.jobName(), Size: v.Size, Status: status, Created: time.Now()}
+	j.TitleReview = review
 	j.RecoverySourceID = recoveryID
 	j.SeasonTitles = v.SeasonTitles
 	data, _ := json.Marshal(j)
-	if _, e = s.db.Exec("INSERT INTO jobs(id,episode_key,status,archived,data) VALUES(?,?,?,?,?)", id, v.Key(), status, 0, data); e != nil {
+	if _, e := s.db.Exec("INSERT INTO jobs(id,episode_key,status,archived,data) VALUES(?,?,?,?,?)", id, key, status, 0, data); e != nil {
 		return "", e
 	}
 	log.Printf("job %s %s", id, strings.ToLower(status))
 	return id, nil
 }
 
-func (s *Store) hasSeasonPack(ctx context.Context) (bool, error) {
+func (s *Store) hasTVClaims(ctx context.Context, includeSingles bool) (bool, error) {
 	var active bool
-	err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM jobs WHERE archived=0 AND episode_key LIKE 'season:%')").Scan(&active)
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM jobs WHERE archived=0 AND
+ (episode_key LIKE 'season:%' OR (? AND (episode_key LIKE 'episode:%' OR episode_key GLOB '[0-9]*'))))`, includeSingles).Scan(&active)
 	return active, err
 }
 
-// Aliases can change after both jobs were admitted. Check both directions
-// again before spending, including after a restart.
-func (s *Store) recheckSeasonClaim(id string, src Source, index tvIndex) error {
-	if src.SeasonPack {
+// The snapshot comes from Sonarr before taking the store lock. Never let
+// an uncertain match clear an earlier claim on a title.
+func (s *Store) recheckTVClaim(id string, src Source, index tvIndex) error {
+	if src.SeriesID > 0 {
 		src.SeasonTitles = index.seasonTitles(src.SeriesID, src.Season, src.SeasonTitles)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if src.SeasonPack {
-		j, err := s.Job(id)
-		if err != nil || j.Archived || j.SourceID != src.ID || j.Status != "Downloading" {
-			return errInterrupted
+	j, err := s.Job(id)
+	if err != nil || j.Archived || j.SourceID != src.ID || j.Status != "Downloading" {
+		return errInterrupted
+	}
+	return s.checkTVClaimLocked(&j, src, index)
+}
+
+func (s *Store) checkTVClaimLocked(j *Job, src Source, index tvIndex) error {
+	if src.SeriesID > 0 {
+		if src.TVDB > 0 {
+			if err := s.includeMazeTitles(&src); err != nil {
+				return errSonarrCheck
+			}
 		}
-		if err := s.rememberTitles(&j, src.SeasonTitles); err != nil {
+		if err := rememberTitles(s.db, j, src.SeasonTitles); err != nil {
 			return errSonarrCheck
 		}
 		src.SeasonTitles = j.SeasonTitles
 	}
-	jobs, err := s.Jobs()
+	// Check completed jobs awaiting import too. Read the active sources in
+	// one query so the reservation never needs a database round trip per job.
+	rows, err := s.db.Query(`SELECT sources.data, jobs.data FROM jobs
+ LEFT JOIN sources ON sources.id=json_extract(CAST(jobs.data AS TEXT),'$.SourceID')
+ WHERE jobs.archived=0 AND jobs.id<>? AND jobs.episode_key NOT LIKE 'movie:%'`, j.ID)
 	if err != nil {
 		return errSonarrCheck
 	}
-	for _, job := range jobs {
-		if job.Archived || job.ID == id || (!src.SeasonPack && !strings.HasPrefix(job.EpisodeKey, "season:")) {
-			continue
-		}
-		other, err := s.claimedSource(job)
-		if err != nil {
+	defer rows.Close()
+	for rows.Next() {
+		var data, jobData []byte
+		var other Source
+		var job Job
+		if rows.Scan(&data, &jobData) != nil || json.Unmarshal(data, &other) != nil || json.Unmarshal(jobData, &job) != nil {
 			return errSonarrCheck
+		}
+		if len(job.SeasonTitles) > 0 {
+			other.SeasonTitles = job.SeasonTitles
 		}
 		if index.seasonOverlap(src, other) {
 			return errSeasonOverlap
 		}
+		if index.episodeOverlap(src, other) {
+			return errGrabConflict
+		}
+	}
+	if rows.Err() != nil {
+		return errSonarrCheck
 	}
 	return nil
 }
@@ -430,7 +481,7 @@ type pendingJobs struct {
 }
 
 func (p pendingJobs) covers(src Source) bool {
-	if p.keys[src.Key()] {
+	if p.keys[src.claimKey()] {
 		return true
 	}
 	if src.SeriesID > 0 {
@@ -448,6 +499,15 @@ func (s *Store) Pending() (pendingJobs, error) {
 	out := pendingJobs{keys: make(map[string]bool)}
 	for _, j := range jobs {
 		if j.Archived {
+			continue
+		}
+		// Older single jobs use Sonarr's local ID in the stored key.
+		if j.EpisodeKey != "" && j.EpisodeKey[0] >= '0' && j.EpisodeKey[0] <= '9' {
+			src, err := s.Source(j.SourceID)
+			if err != nil {
+				return pendingJobs{}, err
+			}
+			out.keys[src.claimKey()] = true
 			continue
 		}
 		out.keys[j.EpisodeKey] = true
@@ -594,9 +654,9 @@ func (s *Store) initSecurity(version int, jobs []Job) error {
 			return e
 		}
 	}
-	// Older adapters would try to extract a season as a single archive.
-	if version < 8 {
-		if _, e = tx.Exec("PRAGMA user_version=8"); e != nil {
+	// Older adapters cannot enforce TVDB episode claims or title approvals.
+	if version < 9 {
+		if _, e = tx.Exec("PRAGMA user_version=9"); e != nil {
 			return e
 		}
 	}
@@ -655,6 +715,9 @@ func reserveUTC(db sqlWriter, now time.Time, size, limit int64) error {
 func (s *Store) prune(cutoff time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.retainMazeTitles(cutoff); err != nil {
+		return err
+	}
 	tx, e := s.db.Begin()
 	if e != nil {
 		return e
@@ -663,6 +726,7 @@ func (s *Store) prune(cutoff time.Time) error {
 	for _, stmt := range []string{
 		"DELETE FROM jobs WHERE archived=1 AND updated<?",
 		"DELETE FROM checks WHERE checked<?",
+		"DELETE FROM tvmaze_titles WHERE seen<?",
 		"DELETE FROM sources WHERE seen<? AND id NOT IN (SELECT json_extract(CAST(data AS TEXT),'$.SourceID') FROM jobs)",
 		"DELETE FROM releases WHERE first_seen<? AND NOT EXISTS (SELECT 1 FROM sources WHERE sources.id=releases.id)",
 		"DELETE FROM budget WHERE day<date(?,'unixepoch')",
