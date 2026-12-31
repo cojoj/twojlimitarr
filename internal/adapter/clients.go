@@ -324,8 +324,12 @@ func validAccountStatus(fields map[string]json.RawMessage) bool {
 	if logged, ok := fields["logged"]; ok && !loggedIn(logged) {
 		return false
 	}
+	return successMessage(fields["message"])
+}
+
+func successMessage(raw json.RawMessage) bool {
 	var message string
-	if raw, ok := fields["message"]; ok && json.Unmarshal(raw, &message) != nil {
+	if len(raw) != 0 && json.Unmarshal(raw, &message) != nil {
 		return false
 	}
 	message = strings.TrimSpace(message)
@@ -393,6 +397,7 @@ func (p *TwojLimit) Check(ctx context.Context, s Source) (FileQuote, error) {
 	var f struct {
 		Error    json.RawMessage `json:"error"`
 		Message  json.RawMessage `json:"message"`
+		Logged   json.RawMessage `json:"logged"`
 		Hash     string          `json:"hash"`
 		Filename string          `json:"filename"`
 		Full     string          `json:"filename_full"`
@@ -400,7 +405,7 @@ func (p *TwojLimit) Check(ctx context.Context, s Source) (FileQuote, error) {
 		Charge   json.RawMessage `json:"chargeuser"`
 		Server   json.RawMessage `json:"sdownload"`
 	}
-	if json.Unmarshal(result["file"], &f) != nil {
+	if json.Unmarshal(result["file"], &f) != nil || len(f.Logged) > 0 && !loggedIn(f.Logged) {
 		return FileQuote{}, errors.New("invalid TwojLimit file response")
 	}
 	if len(f.Size) > 0 {
@@ -426,7 +431,7 @@ func (p *TwojLimit) Check(ctx context.Context, s Source) (FileQuote, error) {
 		}
 		return FileQuote{}, errors.New("invalid TwojLimit file error")
 	}
-	if message != "" && !strings.EqualFold(message, "success") {
+	if !successMessage(f.Message) || message != "" && !strings.EqualFold(message, "success") {
 		return FileQuote{}, errors.New("unexpected TwojLimit file status")
 	}
 	if f.Hash == "" || name == "" {
@@ -453,10 +458,13 @@ func (p *TwojLimit) Download(ctx context.Context, hash string, reserve func() er
 		return "", e
 	}
 	var f struct {
-		Error json.RawMessage `json:"error"`
-		URL   string          `json:"url"`
+		Error   json.RawMessage `json:"error"`
+		Message json.RawMessage `json:"message"`
+		Logged  json.RawMessage `json:"logged"`
+		URL     string          `json:"url"`
 	}
-	if json.Unmarshal(result["file"], &f) != nil || truth(f.Error) || f.URL == "" {
+	if json.Unmarshal(result["file"], &f) != nil || truth(f.Error) || strings.TrimSpace(f.URL) == "" ||
+		!validAccountStatus(result) || !successMessage(f.Message) || len(f.Logged) > 0 && !loggedIn(f.Logged) {
 		if string(f.Error) == "1001" || string(f.Error) == `"1001"` {
 			return "", errServerRequired
 		}

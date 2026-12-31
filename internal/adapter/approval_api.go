@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,17 +16,18 @@ import (
 const approvalsPath = "/api/v1/approvals"
 
 type reviewFile struct {
-	Filename      string `json:"filename"`
-	ImportName    string `json:"import_filename"`
-	Size          int64  `json:"size_bytes"`
-	Episode       int    `json:"episode"`
-	EpisodeID     int    `json:"sonarr_episode_id,omitempty"`
-	Title         string `json:"episode_title_key,omitempty"`
-	Maximum       *int64 `json:"max_transfer_bytes"`
-	Previous      *int64 `json:"previous_transfer_bytes,omitempty"`
-	PriorCharge   bool   `json:"prior_charge_possible,omitempty"`
-	Part          int    `json:"part,omitempty"`
-	NeedsTransfer bool   `json:"may_purchase"`
+	History       *attemptPage `json:"history,omitempty"`
+	Filename      string       `json:"filename"`
+	ImportName    string       `json:"import_filename"`
+	Size          int64        `json:"size_bytes"`
+	Episode       int          `json:"episode"`
+	EpisodeID     int          `json:"sonarr_episode_id,omitempty"`
+	Title         string       `json:"episode_title_key,omitempty"`
+	Maximum       *int64       `json:"max_transfer_bytes"`
+	Previous      *int64       `json:"previous_transfer_bytes,omitempty"`
+	PriorCharge   bool         `json:"prior_charge_possible,omitempty"`
+	Part          int          `json:"part,omitempty"`
+	NeedsTransfer bool         `json:"may_purchase"`
 }
 
 type approval struct {
@@ -54,23 +56,33 @@ type approval struct {
 	Message        string       `json:"message,omitempty"`
 }
 
-func (q *Queue) reviewEntry(j Job, report *transferReport) approval {
+func (q *Queue) reviewEntry(ctx context.Context, j Job, report *transferReport) approval {
 	entry := approval{ID: j.ID, Revision: j.ReviewRevision, Reason: j.ReviewKind, Category: j.DownloadCategory(), Message: j.Error}
 	entry.CompletedParts = j.Volume
 	if j.RetryReason != "" {
 		entry.RetryReason = j.RetryReason
 		entry.RetryPart = j.RetryVolume + 1
 	}
+	enabled := q.enabled
 	if report != nil {
+		q.actionMu.Lock()
+		enabled = enabled && q.active[j.ID] == nil
+		q.actionMu.Unlock()
 		entry.ChargePossible = !q.store.neverSubmitted(j)
 		if cost, ok := j.PriorCosts[j.RetryVolume]; ok && cost != 0 && j.RetryReason != "" {
 			entry.PriorAttempt = "uncertain"
 			var accepted bool
-			if j.RetryVolume == j.Volume && j.AttemptID != 0 && q.store.db.QueryRow("SELECT accepted FROM transfer_attempts WHERE id=? AND job_id=?", j.AttemptID, j.ID).Scan(&accepted) == nil && accepted {
+			var err error
+			if attempt := cmp.Or(j.AttemptID, j.PriorAttemptID); j.RetryVolume == j.Volume && attempt != 0 {
+				err = q.store.db.QueryRowContext(ctx, "SELECT accepted FROM transfer_attempts WHERE id=? AND job_id=?", attempt, j.ID).Scan(&accepted)
+			} else if id := j.PriorAuditIDs[j.RetryVolume]; id != 0 {
+				err = q.store.db.QueryRowContext(ctx, "SELECT outcome='accepted' FROM transfer_audit WHERE id=?", id).Scan(&accepted)
+			}
+			if err == nil && accepted {
 				entry.PriorAttempt = "accepted"
 			}
 		}
-		entry.CanReject = q.enabled && j.canReject(!entry.ChargePossible)
+		entry.CanReject = enabled && j.canReject(!entry.ChargePossible)
 	}
 	s, err := q.store.Source(j.SourceID)
 	if err != nil || !j.validReview(s) {
@@ -85,7 +97,7 @@ func (q *Queue) reviewEntry(j Job, report *transferReport) approval {
 		entry.Completed = j.Volume
 	}
 	quoted := j.quoted(s)
-	entry.CanPreview = q.enabled && j.canQuote(q.limits)
+	entry.CanPreview = enabled && j.canQuote(q.limits) && s.validReviewFiles()
 	entry.CanApprove = entry.CanPreview && quoted && j.RetryReason != "price_changed"
 	var total int64
 	for i := range max(1, len(s.Parts)) {
@@ -120,6 +132,13 @@ func (q *Queue) reviewEntry(j Job, report *transferReport) approval {
 		} else {
 			f.NeedsTransfer = i >= j.firstUnpaid()
 		}
+		if report != nil {
+			history, err := q.store.attempts(ctx, attemptFilter{file: &file, limit: 3})
+			if err != nil {
+				history = attemptPage{Unavailable: true}
+			}
+			f.History = &history
+		}
 		entry.Files = append(entry.Files, f)
 	}
 	if quoted {
@@ -143,7 +162,7 @@ func (q *Queue) preview(ctx context.Context, id, revision string) (Job, error) {
 	s, err := q.store.Source(j.SourceID)
 	original := s
 	s.reviewEpisodes = j.ReviewEpisodes
-	if err != nil || !j.validReview(s) || q.checkEligibility(ctx, &s) != nil {
+	if err != nil || !j.validReview(s) || !s.validReviewFiles() || q.checkEligibility(ctx, &s) != nil {
 		return Job{}, errReview
 	}
 	// A legacy TVmaze ticket may predate episode IDs. Only a new
@@ -257,7 +276,7 @@ func (a *App) listApprovals(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if total >= offset && len(entries) < limit {
-			entries = append(entries, a.Queue.reviewEntry(j, &report))
+			entries = append(entries, a.Queue.reviewEntry(ctx, j, &report))
 		}
 		total++
 	}
@@ -323,7 +342,7 @@ func (a *App) serveApprovals(w http.ResponseWriter, r *http.Request) {
 			report = transferReport{}
 		}
 		response["review_revision"] = updated.ReviewRevision
-		response["approval"] = a.Queue.reviewEntry(updated, &report)
+		response["approval"] = a.Queue.reviewEntry(ctx, updated, &report)
 	}
 	send(w, 200, response, kind)
 }

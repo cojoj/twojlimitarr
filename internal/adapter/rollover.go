@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"time"
@@ -9,6 +10,7 @@ import (
 // A slow commit can miss the submission cutoff. Store.mu spans both
 // transactions, so only this reservation can have changed these values.
 type reservationSnapshot struct {
+	job       Job
 	guard     bool
 	available sql.NullInt64
 	confirmAt int64
@@ -19,9 +21,9 @@ type reservationSnapshot struct {
 }
 
 type retryRecord struct {
-	key, owner string
-	cost       int64
-	free       bool
+	key, owner    string
+	cost, auditID int64
+	free          bool
 }
 
 func (b *reservationSnapshot) capture(tx *sql.Tx, now time.Time, file Source) error {
@@ -38,7 +40,7 @@ func (b *reservationSnapshot) capture(tx *sql.Tx, now time.Time, file Source) er
 	b.hasStats = err == nil
 	for _, key := range fileKeys(file) {
 		row := retryRecord{key: key}
-		err := tx.QueryRow("SELECT job_id,cost,free FROM retry_files WHERE file=?", key).Scan(&row.owner, &row.cost, &row.free)
+		err := tx.QueryRow("SELECT job_id,cost,free,audit_id FROM retry_files WHERE file=?", key).Scan(&row.owner, &row.cost, &row.free, &row.auditID)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
@@ -49,14 +51,17 @@ func (b *reservationSnapshot) capture(tx *sql.Tx, now time.Time, file Source) er
 
 // Only undo a reservation known to have stopped before the provider call.
 // A crash or failed rollback leaves the conservative reservation in place.
-func (b reservationSnapshot) restore(s *Store, j Job, now time.Time) error {
-	tx, err := s.db.Begin()
+func (b reservationSnapshot) restore(conn *sql.Conn, now time.Time, r *reservation) error {
+	tx, err := conn.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if j.AttemptID != 0 {
-		if _, err = tx.Exec("DELETE FROM transfer_attempts WHERE id=? AND job_id=?", j.AttemptID, j.ID); err != nil {
+	if _, err = tx.Exec("DELETE FROM transfer_audit WHERE id=? AND job_id=?", r.auditID, b.job.ID); err != nil {
+		return err
+	}
+	if r.attemptID != 0 {
+		if _, err = tx.Exec("DELETE FROM transfer_attempts WHERE id=? AND job_id=?", r.attemptID, b.job.ID); err != nil {
 			return err
 		}
 	}
@@ -64,7 +69,7 @@ func (b reservationSnapshot) restore(s *Store, j Job, now time.Time) error {
 		if row.owner == "" {
 			_, err = tx.Exec("DELETE FROM retry_files WHERE file=?", row.key)
 		} else {
-			_, err = tx.Exec("UPDATE retry_files SET job_id=?,cost=?,free=? WHERE file=?", row.owner, row.cost, row.free, row.key)
+			_, err = tx.Exec("UPDATE retry_files SET job_id=?,cost=?,free=?,audit_id=? WHERE file=?", row.owner, row.cost, row.free, row.auditID, row.key)
 		}
 		if err != nil {
 			return err
@@ -95,12 +100,7 @@ func (b reservationSnapshot) restore(s *Store, j Job, now time.Time) error {
 	if _, err = tx.Exec("UPDATE transfer_balance SET available=?,confirm_at=? WHERE id=1", b.available, b.confirmAt); err != nil {
 		return err
 	}
-	if j.Server != nil {
-		j.PendingCopyID = j.Server.ID
-		j.Server = nil
-	}
-	j.AttemptID = 0
-	if err := writeJob(tx, j); err != nil {
+	if err := writeJob(tx, b.job); err != nil {
 		return err
 	}
 	return tx.Commit()

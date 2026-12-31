@@ -416,6 +416,11 @@ func TestHostFallback(t *testing.T) {
 		complete            bool
 	}{
 		{"available", quote, "", 1, 1, true},
+		{"confirmed quote", strings.Replace(quote, `"hash"`, `"message":"Success","hash"`, 1), "", 1, 1, true},
+		{"denied quote", strings.Replace(quote, `"hash"`, `"message":"denied","hash"`, 1), quote, 1, 0, false},
+		{"offline with quote", strings.Replace(quote, `"hash"`, `"message":"File offline","hash"`, 1), quote, 1, 0, false},
+		{"invalid file session", strings.Replace(quote, `"hash"`, `"logged":false,"hash"`, 1), quote, 1, 0, false},
+		{"offline during logout", `{"file":{"logged":false,"error":"gone"}}`, quote, 1, 0, false},
 		{"mirror", gone, quote, 2, 1, true},
 		{"confirmed offline", `{"logged":true,"message":"File offline","file":{"error":"gone"}}`, `{"logged":"1","message":"success",` + quote[1:], 2, 1, true},
 		{"empty message", `{"logged":1,"message":" ","file":{"error":"gone"}}`, `{"logged":"true","message":null,` + quote[1:], 2, 1, true},

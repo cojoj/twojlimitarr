@@ -170,7 +170,7 @@ func (s Source) withMirror(i int) Source {
 
 // Keep the full mirror group for duplicate detection. Store the winning
 // source and any known server ID together before accounting or polling.
-func (q *Queue) pinHost(ctx context.Context, id string, src, next Source, copyID string) (Source, error) {
+func (q *Queue) pinHost(ctx context.Context, id string, src, next Source, copyID string, quote *int64) (Source, error) {
 	if next.URL != src.URL {
 		var err error
 		next, err = q.store.SaveSource(next)
@@ -183,6 +183,9 @@ func (q *Queue) pinHost(ctx context.Context, id string, src, next Source, copyID
 			return errInterrupted
 		}
 		j.SourceID, j.EpisodeKey, j.PendingCopyID = next.ID, next.claimKey(), copyID
+		if copyID != "" {
+			j.PendingCopyQuote = quote
+		}
 		j.MirrorLookup = nil
 		return nil
 	})

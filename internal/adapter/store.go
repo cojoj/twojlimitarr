@@ -78,7 +78,7 @@ func openState(path string, create bool) (*Store, int, error) {
 	if err = db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table'").Scan(&count); err != nil {
 		return fail(err)
 	}
-	if ((!create || count > 0) && app != 1414285127) || version > 11 {
+	if ((!create || count > 0) && app != 1414285127) || version > 12 {
 		return fail(errors.New("state database belongs to another application or schema; use a new Go state path"))
 	}
 	keepLock = true
@@ -240,7 +240,10 @@ func (s *Store) historyJobs() ([]Job, error) {
 }
 
 func (s *Store) readJobs(query string) ([]Job, error) {
-	rows, e := s.db.Query(query)
+	return scanJobs(s.db.Query(query))
+}
+
+func scanJobs(rows *sql.Rows, e error) ([]Job, error) {
 	if e != nil {
 		return nil, e
 	}
@@ -398,11 +401,11 @@ func (s *Store) add(v Source, paused bool, category string, limit int64, index t
 
 // Include completed jobs awaiting import. The left join makes missing sources
 // visible so admission stops if an existing claim cannot be checked.
-const activeClaims = `SELECT sources.data, jobs.data FROM jobs
- LEFT JOIN sources ON sources.id=json_extract(CAST(jobs.data AS TEXT),'$.SourceID')
- WHERE jobs.archived=0`
+const jobSources = `SELECT sources.data, jobs.data FROM jobs
+ LEFT JOIN sources ON sources.id=json_extract(CAST(jobs.data AS TEXT),'$.SourceID')`
+const activeClaims = jobSources + " WHERE jobs.archived=0"
 
-func scanClaim(rows *sql.Rows) (Job, Source, error) {
+func scanClaim(rows interface{ Scan(...any) error }) (Job, Source, error) {
 	var data, jobData []byte
 	var src Source
 	var job Job
@@ -788,6 +791,16 @@ func (s *Store) initSecurity(version int, jobs []Job) error {
 			return e
 		}
 	}
+	if version == 11 {
+		if _, e = tx.Exec("ALTER TABLE retry_files ADD COLUMN audit_id INTEGER NOT NULL DEFAULT 0"); e != nil {
+			return e
+		}
+	}
+	if version < 12 {
+		if e = initTransferAudit(tx); e != nil {
+			return e
+		}
+	}
 	// Aggregates have their own retention, independent of job removal.
 	if _, e = tx.Exec(`CREATE TABLE IF NOT EXISTS transfer_stats(
  day TEXT PRIMARY KEY, direct INTEGER NOT NULL, server INTEGER NOT NULL, reused INTEGER NOT NULL,
@@ -851,6 +864,9 @@ func (s *Store) prune(cutoff time.Time) error {
 		return e
 	}
 	defer tx.Rollback()
+	if err := pruneAudit(tx, cutoff.Unix()); err != nil {
+		return err
+	}
 	for _, stmt := range []string{
 		"DELETE FROM jobs WHERE archived=1 AND updated<?",
 		"DELETE FROM checks WHERE checked<?",

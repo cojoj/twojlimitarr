@@ -40,7 +40,7 @@ func (q *Queue) planTransfer(ctx context.Context, j Job, src *Source, fresh bool
 		if !q.serverDownloads {
 			return transferPlan{}, fail("server download requires SERVER_DOWNLOADS_ENABLED")
 		}
-		quote.Server = true
+		quote = FileQuote{Server: true, Charge: j.PendingCopyQuote}
 	} else {
 		quote, err = q.provider.Check(ctx, file)
 		if err == nil {
@@ -61,7 +61,7 @@ func (q *Queue) planTransfer(ctx context.Context, j Job, src *Source, fresh bool
 			// A failed initial quote keeps the original host on manual retry.
 			// Never discard an outstanding listing check from a prior attempt.
 			if fresh && j.ReviewKind == "" {
-				if _, pinErr := q.pinHost(ctx, j.ID, *src, *src, ""); pinErr != nil {
+				if _, pinErr := q.pinHost(ctx, j.ID, *src, *src, "", nil); pinErr != nil {
 					return transferPlan{}, pinErr
 				}
 			}
@@ -79,7 +79,7 @@ func (q *Queue) planTransfer(ctx context.Context, j Job, src *Source, fresh bool
 		if err != nil {
 			return transferPlan{}, err
 		}
-		file, err = q.pinHost(ctx, j.ID, *src, file, "")
+		file, err = q.pinHost(ctx, j.ID, *src, file, "", nil)
 		if err != nil {
 			return transferPlan{}, err
 		}
@@ -113,7 +113,7 @@ func (q *Queue) planTransfer(ctx context.Context, j Job, src *Source, fresh bool
 					current.Server != nil || current.PendingCopyID != "" {
 					return errInterrupted
 				}
-				current.PendingCopyID = server.ID
+				current.PendingCopyID, current.PendingCopyQuote = server.ID, quote.Charge
 				return nil
 			}); err != nil {
 				return transferPlan{}, err
@@ -160,7 +160,7 @@ func (q *Queue) submit(ctx context.Context, id string, src *Source, fresh bool) 
 		}
 	}
 	if reuse {
-		return q.reuseCopy(ctx, id, src, file.Size, server)
+		return q.reuseCopy(ctx, id, src, plan)
 	}
 	// A capacity wait automatically retries. Reject unsafe quotes first.
 	charge, err := q.transferCost(quote)
@@ -182,7 +182,7 @@ func (q *Queue) submit(ctx context.Context, id string, src *Source, fresh bool) 
 		full := q.serverFullLocked(jobs)
 		q.actionMu.Unlock()
 		if full {
-			return "", nil, &serverBusy{file: file}
+			return "", nil, &serverBusy{file: file, quote: quote.Charge}
 		}
 	}
 	return q.purchase(ctx, id, src, plan, charge)
@@ -190,7 +190,7 @@ func (q *Queue) submit(ctx context.Context, id string, src *Source, fresh bool) 
 
 func (q *Queue) purchase(ctx context.Context, id string, src *Source, plan transferPlan, charge int64) (string, *ServerTransfer, error) {
 	quote, server := plan.quote, plan.server
-	var attempt int64
+	var attempt *reservation
 	var reservationErr error
 	reserve := func() error {
 		index, e := q.recheck(ctx, id, src)
@@ -215,7 +215,7 @@ func (q *Queue) purchase(ctx context.Context, id string, src *Source, plan trans
 	if reservationErr != nil {
 		return "", nil, reservationErr
 	}
-	submitted := attempt != 0 || server != nil && !server.Submitted.IsZero()
+	submitted := attempt != nil
 	if submitted {
 		q.Webhooks.refreshBalance()
 	}
@@ -228,16 +228,14 @@ func (q *Queue) purchase(ctx context.Context, id string, src *Source, plan trans
 		}
 		return "", nil, fail("TwojLimit could not resolve selected download")
 	}
-	if attempt != 0 {
-		if _, err := q.store.db.Exec("UPDATE transfer_attempts SET accepted=1 WHERE id=?", attempt); err != nil {
-			return "", nil, fail("could not record download acceptance; check TwojLimit before retrying")
-		}
+	if attempt != nil && attempt.accept(q.store, id) != nil {
+		return "", nil, fail("could not record download acceptance; check TwojLimit before retrying")
 	}
 	return raw, server, nil
 }
 
 // A stored copy needs no new charge, but still counts against a local byte cap.
-func (q *Queue) reuseCopy(ctx context.Context, id string, src *Source, size int64, server *ServerTransfer) (string, *ServerTransfer, error) {
+func (q *Queue) reuseCopy(ctx context.Context, id string, src *Source, plan transferPlan) (string, *ServerTransfer, error) {
 	var index tvIndex
 	if src.SeriesID > 0 || src.genericEpisode() {
 		var err error
@@ -246,8 +244,8 @@ func (q *Queue) reuseCopy(ctx context.Context, id string, src *Source, size int6
 			return "", nil, fail(err.Error())
 		}
 	}
-	if _, err := q.reserveDownload(ctx, id, size, 0, server, nil, index); err != nil {
+	if _, err := q.reserveDownload(ctx, id, plan.file.Size, 0, plan.server, plan.quote.Charge, index); err != nil {
 		return "", nil, err
 	}
-	return "", server, nil
+	return "", plan.server, nil
 }

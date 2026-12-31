@@ -179,7 +179,7 @@ func (q *Queue) sabSlot(j Job) map[string]any {
 		v["status"] = "Paused"
 	}
 	if j.needsApproval() {
-		review := q.reviewEntry(j, nil)
+		review := q.reviewEntry(context.Background(), j, nil)
 		v["review_revision"], v["max_transfer_bytes"] = review.Revision, review.Maximum
 		message := review.Message
 		if len(review.Files) > 0 {

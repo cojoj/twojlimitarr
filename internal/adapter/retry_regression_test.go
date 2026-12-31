@@ -57,6 +57,12 @@ func TestRetryCopySeenDuringPause(t *testing.T) {
 			if account.posts != 0 || p.resolves.Load() != 0 || (j.Status == "Completed") != (mode == "available") {
 				t.Fatal("lost copy binding", j.Status, account.posts)
 			}
+			if mode == "available" {
+				item := historyFor(t, a, "", 1).Attempts[0]
+				if item.Outcome != "reused" || item.Reserved != 0 || item.Quoted == nil || *item.Quoted != p.rows[0].Size || account.checks != 1 {
+					t.Fatal("lost the original quote or repeated the check", item, account.checks)
+				}
+			}
 		})
 	}
 }
@@ -343,6 +349,7 @@ func TestRetryMidnightAccounting(t *testing.T) {
 					t.Fatal("expected cancelled reservation")
 				}
 				reopenStore(t, a)
+				historyFor(t, a, "", 0)
 				var guard, attempts, stat, quoted, used int
 				if err := a.Store.db.QueryRow(`SELECT needs_review,(SELECT count(*) FROM transfer_attempts),
  (SELECT coalesce(sum(direct),0) FROM transfer_stats),(SELECT coalesce(sum(quoted),0) FROM transfer_stats),

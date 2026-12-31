@@ -37,7 +37,7 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := r.URL.Query()
-	transferAPI := r.URL.Path == balancePath || r.URL.Path == "/api/v1/transfers"
+	transferAPI := r.URL.Path == balancePath || r.URL.Path == "/api/v1/transfers" || r.URL.Path == attemptsPath
 	approvalAPI := r.URL.Path == approvalsPath || strings.HasPrefix(r.URL.Path, approvalsPath+"/")
 	key := r.Header.Get("X-Api-Key")
 	if key == "" && !transferAPI && !approvalAPI {

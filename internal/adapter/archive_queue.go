@@ -140,7 +140,8 @@ func (q *Queue) processParts(ctx context.Context, j Job, s Source, folder string
 			current.VolumeOffset += s.Parts[i].Size
 			current.Downloaded = current.VolumeOffset
 			current.Validator, current.Server, current.AttemptID = "", nil, 0
-			current.PendingCopyID = ""
+			current.PriorAttemptID = 0
+			current.PendingCopyID, current.PendingCopyQuote = "", nil
 			j = *current
 			return nil
 		}); err != nil {
