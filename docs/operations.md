@@ -34,6 +34,12 @@ twojlimitarr_api "$base?offset=0&limit=50"
 
 Compare each `filename`, `import_filename` and episode ID with Sonarr. Check the maximum remaining cost (`max_transfer_bytes`). A missing quote (`null`) blocks approval. If `prior_charge_possible` is true, verify charges in TwojLimit before risking a second payment.
 
+Each file in an admin listing or preview includes the three newest [transfer attempts](#per-file-transfer-history) under `history.attempts`. Compare the previous host, quote and outcome with the proposed price. A file can have attempts from several jobs. Follow `history.next_before` for older entries. An empty history or `history.unavailable` cannot rule out a previous charge.
+
+The `prior_attempt` field refers to the purchase behind the retry warning. It survives a price change or a blocked retry. A newer free copy can appear first in the history. If the purchase record expired or several mirrors point to different purchases, treat the charge as uncertain.
+
+After pausing a submission, wait for the worker to stop before deciding. A late acknowledgement or expiry of a linked purchase record changes the review revision. Refresh the queue and check the new evidence before approving another purchase.
+
 For a retry, check `retry_reason`, `retry_part` and `completed_parts`. Compare each file’s `previous_transfer_bytes` with its `max_transfer_bytes`. A higher price requires a preview, even if a different part became cheaper. A zero ceiling prevents a paid fallback if a free copy disappears. A failed or cancelled preview that finds a lower price invalidates the old revision. Check `can_approve` before deciding.
 
 Check the ordered Sonarr episode IDs for season packs. A changed mapping blocks further purchases and publication. Restore the original mapping to finish staged files.
@@ -64,6 +70,30 @@ twojlimitarr_api 'http://127.0.0.1:8486/api/v1/balance'
 - The transfers endpoint reports local reservations, completed downloads, failures and the current budget. Choose 1–90 Warsaw calendar days. Only TwojLimit can confirm billing.
 - The balance endpoint reports standard transfer in bytes, excluding Premium and bonuses. Readings are cached for 60 seconds. A refill can take multiple checks at least 30 seconds apart to become spendable.
 
+### Per-file transfer history
+
+Use the admin header with `GET /api/v1/transfers/attempts`. This reads local state without contacting TwojLimit. Replace the placeholders with a job ID and the one-based file position in the approval, using 1 for a single file.
+
+```sh
+history_url=http://127.0.0.1:8486/api/v1/transfers/attempts
+twojlimitarr_api "$history_url?limit=20"
+twojlimitarr_api "$history_url?job_id=<job-id>&part=1"
+twojlimitarr_api "$history_url?file_job_id=<job-id>&part=1&before=<next_before>"
+```
+
+- Omit filters for all jobs. Use `job_id` for one job, optionally narrowed to a `part`. Use `file_job_id` with `part` to include re-grabs and known grouped mirrors of that file. Matching uses the same URL, filename and byte-size rules as retry protection. The referenced job must still exist for this lookup.
+- A missing reference job or part returns HTTP 404. Incomplete stored file details return HTTP 503 for that file. Use `job_id` to inspect the job's recorded attempts. Preview and approval require complete file details.
+- Results are newest first by local ID. Set `limit` to 1–100 (default 50). Repeat the same filters with `before` set to the returned `next_before` until it disappears.
+- `recorded_at` is the UTC reservation time. `quoted_bytes` is the provider quote when available. `null` means unknown. `reserved_bytes` counts against the GiB spending limits and can be zero when those limits are disabled. The optional local byte cap counts file sizes separately.
+
+| Outcome | Meaning |
+| --- | --- |
+| `uncertain` | A direct or server request was reserved. It may still be in flight, or its acknowledgement may be missing or contradictory. Check the account before approving another purchase. |
+| `accepted` | The provider acknowledged a direct or server request. Download completion and final billing are separate. |
+| `reused` | The adapter selected an existing server copy without a purchase request. A quote observed for the same host and file can still appear after a pause or restart. |
+
+History starts with v0.24.0. Deleting a job keeps its attempts until age-based cleanup under `RETENTION_DAYS`. Attempts for unarchived jobs remain. Removing old history never clears spending holds or authorizes a retry. The admin response contains filenames and hostnames. Keep it private.
+
 ## Reconciling the balance
 
 If `settlement_review_required` is true, stop all account activity. **Verify every previous charge has settled in TwojLimit. If unsure, leave the hold in place.** With the reserve enabled, replace `91` with the full standard balance in GiB.
@@ -84,7 +114,7 @@ Set `WEBHOOK_URL_FILE` or `WEBHOOK_URL` to a trusted JSON POST receiver. Optiona
 
 After [backing up](../README.md#updating-and-backups), change the image tag in Compose and run `docker compose pull && docker compose up -d --wait`. Migrations run at startup.
 
-Version 0.23.0 upgrades the database to schema 11. Check the [approval queue](#approval-queue) for unfinished purchases. Older records lack part numbers, so even a job waiting for a daily reset may require review. Preview and approve title reviews again if the upgrade discovers earlier attempts. Previously purged history cannot be reconstructed.
+Version 0.24.0 upgrades the database to schema 12. Earlier reservations and approvals stay in place. Older records lack the information needed to reconstruct a per-file history. When upgrading from before v0.23.0, check the [approval queue](#approval-queue) for unfinished purchases. Even a job waiting for a daily reset may require review. Preview and approve title reviews again if the upgrade discovers earlier attempts.
 
 After upgrading to schema 10 (0.22.0), preview and approve older unfinished title reviews and corrections. Read-only containers need writable `/tmp` as shown in [compose.yaml](../compose.yaml). When upgrading from 0.1.1, rotate the admin key and update clients.
 

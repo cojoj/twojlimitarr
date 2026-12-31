@@ -123,7 +123,7 @@ func TestEpisodeClaimReaddedSeries(t *testing.T) {
 			}
 			reopenStore(t, a)
 			var version int
-			if err := a.Store.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 11 {
+			if err := a.Store.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 12 {
 				t.Fatal(version, err)
 			}
 			p.rows[0].URL += "other"

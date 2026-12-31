@@ -139,6 +139,14 @@ func TestRetryInterruptedArchivePart(t *testing.T) {
 			approveRetry(t, a, id)
 			q.Process(t.Context(), id)
 			verifyArchive(t, a, id)
+			page := historyFor(t, a, "?job_id="+id, len(names)+1)
+			for i, item := range page.Attempts {
+				part := min(last, len(names)-i)
+				if item.Part != part+1 || item.Filename != names[part] || item.Reserved != int64(len(tc.parts[part])) || (item.Outcome == "uncertain") != (i == 1) {
+					t.Fatal("wrong part history", item)
+				}
+			}
+			historyFor(t, a, fmt.Sprintf("?job_id=%s&part=%d", id, last+1), 2)
 			if int(p.resolves.Load()) != len(names)+1 {
 				t.Fatal("wrong number of purchases")
 			}

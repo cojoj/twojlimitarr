@@ -545,7 +545,7 @@ func (q *Queue) process(ctx context.Context, j Job, s Source, firstAttempt bool,
 		if !firstAttempt || j.ReviewKind != "" {
 			return fail("unexpected partial file during mirror selection")
 		}
-		if _, err := q.pinHost(ctx, id, s, s, ""); err != nil {
+		if _, err := q.pinHost(ctx, id, s, s, "", nil); err != nil {
 			return err
 		}
 	}
@@ -645,9 +645,9 @@ func (q *Queue) action(id, action string, deleteData bool, revision string) erro
 					return errReview
 				}
 				j.ReviewRevision++
-				if j.Server == nil {
+				if j.Server == nil && j.AttemptID != 0 {
 					// Pausing before the worker starts must not spend this approval.
-					j.AttemptID = 0
+					j.PriorAttemptID, j.AttemptID = j.AttemptID, 0
 				}
 			} else if j.needsApproval() || (j.Status != "Paused" && j.Status != "Failed") {
 				return clientError("job cannot be resumed")

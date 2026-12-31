@@ -175,6 +175,15 @@ func (copies reviewCopies) check(files []serverFile, src Source, volume int) (bo
 	return true, nil
 }
 
+func (s Source) validReviewFiles() bool {
+	for i := range max(1, len(s.Parts)) {
+		if !s.volume(i).validFileIdentity() {
+			return false
+		}
+	}
+	return true
+}
+
 func (j Job) quoted(s Source) bool {
 	if j.ReviewKind == reviewMaze && !s.SeasonPack && s.SonarrEpisodeID <= 0 {
 		return false
@@ -182,7 +191,7 @@ func (j Job) quoted(s Source) bool {
 	if s.SeasonPack && s.Variant == nil && !validReviewEpisodes(j.ReviewEpisodes, len(s.Parts)) {
 		return false
 	}
-	if len(j.TransferCosts) != max(1, len(s.Parts)) {
+	if len(j.TransferCosts) != max(1, len(s.Parts)) || !s.validReviewFiles() {
 		return false
 	}
 	for i, id := range j.ReviewCopies {

@@ -22,6 +22,18 @@ func quotedCost(n *int64) int64 {
 	return *n
 }
 
+func (file Source) validFileIdentity() bool {
+	if !safeName(file.Filename) || file.Size <= 0 || !validSourceURL(file.URL) {
+		return false
+	}
+	for _, m := range file.Mirrors {
+		if !validSourceURL(m.URL) {
+			return false
+		}
+	}
+	return true
+}
+
 // The keys cover only this exact file and the mirrors grouped with it.
 // Keep evidence independently of queue deletion and ledger retention.
 func fileKeys(file Source) []string {
@@ -34,12 +46,13 @@ func fileKeys(file Source) []string {
 	return keys
 }
 
-func recordPurchase(tx *sql.Tx, file Source, id string, cost int64) error {
+func recordPurchase(tx *sql.Tx, file Source, id string, cost, auditID int64) error {
 	for _, key := range fileKeys(file) {
 		// A free copy can coexist with an earlier uncertain debit.
-		if _, err := tx.Exec(`INSERT INTO retry_files(file,job_id,cost,free) VALUES(?,?,?,?)
+		if _, err := tx.Exec(`INSERT INTO retry_files(file,job_id,cost,free,audit_id) VALUES(?,?,?,?,?)
 			ON CONFLICT(file) DO UPDATE SET job_id=excluded.job_id, free=excluded.free,
-			cost=CASE WHEN excluded.free THEN retry_files.cost ELSE excluded.cost END`, key, id, cost, cost == 0); err != nil {
+			audit_id=CASE WHEN excluded.free THEN retry_files.audit_id ELSE excluded.audit_id END,
+			cost=CASE WHEN excluded.free THEN retry_files.cost ELSE excluded.cost END`, key, id, cost, cost == 0, auditID); err != nil {
 			return err
 		}
 	}
@@ -72,7 +85,7 @@ func (s *Store) deleteWithCopyEvidence(j Job) error {
 		free := i < len(j.TransferCosts) && j.TransferCosts[i] == 0
 		wasFree := i < len(j.PreviousCosts) && j.PreviousCosts[i] == 0
 		if pinned || conflict || free || wasFree {
-			if err := recordPurchase(tx, src.volume(i), j.ID, 0); err != nil {
+			if err := recordPurchase(tx, src.volume(i), j.ID, 0, 0); err != nil {
 				return err
 			}
 		}
@@ -90,10 +103,12 @@ type retryReader interface {
 func priorPurchases(db retryReader, j *Job, src Source) error {
 	n := max(1, len(src.Parts))
 	for i := max(0, j.firstUnpaid()); i < n; i++ {
+		var priorID int64
+		var found bool
 		for _, key := range fileKeys(src.volume(i)) {
-			var cost int64
+			var cost, auditID int64
 			var free bool
-			err := db.QueryRow("SELECT cost,free FROM retry_files WHERE file=?", key).Scan(&cost, &free)
+			err := db.QueryRow("SELECT cost,free,audit_id FROM retry_files WHERE file=?", key).Scan(&cost, &free, &auditID)
 			if errors.Is(err, sql.ErrNoRows) {
 				continue
 			}
@@ -101,12 +116,24 @@ func priorPurchases(db retryReader, j *Job, src Source) error {
 				return err
 			}
 			if cost != 0 {
+				// Different mirrors can have independent unresolved purchases.
+				if !found {
+					priorID, found = auditID, true
+				} else if priorID != auditID {
+					priorID = 0
+				}
 				j.rememberCost(i, cost)
 				j.lowerCeiling(i, n, cost)
 			}
 			if free {
 				j.lowerCeiling(i, n, 0)
 			}
+		}
+		if priorID != 0 {
+			if j.PriorAuditIDs == nil {
+				j.PriorAuditIDs = map[int]int64{}
+			}
+			j.PriorAuditIDs[i] = priorID
 		}
 	}
 	return nil
@@ -150,6 +177,7 @@ func (q *Queue) observePrice(id string, src Source, start, part int, cost int64)
 }
 
 func (j *Job) rememberCost(i int, cost int64) {
+	delete(j.PriorAuditIDs, i)
 	if j.PriorCosts == nil {
 		j.PriorCosts = map[int]int64{}
 	}
@@ -232,7 +260,7 @@ func (q *Queue) checkPrices(ctx context.Context, id string, start int, prices []
 }
 
 func migrateRetries(tx *sql.Tx, jobs []Job, version int) error {
-	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS retry_files(file TEXT PRIMARY KEY,job_id TEXT NOT NULL,cost INTEGER NOT NULL,free INTEGER NOT NULL DEFAULT 0);
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS retry_files(file TEXT PRIMARY KEY,job_id TEXT NOT NULL,cost INTEGER NOT NULL,free INTEGER NOT NULL DEFAULT 0,audit_id INTEGER NOT NULL DEFAULT 0);
  CREATE INDEX IF NOT EXISTS retry_owner ON retry_files(job_id);
  CREATE TRIGGER IF NOT EXISTS clear_retry_files AFTER UPDATE OF status ON jobs
  WHEN NEW.status='Completed' BEGIN DELETE FROM retry_files WHERE job_id=NEW.id; END;
@@ -275,7 +303,7 @@ func migrateRetries(tx *sql.Tx, jobs []Job, version int) error {
 			end = min(j.Volume, n)
 		}
 		for v := range end {
-			if err = recordPurchase(tx, src.volume(v), j.ID, unknownCost); err != nil {
+			if err = recordPurchase(tx, src.volume(v), j.ID, unknownCost, 0); err != nil {
 				return err
 			}
 		}

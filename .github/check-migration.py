@@ -71,7 +71,8 @@ def check_queue():
 
 def check_database(db, sources):
     assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
-    assert db.execute("PRAGMA user_version").fetchone() == (11,)
+    assert db.execute("PRAGMA user_version").fetchone() == (12,)
+    assert db.execute("SELECT COUNT(*) FROM transfer_audit").fetchone() == (0,)
     assert db.execute("SELECT file, job_id, cost, free FROM retry_files").fetchall() == []
     assert db.execute("SELECT season, title, tvdb, seen FROM tvmaze_titles").fetchall() == []
     assert db.execute("SELECT reported, available, pending, confirm_at FROM transfer_balance").fetchall() == [(None, None, 0, 0)]

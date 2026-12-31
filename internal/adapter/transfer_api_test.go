@@ -55,7 +55,7 @@ func TestTransferAPIAccess(t *testing.T) {
 	provider := &accountFixture{fakeProvider: p}
 	a.Provider = provider
 	a.Config.SearchKey, a.Config.DownloadKey = "search", "download"
-	for _, path := range []string{"/api/v1/balance", "/api/v1/transfers"} {
+	for _, path := range []string{"/api/v1/balance", "/api/v1/transfers", attemptsPath} {
 		for _, test := range []struct {
 			method, key, query string
 			code               int

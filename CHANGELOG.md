@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.24.0
+
+### Per-file transfer history
+
+Review the last three attempts for each file directly in the admin approval queue. Use `GET /api/v1/transfers/attempts` for older entries, one job, or a file across re-grabs and grouped mirrors. Each entry shows the selected host, part, quote, reserved bytes and whether the adapter received an acknowledgement or reused a server copy.
+
+An acknowledgement cannot confirm final billing. A late acknowledgement after a pause or expiry of a linked purchase record invalidates the old approval revision. Conflicting file statuses block new purchases. Contradictory replies after submission keep the reservation uncertain. Existing limits and retry protections remain in force. No new setting is required.
+
+Back up the full state directory before upgrading to schema 12. History starts at upgrade and follows the existing retention setting. Keep the database private because the history includes filenames. To roll back, preserve any newer state, check outstanding charges and restore the previous image with its matching backup.
+
 ## 0.23.0
 
 ### Safer retries across all downloads

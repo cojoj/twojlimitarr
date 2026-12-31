@@ -91,6 +91,7 @@ func (q *Queue) takeLocalSlot(ctx context.Context, id, fileID string) (refresh b
 
 type serverBusy struct {
 	file   Source
+	quote  *int64
 	server ServerTransfer
 }
 
@@ -165,7 +166,7 @@ func (q *Queue) noticeFinished(files []serverFile) {
 				if j.Server != nil {
 					j.Server.ID = f.ID.String()
 				} else {
-					j.PendingCopyID = f.ID.String()
+					j.PendingCopyID, j.PendingCopyQuote = f.ID.String(), wait.quote
 				}
 				return nil
 			}); err != nil {

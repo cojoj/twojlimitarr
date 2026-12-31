@@ -45,8 +45,10 @@ func (p *TwojLimit) startServer(ctx context.Context, hash string, reserve func()
 	var response struct {
 		Message string          `json:"message"`
 		Error   json.RawMessage `json:"error"`
+		Logged  json.RawMessage `json:"logged"`
 	}
-	if json.Unmarshal(result["file"], &response) != nil || truth(response.Error) || response.Message != "success" {
+	if !validAccountStatus(result) || json.Unmarshal(result["file"], &response) != nil ||
+		truth(response.Error) || response.Message != "success" || len(response.Logged) > 0 && !loggedIn(response.Logged) {
 		return errors.New("TwojLimit did not confirm the server download")
 	}
 	return nil
@@ -206,8 +208,12 @@ func (q *Queue) selectMirror(ctx context.Context, job Job, src *Source, quote Fi
 			return FileQuote{}, nil, nil, err
 		}
 		if copyID != "" {
+			// A different mirror has no quote of its own.
+			if offline || exhausted || ready.URL != selected.URL {
+				quote = FileQuote{}
+			}
 			selected = ready
-			quote = FileQuote{Server: true}
+			quote.Server = true
 		} else if exhausted {
 			if len(job.MirrorLookup.CopyIDs) != 0 {
 				return FileQuote{}, nil, nil, fail("hosts unavailable with a pending TwojLimit copy; retry when ready")
@@ -232,7 +238,7 @@ func (q *Queue) selectMirror(ctx context.Context, job Job, src *Source, quote Fi
 		} else {
 			provider = nil
 		}
-		chosen, err := q.pinHost(ctx, job.ID, *src, selected, copyID)
+		chosen, err := q.pinHost(ctx, job.ID, *src, selected, copyID, quote.Charge)
 		if err != nil {
 			return FileQuote{}, nil, nil, err
 		}

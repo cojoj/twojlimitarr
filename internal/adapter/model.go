@@ -133,28 +133,30 @@ func (j Job) DownloadCategory() string {
 }
 
 type Job struct {
-	Category   string `json:",omitempty"`
-	ID         string
-	SourceID   string
-	EpisodeKey string
-	Name       string
-	Size       int64
-	Downloaded int64
-	Status     string
-	Created    time.Time
-	Started    time.Time
-	Finished   time.Time
-	Error      string
-	Archived   bool
-	Validator  string
-	DeleteData bool
-	RetryAt    int64           `json:",omitempty"`
-	AttemptID  int64           `json:",omitempty"`
-	Server     *ServerTransfer `json:",omitempty"`
+	Category       string `json:",omitempty"`
+	ID             string
+	SourceID       string
+	EpisodeKey     string
+	Name           string
+	Size           int64
+	Downloaded     int64
+	Status         string
+	Created        time.Time
+	Started        time.Time
+	Finished       time.Time
+	Error          string
+	Archived       bool
+	Validator      string
+	DeleteData     bool
+	RetryAt        int64           `json:",omitempty"`
+	AttemptID      int64           `json:",omitempty"`
+	PriorAttemptID int64           `json:",omitempty"`
+	Server         *ServerTransfer `json:",omitempty"`
 
 	MirrorLookup *mirrorLookup `json:",omitempty"`
 	// A pinned copy still needs local byte accounting.
-	PendingCopyID string `json:",omitempty"`
+	PendingCopyID    string `json:",omitempty"`
+	PendingCopyQuote *int64 `json:",omitempty"`
 
 	Volume         int           `json:",omitempty"`
 	VolumeVerified bool          `json:",omitempty"`
@@ -169,6 +171,7 @@ type Job struct {
 	RetryReason    string        `json:",omitempty"`
 	RetryVolume    int           `json:",omitempty"`
 	PriorCosts     map[int]int64 `json:",omitempty"`
+	PriorAuditIDs  map[int]int64 `json:",omitempty"`
 	PreviousCosts  []int64       `json:",omitempty"`
 	VolumeOffset   int64         `json:",omitempty"`
 	Extracted      string        `json:",omitempty"`
