@@ -94,15 +94,11 @@ func (m *transferMeter) snapshot() (id string, offset int64, rate float64) {
 }
 
 func (j Job) queuedBytes() int64 {
-	// A complete part can be validated locally even without a range validator.
-	if j.Downloaded >= j.Size {
-		return 0
+	// A full-length partial still needs a clean response.
+	if !j.VolumeVerified && (j.Validator == "" || j.Downloaded >= j.Size) {
+		return max(0, j.Size-j.VolumeOffset)
 	}
-	// A verified volume can be promoted without a range request.
-	if !j.VolumeVerified && j.Validator == "" {
-		return j.Size - j.VolumeOffset
-	}
-	return j.Size - j.Downloaded
+	return max(0, j.Size-j.Downloaded)
 }
 
 type queueProgress struct {

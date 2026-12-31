@@ -387,7 +387,7 @@ func TestQueueETAForPartialFile(t *testing.T) {
 	}{
 		{"restart", "0:00:08", "", 15 * 1024},
 		{"resume", "0:00:05", "bytes=15360-", 15 * 1024},
-		{"complete without validator", "0:00:04", "", size},
+		{"unverified without validator", "0:00:08", "", size},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -406,17 +406,12 @@ func TestQueueETAForPartialFile(t *testing.T) {
 				defer w.Close()
 				time.Sleep(time.Second)
 				writeChunk(t, w, testData[:4096])
-				if err := a.Queue.Action(first, "resume", false); err != nil {
-					t.Fatal(err)
-				}
+				approveRetry(t, a, first)
 				readQueue(t, a, "").check(t, "4 K", "4.00", tc.eta, tc.eta, "0:00:03")
 				writeChunk(t, w, testData[4096:size])
 				w.Close()
 				synctest.Wait()
 				a.Queue.client.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
-					if tc.written == size {
-						t.Error("complete partial file was downloaded again")
-					}
 					if got := req.Header.Get("Range"); got != tc.wantRange {
 						t.Errorf("Range %q, want %q", got, tc.wantRange)
 					}

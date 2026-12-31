@@ -152,19 +152,23 @@ type Job struct {
 	// A pinned copy still needs local byte accounting.
 	PendingCopyID string `json:",omitempty"`
 
-	Volume         int          `json:",omitempty"`
-	VolumeVerified bool         `json:",omitempty"`
-	TitleReview    bool         `json:",omitempty"`
-	ReviewKind     string       `json:",omitempty"`
-	ReviewRevision uint64       `json:",omitempty"`
-	CorrectionFrom string       `json:",omitempty"`
-	SeasonTitles   []string     `json:",omitempty"`
-	ReviewEpisodes []int        `json:",omitempty"`
-	ReviewCopies   reviewCopies `json:",omitempty"`
-	TransferCosts  []int64      `json:"SeasonCosts,omitempty"`
-	VolumeOffset   int64        `json:",omitempty"`
-	Extracted      string       `json:",omitempty"`
-	ExtractedSize  int64        `json:",omitempty"`
+	Volume         int           `json:",omitempty"`
+	VolumeVerified bool          `json:",omitempty"`
+	TitleReview    bool          `json:",omitempty"`
+	ReviewKind     string        `json:",omitempty"`
+	ReviewRevision uint64        `json:",omitempty"`
+	CorrectionFrom string        `json:",omitempty"`
+	SeasonTitles   []string      `json:",omitempty"`
+	ReviewEpisodes []int         `json:",omitempty"`
+	ReviewCopies   reviewCopies  `json:",omitempty"`
+	TransferCosts  []int64       `json:"SeasonCosts,omitempty"`
+	RetryReason    string        `json:",omitempty"`
+	RetryVolume    int           `json:",omitempty"`
+	PriorCosts     map[int]int64 `json:",omitempty"`
+	PreviousCosts  []int64       `json:",omitempty"`
+	VolumeOffset   int64         `json:",omitempty"`
+	Extracted      string        `json:",omitempty"`
+	ExtractedSize  int64         `json:",omitempty"`
 
 	RecoveryPending  bool   `json:",omitempty"`
 	RecoverySourceID string `json:",omitempty"`

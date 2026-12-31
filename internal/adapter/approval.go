@@ -33,7 +33,10 @@ func (s Source) reviewKind() string {
 }
 
 func (j Job) needsApproval() bool {
-	return !j.Archived && (j.Status == "Paused" && j.TitleReview || j.Status == "Failed" && j.ReviewKind != "")
+	if j.Archived || (j.Status != "Paused" && j.Status != "Failed") {
+		return false
+	}
+	return j.TitleReview || j.Status == "Failed" && j.ReviewKind != "" && j.ReviewKind != reviewRetry
 }
 
 func (j Job) currentReview(revision string) bool {
@@ -41,8 +44,14 @@ func (j Job) currentReview(revision string) bool {
 }
 
 func (j Job) validReview(s Source) bool {
-	if j.ReviewKind == "" || j.ReviewKind != s.reviewKind() || j.SourceID != s.ID || j.Name != s.jobName() || j.Size != s.Size ||
-		j.Volume < 0 || j.Volume > len(s.Parts) || s.SeasonPack != (len(s.Parts) > 0) || len(s.Parts) > maxVolumes {
+	kind := s.reviewKind()
+	if kind == "" {
+		kind = reviewRetry
+	} else if !s.SeasonPack && len(s.Parts) > 0 {
+		return false
+	}
+	if j.ReviewKind != kind || j.SourceID != s.ID || j.Name != s.jobName() || j.Size != s.Size ||
+		j.Volume < 0 || j.Volume > len(s.Parts) || s.SeasonPack && len(s.Parts) == 0 || len(s.Parts) > maxVolumes {
 		return false
 	}
 	if s.Variant != nil && (!s.SeasonPack || len(s.Variant.Episodes) != len(s.Parts)) {
@@ -98,7 +107,7 @@ func listingConflict(files []serverFile, src Source, volume int, cause error) er
 
 func (j *Job) holdCopyConflict(err error) bool {
 	var conflict *copyConflict
-	if j.ReviewKind == "" || !errors.As(err, &conflict) {
+	if !errors.As(err, &conflict) {
 		return false
 	}
 	start := j.firstUnpaid()
@@ -115,10 +124,30 @@ func (j *Job) holdCopyConflict(err error) bool {
 		}
 		held = true
 	}
-	if held {
-		j.TransferCosts = j.TransferCosts[:min(start, len(j.TransferCosts))]
+	if held && !j.Archived {
+		j.holdRetry("copy_conflict", conflict.volumes[0])
+		j.invalidateQuote(nil)
 	}
 	return held
+}
+
+// Keep the lowest observed prices for review and deletion. An incomplete
+// quote must never be approvable, even if all earlier prices were known.
+func (j *Job) invalidateQuote(partial []int64) {
+	start := j.firstUnpaid()
+	n := max(len(j.TransferCosts), len(partial), len(j.PreviousCosts))
+	if n > start {
+		previous := unknownPrices(n)
+		for _, prices := range [][]int64{j.PreviousCosts, j.TransferCosts, partial} {
+			for i, cost := range prices {
+				if i >= start && cost >= 0 && (previous[i] < 0 || cost < previous[i]) {
+					previous[i] = cost
+				}
+			}
+		}
+		j.PreviousCosts = previous
+	}
+	j.TransferCosts = j.TransferCosts[:min(start, len(j.TransferCosts))]
 }
 
 func (copies reviewCopies) check(files []serverFile, src Source, volume int) (bool, error) {
@@ -150,7 +179,7 @@ func (j Job) quoted(s Source) bool {
 	if j.ReviewKind == reviewMaze && !s.SeasonPack && s.SonarrEpisodeID <= 0 {
 		return false
 	}
-	if s.SeasonPack && j.ReviewKind == reviewMaze && !validReviewEpisodes(j.ReviewEpisodes, len(s.Parts)) {
+	if s.SeasonPack && s.Variant == nil && !validReviewEpisodes(j.ReviewEpisodes, len(s.Parts)) {
 		return false
 	}
 	if len(j.TransferCosts) != max(1, len(s.Parts)) {
@@ -245,15 +274,15 @@ func (q *Queue) reviewQuote(ctx context.Context, src *Source, j Job) ([]int64, e
 	if start > max(1, len(s.Parts)) {
 		return nil, errReview
 	}
-	if s.SeasonPack {
+	if len(s.Parts) > 0 {
 		if s.Variant != nil && !q.verifyMembers(ctx, s, 0) {
 			return nil, errSeasonUnavailable
 		}
-		if err := q.checkParts(ctx, &s, start, j.ReviewCopies); err != nil {
-			return nil, err
+		err := q.checkParts(ctx, &s, start, j.ReviewCopies, true, "")
+		for i := 0; i < min(start, len(j.TransferCosts)); i++ {
+			s.transferCosts[i] = max(0, j.TransferCosts[i])
 		}
-		copy(s.transferCosts[:start], j.TransferCosts)
-		return s.transferCosts, nil
+		return s.transferCosts, err
 	}
 	if start > 0 {
 		return []int64{0}, nil
@@ -263,22 +292,26 @@ func (q *Queue) reviewQuote(ctx context.Context, src *Source, j Job) ([]int64, e
 	if err != nil && !offline {
 		return nil, errNoQuote
 	}
+	observed := []int64{quotedCost(quote.Charge)}
+	if offline {
+		observed = nil
+	}
 	mirrors := len(j.ReviewCopies) == 0 && q.hostFallback && len(s.Mirrors) > 0 && (j.Started.IsZero() || j.MirrorLookup != nil)
 	if j.MirrorLookup != nil && (!mirrors || !q.serverDownloads) {
-		return nil, errNoQuote
+		return observed, errNoQuote
 	}
 	var files []serverFile
 	if q.serverDownloads && mirrors {
 		_, files, err = q.listServerFiles(ctx)
 		if err != nil {
-			return nil, err
+			return observed, err
 		}
 		if src.reviewMirrors == nil {
 			src.reviewMirrors = &mirrorLookup{}
 		}
 		_, copyID, err := src.reviewMirrors.selectReady(files, s)
 		if err != nil {
-			return nil, err
+			return observed, err
 		}
 		if copyID != "" {
 			return []int64{0}, nil
@@ -286,35 +319,36 @@ func (q *Queue) reviewQuote(ctx context.Context, src *Source, j Job) ([]int64, e
 	}
 	if offline {
 		if !mirrors {
-			return nil, errNoQuote
+			return observed, errNoQuote
 		}
-		s, quote, err = q.checkMirrors(ctx, s)
+		s, quote, err = q.checkMirrors(ctx, s, "")
 		if err != nil {
 			return nil, err
 		}
+		observed = []int64{quotedCost(quote.Charge)}
 	}
 	if quote.Server {
 		if !q.serverDownloads {
-			return nil, errNoQuote
+			return observed, errNoQuote
 		}
 		if !mirrors {
 			_, files, err = q.listServerFiles(ctx)
 			if err != nil {
-				return nil, err
+				return observed, err
 			}
 		}
 		reuse, err := j.ReviewCopies.check(files, s, 0)
 		if err != nil {
-			return nil, err
+			return observed, err
 		}
 		if reuse {
 			return []int64{0}, nil
 		}
 	} else if len(j.ReviewCopies) != 0 {
-		return nil, errReview
+		return observed, errReview
 	}
 	if quote.Hash == "" || quote.Charge == nil || *quote.Charge < 0 {
-		return nil, errNoQuote
+		return observed, errNoQuote
 	}
-	return []int64{*quote.Charge}, nil
+	return observed, nil
 }

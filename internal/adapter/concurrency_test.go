@@ -314,17 +314,18 @@ func TestConcurrentResumeDuringCancellation(t *testing.T) {
 		})
 		go q.Process(t.Context(), id)
 		synctest.Wait()
-		for _, action := range []string{"pause", "resume"} {
-			if err := q.Action(id, action, false); err != nil {
-				t.Fatal(err)
-			}
+		if err := q.Action(id, "pause", false); err != nil {
+			t.Fatal(err)
 		}
+		resumed := q.Action(id, "resume", false) == nil
+		early := decision(a, id, "approve", job(t, a, id).ReviewRevision)
 		claimed := q.Process(t.Context(), id)
 		close(closing)
 		synctest.Wait()
-		if claimed || p.resolves.Load() != 1 || job(t, a, id).Status != "Queued" {
-			t.Fatal("two workers claimed the same download")
+		if resumed || early != 409 || claimed || p.resolves.Load() != 1 || !job(t, a, id).needsApproval() {
+			t.Fatal("retry during cancellation")
 		}
+		approveRetry(t, a, id)
 		if !q.Process(t.Context(), id) || job(t, a, id).Status != "Completed" || p.resolves.Load() != 2 {
 			t.Fatal("resumed job did not run once after cancellation")
 		}

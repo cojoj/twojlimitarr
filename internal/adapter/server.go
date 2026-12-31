@@ -143,7 +143,7 @@ func (q *Queue) readyMirror(job Job, files []serverFile, src Source) (Source, st
 	if before != lookup.evidence() {
 		// A pause during the listing must keep the evidence too.
 		if err := q.store.Mutate(job.ID, func(j *Job) error {
-			if j.Archived || j.SourceID != src.ID || j.MirrorLookup == nil {
+			if j.SourceID != src.ID || j.MirrorLookup == nil {
 				return errInterrupted
 			}
 			j.MirrorLookup = lookup
@@ -214,7 +214,7 @@ func (q *Queue) selectMirror(ctx context.Context, job Job, src *Source, quote Fi
 			}
 			return FileQuote{}, nil, nil, errHostsUnavailable
 		} else if offline {
-			selected, quote, err = q.checkMirrors(ctx, *src)
+			selected, quote, err = q.checkMirrors(ctx, *src, job.ID)
 			exhausted = err == errHostsUnavailable
 			if err != nil && !exhausted {
 				return FileQuote{}, nil, nil, err

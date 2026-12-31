@@ -32,9 +32,7 @@ func TestTransferStatsRetryAndRemoval(t *testing.T) {
 	p.err = nil
 	price := int64(42)
 	q.provider = pricedProvider{p, &price}
-	if err := q.Action(id, "retry", false); err != nil {
-		t.Fatal(err)
-	}
+	approveRetry(t, a, id)
 	q.Process(t.Context(), id)
 	if err := q.Action(id, "delete", true); err != nil {
 		t.Fatal(err)

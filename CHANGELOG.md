@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.23.0
+
+### Safer retries across all downloads
+
+The approval queue now covers possible repeat purchases and higher transfer costs for individual downloads, upgrades, season packs, archives and split files. Preview a price increase before approving it. The adapter remembers each file’s ceiling through waits and restarts, including zero for server reuse. A routine resume cannot authorize another charge. Existing spending limits still apply.
+
+Verified files and completed parts can be reused locally. A full-sized partial needs a clean end of transfer and disk sync before publication. Submitted server jobs continue polling. Conflicting copies require a unique finished match.
+
+Standard season retries now verify the ordered Sonarr episode IDs before spending and publication. A reservation cancelled at midnight before submission no longer counts toward spending or settlement.
+
+Back up state before upgrading to schema 11. Unresolved purchases, free-copy ceilings and copy conflicts survive job deletion and re-grabs of the same files. Higher prices require a fresh preview. The upgrade holds ambiguous multipart purchases and invalidates title approvals when it discovers earlier attempts. Review unfinished legacy attempts in `GET /api/v1/approvals`. Restore the matching database backup with the previous image to roll back.
+
 ## 0.22.0
 
 ### Review downloads and transfer costs in one queue

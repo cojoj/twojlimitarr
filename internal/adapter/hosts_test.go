@@ -568,6 +568,9 @@ func TestHostFallback(t *testing.T) {
 			if (len(q.Webhooks.refresh) > 0) != (posts > 0) {
 				t.Fatal("balance refresh should follow a submission")
 			}
+			if tc.name == "uncertain" && (len(q.Webhooks.events) != 2 || (<-q.Webhooks.events).Event != "approval.required") {
+				t.Fatal("missing uncertain transfer alert")
+			}
 			if tc.complete && len(q.Webhooks.events) != 0 || !tc.complete && len(q.Webhooks.events) != 1 {
 				t.Fatal("expected one notification per final failure", len(q.Webhooks.events))
 			}
@@ -587,9 +590,7 @@ func TestHostFallback(t *testing.T) {
 				}
 			}
 			if tc.name == "uncertain" {
-				if err := q.Action(id, "retry", false); err != nil {
-					t.Fatal(err)
-				}
+				approveRetry(t, a, id)
 				q.Process(t.Context(), id)
 				if posts != 1 || len(checked) != 3 || checked[2] != checked[1] {
 					t.Fatal("retry changed hosts", posts, checked)

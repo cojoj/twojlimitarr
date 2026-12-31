@@ -301,6 +301,8 @@ func (a *App) Sab(ctx context.Context, p url.Values, upload []byte) (any, error)
 				message := review.Message
 				if len(review.Files) > 0 {
 					switch j.ReviewKind {
+					case reviewRetry:
+						message += " Review the transfer cost and approve this retry with the admin key."
 					case reviewCorrection:
 						v["original_filename"] = j.CorrectionFrom
 						message += " Review episode numbering and approve this job with the admin key."
@@ -309,7 +311,9 @@ func (a *App) Sab(ctx context.Context, p url.Values, upload []byte) (any, error)
 					case reviewVariant:
 						message += " Review season files and transfer limits before approving with the admin key."
 					}
-					if len(review.Files) > 1 {
+					if j.ReviewKind == reviewRetry {
+						v["retry_reason"], v["retry_part"], v["completed_parts"], v["files"] = review.RetryReason, review.RetryPart, review.CompletedParts, review.Files
+					} else if len(review.Files) > 1 {
 						v["season_files"], v["completed_episodes"] = review.Files, j.Volume
 					}
 				}

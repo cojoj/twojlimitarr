@@ -70,44 +70,7 @@ func (q *Queue) verifySeason(s Source, folder string, j Job) error {
 	return nil
 }
 
-var errSeasonPrice = fail("season episode price changed; retry to refresh quotes")
-
-func (s Source) priceChange() error {
-	if s.reviewKind() != "" {
-		return errReviewPrice
-	}
-	return errSeasonPrice
-}
-
-// Only an ordinary pack can accept fresh ceilings on manual retry.
-func (q *Queue) checkSeasonPrices(ctx context.Context, j Job, s *Source) error {
-	if s.Variant != nil && !q.verifyMembers(ctx, *s, j.Volume) {
-		return fail(errSeasonUnavailable.Error())
-	}
-	if err := q.checkParts(ctx, s, j.Volume, j.ReviewCopies); err != nil {
-		return err
-	}
-	if len(j.TransferCosts) != 0 {
-		if len(j.TransferCosts) != len(s.Parts) {
-			return fail("invalid season price limits")
-		}
-		// Fresh quotes cover only the remaining files. Keep the approved
-		// ceilings for earlier episodes visible in any later review.
-		copy(s.transferCosts[:j.Volume], j.TransferCosts[:j.Volume])
-		for i := j.Volume; i < len(s.Parts); i++ {
-			if s.transferCosts[i] > j.TransferCosts[i] {
-				return s.priceChange()
-			}
-		}
-	}
-	return q.changePartial(ctx, j.ID, func(current *Job) error {
-		current.TransferCosts = s.transferCosts
-		return nil
-	})
-}
-
-// Called under the submission gate. Check the remaining set against current
-// headroom, then let the usual per-file reservation record actual spending.
+// Check the remaining set against current headroom under the submission gate.
 func (q *Queue) seasonBudget(ctx context.Context, id string, s Source, quote FileQuote, reuse bool) error {
 	j, err := q.store.Job(id)
 	if err != nil || j.SourceID != s.ID || len(s.transferCosts) != len(s.Parts) || j.Volume < 0 || j.Volume >= len(s.Parts) {
@@ -116,7 +79,7 @@ func (q *Queue) seasonBudget(ctx context.Context, id string, s Source, quote Fil
 	var cost int64
 	if !reuse {
 		if quote.Charge == nil || *quote.Charge < 0 || *quote.Charge > s.transferCosts[j.Volume] {
-			return s.priceChange()
+			return errReviewPrice
 		}
 		cost = *quote.Charge
 	}

@@ -22,12 +22,19 @@ type reviewFile struct {
 	EpisodeID     int    `json:"sonarr_episode_id,omitempty"`
 	Title         string `json:"episode_title_key,omitempty"`
 	Maximum       *int64 `json:"max_transfer_bytes"`
+	Previous      *int64 `json:"previous_transfer_bytes,omitempty"`
+	PriorCharge   bool   `json:"prior_charge_possible,omitempty"`
+	Part          int    `json:"part,omitempty"`
 	NeedsTransfer bool   `json:"may_purchase"`
 }
 
 type approval struct {
 	ID             string       `json:"job_id"`
 	Revision       uint64       `json:"review_revision"`
+	PriorAttempt   string       `json:"prior_attempt,omitempty"`
+	RetryReason    string       `json:"retry_reason,omitempty"`
+	RetryPart      int          `json:"retry_part,omitempty"`
+	CompletedParts int          `json:"completed_parts"`
 	Reason         string       `json:"reason"`
 	Category       string       `json:"category"`
 	SeriesID       int          `json:"sonarr_series_id,omitempty"`
@@ -48,9 +55,21 @@ type approval struct {
 }
 
 func (q *Queue) reviewEntry(j Job, report *transferReport) approval {
-	entry := approval{ID: j.ID, Revision: j.ReviewRevision, Reason: j.ReviewKind, Category: j.DownloadCategory(), Completed: j.Volume, Message: j.Error}
+	entry := approval{ID: j.ID, Revision: j.ReviewRevision, Reason: j.ReviewKind, Category: j.DownloadCategory(), Message: j.Error}
+	entry.CompletedParts = j.Volume
+	if j.RetryReason != "" {
+		entry.RetryReason = j.RetryReason
+		entry.RetryPart = j.RetryVolume + 1
+	}
 	if report != nil {
 		entry.ChargePossible = !q.store.neverSubmitted(j)
+		if cost, ok := j.PriorCosts[j.RetryVolume]; ok && cost != 0 && j.RetryReason != "" {
+			entry.PriorAttempt = "uncertain"
+			var accepted bool
+			if j.RetryVolume == j.Volume && j.AttemptID != 0 && q.store.db.QueryRow("SELECT accepted FROM transfer_attempts WHERE id=? AND job_id=?", j.AttemptID, j.ID).Scan(&accepted) == nil && accepted {
+				entry.PriorAttempt = "accepted"
+			}
+		}
 		entry.CanReject = q.enabled && j.canReject(!entry.ChargePossible)
 	}
 	s, err := q.store.Source(j.SourceID)
@@ -62,13 +81,28 @@ func (q *Queue) reviewEntry(j Job, report *transferReport) approval {
 	if s.MazeTitle != nil {
 		entry.SeasonTitle, entry.Parent = s.MazeTitle.Name, s.MazeTitle.Parent
 	}
+	if s.SeasonPack {
+		entry.Completed = j.Volume
+	}
 	quoted := j.quoted(s)
-	entry.CanPreview = q.enabled && q.limits.requiresQuote()
-	entry.CanApprove = entry.CanPreview && quoted
+	entry.CanPreview = q.enabled && j.canQuote(q.limits)
+	entry.CanApprove = entry.CanPreview && quoted && j.RetryReason != "price_changed"
 	var total int64
 	for i := range max(1, len(s.Parts)) {
 		file := s.volume(i)
 		f := reviewFile{Filename: file.Filename, ImportName: file.releaseName(), Size: file.Size, Episode: s.Episode, EpisodeID: s.episodeID(), Title: s.VerifiedEpisode.Title}
+		if len(s.Parts) > 0 {
+			f.Part = i + 1
+		}
+		if cost, ok := j.PriorCosts[i]; ok {
+			f.PriorCharge = cost != 0
+			if cost >= 0 {
+				f.Previous = &cost
+			}
+		}
+		if i < len(j.PreviousCosts) && j.PreviousCosts[i] >= 0 {
+			f.Previous = &j.PreviousCosts[i]
+		}
 		if s.SeasonPack {
 			f.Episode = i + 1
 		}
@@ -103,7 +137,7 @@ func (q *Queue) reviewEntry(j Job, report *transferReport) approval {
 // invalidates this snapshot before it can replace the reviewed ceilings.
 func (q *Queue) preview(ctx context.Context, id, revision string) (Job, error) {
 	j, err := q.store.Job(id)
-	if err != nil || !j.currentReview(revision) || !q.enabled || !q.limits.requiresQuote() {
+	if err != nil || !j.currentReview(revision) || !q.enabled || !j.canQuote(q.limits) {
 		return Job{}, errReview
 	}
 	s, err := q.store.Source(j.SourceID)
@@ -122,23 +156,37 @@ func (q *Queue) preview(ctx context.Context, id, revision string) (Job, error) {
 	}
 	before := j.MirrorLookup.evidence()
 	costs, quoteErr := q.reviewQuote(ctx, &s, j)
-	if quoteErr != nil && before == s.reviewMirrors.evidence() && !j.holdCopyConflict(quoteErr) {
-		return Job{}, quoteErr
-	}
 	q.actionMu.Lock()
 	defer q.actionMu.Unlock()
 	var updated Job
 	err = q.store.Mutate(id, func(current *Job) error {
-		if (ctx.Err() != nil && quoteErr == nil) || q.active[id] != nil || !current.currentReview(revision) || current.SourceID != j.SourceID || current.firstUnpaid() != j.firstUnpaid() {
+		if q.active[id] != nil || !current.currentReview(revision) || current.SourceID != j.SourceID || current.firstUnpaid() != j.firstUnpaid() {
 			return errReview
 		}
+		// A cancelled preview can tighten the price but never authorize it.
+		if quoteErr == nil {
+			quoteErr = ctx.Err()
+		}
+		if quoteErr != nil {
+			conflict := j.holdCopyConflict(quoteErr)
+			changed := false
+			for i, cost := range costs {
+				if i >= j.firstUnpaid() && i < len(j.TransferCosts) && cost >= 0 && j.TransferCosts[i] > cost {
+					changed = true
+					break
+				}
+			}
+			if !changed && !conflict && before == s.reviewMirrors.evidence() {
+				return quoteErr
+			}
+		}
 		current.ReviewCopies = j.ReviewCopies
-		current.TransferCosts = costs
+		current.RetryReason, current.RetryVolume = j.RetryReason, j.RetryVolume
 		current.MirrorLookup = s.reviewMirrors
 		// A failed refresh can still discover a pending or ambiguous copy.
 		// Invalidate the old price and require a successful preview.
 		if quoteErr != nil {
-			current.TransferCosts = j.TransferCosts[:min(j.firstUnpaid(), len(j.TransferCosts))]
+			current.invalidateQuote(costs)
 			current.Error = errNoQuote.Error()
 		} else {
 			if s.ID != current.SourceID {
@@ -147,6 +195,10 @@ func (q *Queue) preview(ctx context.Context, id, revision string) (Job, error) {
 				}
 				current.SourceID = s.ID
 			}
+			if current.RetryReason == "price_changed" {
+				current.RetryReason = "price_review"
+			}
+			current.TransferCosts = costs
 			current.ReviewEpisodes = s.reviewEpisodes
 			if !current.quoted(s) {
 				return errReview

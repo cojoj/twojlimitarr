@@ -72,7 +72,7 @@ func openState(path string, create bool) (*Store, int, error) {
 	if err = db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table'").Scan(&count); err != nil {
 		return fail(err)
 	}
-	if ((!create || count > 0) && app != 1414285127) || version > 10 {
+	if ((!create || count > 0) && app != 1414285127) || version > 11 {
 		return fail(errors.New("state database belongs to another application or schema; use a new Go state path"))
 	}
 	keepLock = true
@@ -131,6 +131,7 @@ func (s *Store) recoverDownload(j *Job, notify bool) error {
 	if err != nil {
 		return err
 	}
+	j.interruptedPurchase()
 	j.Status = "Failed"
 	j.RecoveryPending = notify
 	j.Error = "transfer charge uncertain; check TwojLimit before retrying"
@@ -313,7 +314,7 @@ func (s *Store) add(v Source, paused bool, category string, limit int64, index t
 			if previous.SeasonPack && v.SeasonPack && previous.SeriesID == v.SeriesID &&
 				previous.TVDB == v.TVDB && slices.Equal(previous.Parts, v.Parts) {
 				if !previous.sameMazeClaim(v) || (previous.Variant != nil || v.Variant != nil) && previous.ID != v.ID ||
-					job.ReviewKind == reviewMaze && !slices.Equal(job.ReviewEpisodes, v.reviewEpisodes) {
+					(job.ReviewKind == reviewMaze || job.ReviewEpisodes != nil) && !slices.Equal(job.ReviewEpisodes, v.reviewEpisodes) {
 					return "", errGrabConflict
 				}
 				if err := rememberTitles(s.db, &job, v.SeasonTitles); err != nil {
@@ -395,12 +396,29 @@ func (s *Store) add(v Source, paused bool, category string, limit int64, index t
 	}
 	j := Job{Category: cat, ID: id, SourceID: v.ID, EpisodeKey: key, Name: v.jobName(), Size: v.Size, Status: status, Created: time.Now()}
 	j.TitleReview = review
+	j.ReviewEpisodes = v.reviewEpisodes
 	if v.correctedEpisode() {
 		j.CorrectionFrom = v.Filename
 	}
 	if review {
-		j.ReviewKind, j.ReviewRevision, j.TransferCosts = kind, 1, v.transferCosts
-		j.ReviewEpisodes, j.MirrorLookup = v.reviewEpisodes, v.reviewMirrors
+		if err := priorPurchases(s.db, &j, v); err != nil {
+			return "", err
+		}
+		if len(v.transferCosts) != max(1, len(v.Parts)) {
+			return "", errReview
+		}
+		ceilings := slices.Clone(v.transferCosts)
+		for i, old := range j.TransferCosts {
+			if old >= 0 && ceilings[i] > old {
+				if j.PreviousCosts == nil {
+					j.PreviousCosts = j.TransferCosts
+					j.RetryReason, j.RetryVolume = "price_changed", i
+				}
+				ceilings[i] = old
+			}
+		}
+		j.ReviewKind, j.ReviewRevision, j.TransferCosts = kind, 1, ceilings
+		j.MirrorLookup = v.reviewMirrors
 		if !j.validReview(v) || !j.quoted(v) {
 			return "", errReview
 		}
@@ -495,6 +513,9 @@ func (s *Store) Mutate(id string, fn func(*Job) error) error {
 	previous := j.Status
 	if e = fn(&j); e != nil {
 		return e
+	}
+	if j.Status == "Deleted" && previous != "Completed" && j.hasCopyEvidence() {
+		return s.deleteWithCopyEvidence(j)
 	}
 	return s.saveTransition(previous, j)
 }
@@ -697,6 +718,11 @@ func (s *Store) initSecurity(version int, jobs []Job) error {
 			return e
 		}
 		if _, e = tx.Exec("PRAGMA user_version=10"); e != nil {
+			return e
+		}
+	}
+	if version < 11 {
+		if e = migrateRetries(tx, jobs, version); e != nil {
 			return e
 		}
 	}

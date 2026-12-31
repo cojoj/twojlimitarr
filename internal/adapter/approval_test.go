@@ -144,6 +144,9 @@ func TestApprovalQuoteRefresh(t *testing.T) {
 			}}
 			q.Process(t.Context(), id)
 			r := pendingReviews(t, a, 1)[0]
+			if r.CanApprove || r.RetryReason != "price_changed" || decision(a, id, "approve", r.Revision) != 409 {
+				t.Fatal("higher price requires preview", r)
+			}
 			w := reviewRequest(a, a.Config.APIKey, "POST", approvalsPath+"/"+id+"/preview", fmt.Sprintf(`{"review_revision":%d}`, r.Revision))
 			var refreshed struct{ Approval approval }
 			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &refreshed) != nil || refreshed.Approval.Maximum == nil || *refreshed.Approval.Maximum != s.Size+int64(len(r.Files)) || refreshed.Approval.Revision != r.Revision+1 || p.resolves.Load() != 0 || *r.Maximum != s.Size {

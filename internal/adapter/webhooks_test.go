@@ -109,22 +109,24 @@ func TestWebhookFailedSABDownload(t *testing.T) {
 	if j := job(t, a, id); j.Status != "Failed" {
 		t.Fatal(j.Status)
 	}
-	select {
-	case payload := <-received:
-		var fields map[string]string
-		if err := json.Unmarshal(payload, &fields); err != nil || len(fields) != 4 || fields["event"] != "download.failed" || fields["job_id"] != id || fields["message"] != job(t, a, id).Error {
-			t.Fatal("wrong download notification", err)
-		}
-		if _, err := time.Parse(time.RFC3339Nano, fields["timestamp"]); err != nil || !strings.HasSuffix(fields["timestamp"], "Z") {
-			t.Fatal("missing UTC event time")
-		}
-		for _, secret := range []string{testName, "https://", "fixture-", a.Config.APIKey} {
-			if bytes.Contains(payload, []byte(secret)) {
-				t.Fatal("private data in webhook")
+	for _, event := range []string{"approval.required", "download.failed"} {
+		select {
+		case payload := <-received:
+			var fields map[string]string
+			if err := json.Unmarshal(payload, &fields); err != nil || len(fields) != 4 || fields["event"] != event || fields["job_id"] != id || event == "download.failed" && fields["message"] != job(t, a, id).Error {
+				t.Fatal("wrong download notification", err)
 			}
+			if _, err := time.Parse(time.RFC3339Nano, fields["timestamp"]); err != nil || !strings.HasSuffix(fields["timestamp"], "Z") {
+				t.Fatal("missing UTC event time")
+			}
+			for _, secret := range []string{testName, "https://", "fixture-", a.Config.APIKey} {
+				if bytes.Contains(payload, []byte(secret)) {
+					t.Fatal("private data in webhook")
+				}
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("missing notification")
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("missing notification")
 	}
 }
 

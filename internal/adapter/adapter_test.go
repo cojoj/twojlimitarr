@@ -508,6 +508,11 @@ func TestPauseResumeAndDeleteDuringTransfer(t *testing.T) {
 				t.Fatal("transfer did not cancel")
 			}
 			j := job(t, a, id)
+			if action == "pause" {
+				if len(a.Queue.Webhooks.events) != 1 || (<-a.Queue.Webhooks.events).Event != "approval.required" {
+					t.Fatal("missing review notification")
+				}
+			}
 			if j.RecoveryPending || len(a.Queue.Webhooks.events) != 0 {
 				t.Fatal("manual action triggered a failure alert")
 			}
@@ -515,9 +520,7 @@ func TestPauseResumeAndDeleteDuringTransfer(t *testing.T) {
 				if j.Status != "Paused" {
 					t.Fatal(j)
 				}
-				if e := a.Queue.Action(id, "resume", false); e != nil {
-					t.Fatal(e)
-				}
+				approveRetry(t, a, id)
 				a.Queue.client = &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) { return responseFor(testData, 200, nil), nil })}
 				a.Queue.Process(context.Background(), id)
 				if job(t, a, id).Status != "Completed" {

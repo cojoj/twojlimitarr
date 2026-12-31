@@ -74,6 +74,7 @@ type Queue struct {
 }
 
 type activeDownload struct {
+	deleting  *Source
 	cancel    context.CancelFunc
 	meter     transferMeter
 	waiting   bool
@@ -457,6 +458,15 @@ func (q *Queue) Add(ctx context.Context, id string, paused bool, category string
 	// Resolve duplicate grabs before consulting TwojLimit. After quoting
 	// outside the store lock, check the claims again before inserting.
 	admit := func() (string, error) {
+		q.actionMu.Lock()
+		defer q.actionMu.Unlock()
+		// Deletion is visible immediately. The cancelled worker may still
+		// be saving a copy or price observed during its final lookup.
+		for _, active := range q.active {
+			if active.deleting != nil && active.deleting.sharesFile(s) {
+				return "", errGrabConflict
+			}
+		}
 		return q.store.add(s, paused, category, q.maxQueue, index, q.recoveryTime(), q.Webhooks)
 	}
 	jobID, err := admit()
@@ -556,6 +566,11 @@ func (q *Queue) Process(parent context.Context, id string) bool {
 			return errInterrupted
 		}
 		src, sourceErr = q.store.Source(j.SourceID)
+		// Check ordinary grabs at claim time, including re-grabs queued
+		// before the upgrade populated the purchase history.
+		if sourceErr == nil && j.ReviewKind == "" {
+			sourceErr = priorPurchases(q.store.db, j, src)
+		}
 		firstAttempt = j.Started.IsZero() && j.AttemptID == 0 && j.Downloaded == 0 && j.Validator == "" && j.Server == nil
 		// Record unfinished selection before the worker can be interrupted.
 		// Jobs already started by older versions keep their chosen host.
@@ -593,8 +608,12 @@ func (q *Queue) Process(parent context.Context, id string) bool {
 	var failure, outcome string
 	var held Job
 	saveErr := q.store.Mutate(id, func(j *Job) error {
-		// Pausing during a listing must not lose a detected conflict.
-		conflict := !j.Archived && j.holdCopyConflict(e)
+		// Keep conflicts discovered during pause or deletion. A deleted
+		// job only contributes evidence to a later grab.
+		conflict := j.holdCopyConflict(e)
+		if j.Archived {
+			return nil
+		}
 		if conflict && j.Status != "Downloading" {
 			j.Status, j.TitleReview, j.Error = "Paused", true, safeDownloadError(e)
 			held = *j
@@ -620,6 +639,7 @@ func (q *Queue) Process(parent context.Context, id string) bool {
 		}
 		j.Finished = time.Now()
 		if e != nil {
+			j.interruptedPurchase()
 			j.Status = "Failed"
 			j.Error = safeDownloadError(e)
 			failure = j.Error
@@ -743,8 +763,8 @@ func (q *Queue) process(ctx context.Context, j Job, s Source, firstAttempt bool,
 		if !info.Mode().IsRegular() || info.Size() != s.Size {
 			return fail("existing target is not the expected media file")
 		}
-		if j.ReviewKind != "" && !j.VolumeVerified {
-			return fail("existing reviewed file has no verification record; check the download before retrying")
+		if !j.VolumeVerified {
+			return fail("existing file has no verification record; check the download before retrying")
 		}
 		return q.checkCompletedFile(ctx, j, s, target)
 	} else if !errors.Is(e, os.ErrNotExist) {
@@ -754,7 +774,7 @@ func (q *Queue) process(ctx context.Context, j Job, s Source, firstAttempt bool,
 	if partErr == nil && !info.Mode().IsRegular() {
 		return fail("partial download is not a regular file")
 	}
-	if partErr == nil && info.Size() == s.Size && (j.ReviewKind == "" || j.VolumeVerified) {
+	if partErr == nil && info.Size() == s.Size && j.VolumeVerified {
 		if err := q.checkCompletedFile(ctx, j, s, part); err != nil {
 			return err
 		}
@@ -877,7 +897,7 @@ func (q *Queue) preflight(ctx context.Context, j Job, source Source, part string
 	}
 	// Reclaim an unusable partial and reserve the full restart together,
 	// so another worker cannot take that space between the two steps.
-	discard := offset > 0 && ((j.Validator == "" && offset < s.Size) || ((len(source.Parts) > 0 || j.ReviewKind != "") && offset == s.Size))
+	discard := offset > 0 && (j.Validator == "" || offset == s.Size)
 	q.spaceMu.Lock()
 	defer q.spaceMu.Unlock()
 	if ctx.Err() != nil {
@@ -1035,12 +1055,10 @@ func (q *Queue) transfer(ctx context.Context, id string, source Source, raw, par
 		n, readErr := resp.Body.Read(buffer)
 		if n > 0 {
 			if int64(n) > s.Size-offset {
-				if len(source.Parts) > 0 || j.ReviewKind != "" {
-					if err := f.Truncate(0); err != nil {
-						return err
-					}
-					offset = 0
+				if err := f.Truncate(0); err != nil {
+					return err
 				}
+				offset = 0
 				return fail("download exceeded advertised size")
 			}
 			// Each writer owns its counter. A disk sample must observe the
@@ -1077,10 +1095,10 @@ func (q *Queue) transfer(ctx context.Context, id string, source Source, raw, par
 		return errTransport
 	}
 	// A full-length .part can still have a broken final chunk. Record clean
-	// EOF and sync before a pause or restart can promote a reviewed file or volume.
-	if e = q.store.Mutate(id, func(j *Job) error {
+	// EOF and sync before a pause or restart can promote any file.
+	if e = q.changePartial(ctx, id, func(j *Job) error {
 		j.Downloaded = j.VolumeOffset + offset
-		j.VolumeVerified = len(source.Parts) > 0 || j.ReviewKind != ""
+		j.VolumeVerified = true
 		return nil
 	}); e != nil {
 		return e
@@ -1099,6 +1117,7 @@ func (q *Queue) action(id, action string, deleteData bool, revision string) erro
 	q.actionMu.Lock()
 	defer q.actionMu.Unlock()
 	var interrupted Job
+	var deleting Source
 	e := q.store.Mutate(id, func(j *Job) error {
 		if j.Archived && !(j.reportedFailure() && action == "delete") {
 			if action == "approve" || action == "reject" {
@@ -1117,6 +1136,13 @@ func (q *Queue) action(id, action string, deleteData bool, revision string) erro
 			// A client cleanup must not discard a pending review or its files.
 			if (j.needsApproval() || revision != "") && !j.currentReview(revision) {
 				return errReview
+			}
+			if q.active[id] != nil {
+				src, err := q.store.Source(j.SourceID)
+				if err != nil {
+					return err
+				}
+				deleting = src
 			}
 			deleteData = deleteData && !j.reportedFailure()
 			j.Status = "Deleted"
@@ -1139,25 +1165,29 @@ func (q *Queue) action(id, action string, deleteData bool, revision string) erro
 			j.RetryAt = 0
 			j.Error = ""
 			// A direct link is not persisted. Resuming an unfinished paid
-			// episode would submit a new request, unlike polling a server job.
-			if j.ReviewKind != "" && j.AttemptID != 0 && j.Server == nil && !j.VolumeVerified {
-				j.TitleReview = true
+			// file would submit a new request, unlike polling a server job.
+			j.interruptedPurchase()
+			if j.TitleReview {
 				j.Error = "Direct transfer interrupted. Check TwojLimit for charges before approving another attempt."
 				interrupted = *j
 			}
 		case "approve", "resume", "retry":
 			if action == "approve" {
 				src, err := q.store.Source(j.SourceID)
-				if err != nil || !j.currentReview(revision) || !j.validReview(src) || !j.quoted(src) || q.active[id] != nil || !q.limits.requiresQuote() {
+				if err != nil || !j.currentReview(revision) || !j.validReview(src) || !j.quoted(src) || q.active[id] != nil || !j.canQuote(q.limits) || j.RetryReason == "price_changed" {
 					return errReview
 				}
 				j.ReviewRevision++
+				if j.Server == nil {
+					// Pausing before the worker starts must not spend this approval.
+					j.AttemptID = 0
+				}
 			} else if j.needsApproval() || (j.Status != "Paused" && j.Status != "Failed") {
 				return errors.New("job cannot be resumed")
-			} else if j.Status == "Failed" {
-				j.TransferCosts = nil
 			}
 			j.TitleReview = false
+			j.RetryReason = ""
+			j.PreviousCosts = nil
 			j.Status = "Queued"
 			j.RetryAt = 0
 			j.Error = ""
@@ -1173,6 +1203,9 @@ func (q *Queue) action(id, action string, deleteData bool, revision string) erro
 	log.Printf("job %s: %s", id, action)
 	delete(q.blocked, id)
 	if active := q.active[id]; active != nil {
+		if action == "delete" {
+			active.deleting = &deleting
+		}
 		if action == "delete" || action == "pause" {
 			active.cancel()
 		}

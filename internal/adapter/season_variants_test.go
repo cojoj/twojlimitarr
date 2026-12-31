@@ -384,9 +384,8 @@ func TestSeasonVariantSpending(t *testing.T) {
 			if q.Action(id, "resume", false) == nil || q.Action(id, "retry", false) == nil {
 				t.Fatal("failed pack resumed without approval")
 			}
-			f.approvePack(t, id)
-			q.Process(t.Context(), id)
-			if j = job(t, f.App, id); j.Status != "Failed" || f.p.resolves.Load() != 0 || len(j.TransferCosts) != 3 {
+			if decision(f.App, id, "approve", j.ReviewRevision) != 409 || q.Process(t.Context(), id) ||
+				f.p.resolves.Load() != 0 || len(j.TransferCosts) != 3 {
 				t.Fatal("retry raised ceilings", j)
 			}
 		})

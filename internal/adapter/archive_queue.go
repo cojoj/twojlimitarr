@@ -111,8 +111,8 @@ func (q *Queue) processParts(ctx context.Context, j Job, s Source, folder string
 	for i, path := range paths {
 		info, err := q.root.Lstat(path)
 		if err == nil {
-			if s.SeasonPack && i >= j.Volume && !j.VolumeVerified {
-				return fail("unexpected unverified episode")
+			if i > j.Volume || i == j.Volume && !j.VolumeVerified {
+				return fail("unexpected unverified download part")
 			}
 			if !info.Mode().IsRegular() || info.Size() != s.Parts[i].Size {
 				return fail("unexpected archive volume")
@@ -121,8 +121,8 @@ func (q *Queue) processParts(ctx context.Context, j Job, s Source, folder string
 			if !errors.Is(err, os.ErrNotExist) || i < j.Volume {
 				return fail("missing completed archive volume")
 			}
-			if s.SeasonPack && s.transferCosts == nil && j.Server == nil && !j.VolumeVerified {
-				if err = q.checkSeasonPrices(ctx, j, &s); err != nil {
+			if s.transferCosts == nil && j.Server == nil && !j.VolumeVerified {
+				if err = q.checkPartPrices(ctx, j, &s); err != nil {
 					return err
 				}
 			}
@@ -185,11 +185,6 @@ func (q *Queue) downloadVolume(ctx context.Context, j Job, s *Source, path strin
 		return q.root.Rename(partial, path)
 	}
 
-	if !s.SeasonPack && j.Volume == 0 && j.Server == nil {
-		if err := q.checkParts(ctx, s, 1, nil); err != nil {
-			return err
-		}
-	}
 	if err = q.download(ctx, j, s, partial, false, meter); err != nil {
 		return err
 	}
@@ -199,23 +194,41 @@ func (q *Queue) downloadVolume(ctx context.Context, j Job, s *Source, path strin
 	return q.root.Rename(partial, path)
 }
 
-// Recheck each episode before submission and never persist a provider hash.
-func (q *Queue) checkParts(ctx context.Context, s *Source, start int, copies reviewCopies) error {
-	var total int64
-	if s.SeasonPack {
-		s.transferCosts = make([]int64, len(s.Parts))
+func (q *Queue) checkPartPrices(ctx context.Context, j Job, s *Source) error {
+	if s.Variant != nil && !q.verifyMembers(ctx, *s, j.Volume) {
+		return fail(errSeasonUnavailable.Error())
 	}
+	if err := q.checkParts(ctx, s, j.firstUnpaid(), j.ReviewCopies, s.SeasonPack || j.ReviewKind != "", j.ID); err != nil {
+		return err
+	}
+	if j.PendingCopyID != "" {
+		s.transferCosts[j.Volume] = 0
+	}
+	return q.checkPrices(ctx, j.ID, j.Volume, s.transferCosts)
+}
+
+// Recheck each file before submission and never persist a provider hash.
+func (q *Queue) checkParts(ctx context.Context, s *Source, start int, copies reviewCopies, requireQuote bool, workerID string) error {
+	var total int64
+	s.transferCosts = unknownPrices(len(s.Parts))
 	var server serverProvider
 	var files []serverFile
 	for i := start; i < len(s.Parts); i++ {
 		file := s.volume(i)
 		quote, err := q.provider.Check(ctx, file)
+		if err == nil {
+			s.transferCosts[i] = quotedCost(quote.Charge)
+			if err := q.observePrice(workerID, *s, start, i, s.transferCosts[i]); err != nil {
+				return err
+			}
+		}
 		if err != nil || quote.Server && !q.serverDownloads {
 			if s.SeasonPack {
 				return fail("season episode unavailable or requires server downloads")
 			}
 			return fail("archive volume unavailable or requires server downloads")
 		}
+		cost := s.transferCosts[i]
 		if quote.Server {
 			// Share one snapshot for preflight. Submission always rechecks.
 			if server == nil {
@@ -229,19 +242,25 @@ func (q *Queue) checkParts(ctx context.Context, s *Source, start int, copies rev
 				return err
 			}
 			if reuse {
+				s.transferCosts[i] = 0
+				if err := q.observePrice(workerID, *s, start, i, 0); err != nil {
+					return err
+				}
 				continue
 			}
 		} else if _, held := copies[i]; held {
 			return errReview
 		}
-		if s.SeasonPack {
-			if quote.Hash == "" || quote.Charge == nil || *quote.Charge < 0 || *quote.Charge > math.MaxInt64-total {
-				return fail("invalid season transfer quote")
+		if !s.SeasonPack {
+			if _, err := q.transferCost(quote); err != nil {
+				return err
 			}
-			total += *quote.Charge
-			s.transferCosts[i] = *quote.Charge
-		} else if _, err := q.transferCost(quote); err != nil {
-			return err
+		}
+		if requireQuote {
+			if quote.Hash == "" || cost < 0 || cost > math.MaxInt64-total {
+				return fail("invalid transfer quote for download part")
+			}
+			total += cost
 		}
 	}
 	return nil

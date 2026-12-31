@@ -28,7 +28,7 @@ Copy [compose.yaml](compose.yaml) into an empty directory. The example assumes t
 ```yaml
 services:
   twojlimitarr:
-    image: ghcr.io/cojoj/twojlimitarr:0.22.0
+    image: ghcr.io/cojoj/twojlimitarr:0.23.0
     user: "1000:1000"
     read_only: true
     tmpfs:
@@ -121,7 +121,7 @@ docker run -d \
   -v "$PWD/downloads:/downloads" \
   -p 127.0.0.1:8486:8486 \
   --restart unless-stopped \
-  ghcr.io/cojoj/twojlimitarr:0.22.0
+  ghcr.io/cojoj/twojlimitarr:0.23.0
 ```
 
 ## Parameters
@@ -231,7 +231,7 @@ Set either option independently. Replace the example hosts with TwojLimit hostin
 - **Fallback** groups results from one search with the same exact filename, byte count, category and library identifiers. It keeps one result with up to two alternative hosts. These are metadata matches. The files could still differ, so enable fallback only if you accept that risk.
 - **Reuse across hosts** requires both `HOST_FALLBACK_ENABLED` and `SERVER_DOWNLOADS_ENABLED`. On the first attempt for a grouped file, the adapter checks your server list even when the preferred host offers a direct download. It chooses the first finished copy in host order with an exact source URL, filename and byte count. For example, a finished copy on the second host takes priority over a new purchase on the first. An unreadable listing, ambiguous match or unsafe link stops the job for review. The local byte cap still applies.
 - **Before selection**, a restart or pause preserves an unfinished mirror check. If the preferred host is offline, the adapter checks the group again after checking the other hosts, even if all of them are offline. A failed server copy can give way to a finished copy on another host, but cannot trigger a new purchase.
-- **On retry**, the adapter remembers verified pending and finished copies even if selection was interrupted or another entry caused the check to fail. If a known copy disappears, changes ID or moves to another URL, the job stops for review. Once the adapter has seen a finished copy or an ambiguous match, a retry can reuse a verified finished copy but cannot make a new purchase. To request a new purchase, check your TwojLimit account first, then remove the job and grab it again.
+- **On retry**, the adapter remembers verified pending and finished copies even if selection was interrupted or another entry caused the check to fail. If a known copy disappears, changes ID or moves to another URL, the job stops for review. Once the adapter has seen a finished copy or an ambiguous match, a retry can reuse a verified finished copy but cannot make a new purchase. If you remove the job and grab it again, the adapter can reuse a finished match. A new purchase requires a fresh [preview and approval](#approval-queue).
 - **New purchases** follow the original host order when no ready copy matches. The adapter tries the next host for a new purchase only after an explicit unavailability message in `files/check`, such as `file not found`. Code 3 qualifies only with the Polish host connection error that recommends another link. Unknown errors and bare numeric codes stop the job. If the check reports a byte count, it must match the search result. The chosen host's transfer quote and download mode apply. Configure [transfer limits](#transfer-limits) to cap spending.
 - **After selection**, a timeout, failed download or uncertain charge stops the job without switching hosts. Retries, restarts and partial downloads stay on the selected host. Search again to pick up new mirrors.
 
@@ -255,7 +255,7 @@ For one hour, searches and RSS hide rejected links and the queue rejects old tic
 
 Starting with recovery or downloads disabled, or with the corresponding library disconnected, permanently retires outstanding recovery requests for affected jobs. Turning the setting back on only enables recovery for new grabs. Disabling recovery also stops link filtering. Arr may already have acted on a failure it received earlier.
 
-Timeouts, ambiguous responses, possible charges, post-download errors and failed manual retries still require review. Standalone files, archives and season packs keep their existing failure handling.
+Automatic replacement stops after a submission or an ambiguous response. Check the [approval queue](#approval-queue) before retrying a possible purchase.
 
 ### Server downloads
 
@@ -341,7 +341,7 @@ A season search can return a single `S01.COMPLETE` result alongside individual e
 - The series, season and every episode must be monitored. Sonarr must report 2–32 consecutive episodes starting at 1, all aired and missing. Specials are excluded.
 - Standard packs require one video per episode with matching filenames apart from the `S01E01` token, on one host and domain. Different releases, ambiguous duplicates, episode ranges and archives cannot be combined. A search can miss episodes beyond the provider’s 100-row window.
 - One pack transfers one episode at a time and blocks overlapping episode grabs until removed. The adapter checks every remaining file, the combined quote, free space and configured limits before spending. `MAX_FILE_BYTES` applies to the whole pack. Server-only episodes require `SERVER_DOWNLOADS_ENABLED`. Each new request can consume transfer separately.
-- The adapter rechecks the library, price and budget before each purchase. A price increase, a changed library or an unavailable file can stop a pack after some charges. Waiting for server capacity and restarting preserve each remaining episode’s price ceiling. Check your account before manually retrying a failed standard pack, which accepts fresh quotes for the remaining episodes. Completed episodes stay staged. Removing a job with data deletes its staged episodes.
+- The adapter rechecks the library, price and budget before each purchase. A price increase, a changed library or an unavailable file can stop a pack after some charges. Waiting for server capacity and restarting preserve each remaining episode’s price ceiling. A potential repeat purchase or higher price goes to the [approval queue](#approval-queue), including for standard packs. Completed episodes stay staged. Removing a job with data deletes its staged episodes.
 
 With `FFPROBE_PATH` configured, the adapter checks each episode before requesting another one. If the probe fails, retrying checks the staged file again without a new purchase. Fix a temporary probe problem before retrying. For a corrupt file, review the charges and remove the failed job before selecting a different release.
 
@@ -380,7 +380,7 @@ Set `ARCHIVE_EXTRACTION_ENABLED: "true"` and recreate the adapter. The default i
 - **Multipart releases** can use `.part01.rar`, `.part02.rar` or the older `.rar`, `.r00` convention. Byte-split ZIP, 7z and media files can use numbered suffixes such as `.zip.001`, `.7z.001` or `.mkv.001`. Multi-disk ZIP sets are unsupported. A matching `.z01` or later disk in the same results hides the final `.zip` on that host.
 - **Completeness is inferred.** TwojLimit does not provide a part count in search results. The adapter groups up to 32 volumes from the same host and search response. The base name must match exactly, numbering must be consecutive, and the last volume must be smaller than the preceding equal-size volumes. This can hide valid sets. A standalone `.rar` can still turn out to be the first part of an incomplete set. Numbered raw media has no archive checksum.
 
-One result represents one job. The queue reports combined transfer size and progress. Parts download in order, without switching hosts. Before the first transfer the adapter checks later parts for availability, reusable server copies and costs that would exceed the entire daily limit. Each part still needs its own TwojLimit check and may incur a separate charge. A later failure does not refund earlier charges. Daily limits can pause the set between parts. A retry reuses verified volumes. A failed transfer can leave a full-length partial file. Retrying that volume requires a fresh response and may cost transfer.
+One result represents one job. The queue reports combined transfer size and progress. Parts download in order, without switching hosts. Before the first transfer the adapter checks later parts for availability, reusable server copies and costs that would exceed the entire daily limit. Each part still needs its own TwojLimit check and may incur a separate charge. A later failure does not refund earlier charges. Daily limits can pause the set between parts. A retry reuses verified volumes. A failed transfer can leave a full-length partial file. Retrying that volume requires a fresh response. A possible repeat charge or price increase requires approval.
 
 The adapter checks episode numbers in member filenames and archive folders, including forms like `S01.E02`. For movies, it checks the inner filename against the release or library when it includes a year. A conflict stops publication. A neutral name such as `video.mkv` inherits the outer release name. These checks cannot identify the contents of a mislabeled video.
 
@@ -411,7 +411,7 @@ Daily limits are optional. `DAILY_TRANSFER_LIMIT_GIB` uses quoted charges and Wa
 - If a file exceeds the entire daily limit, would use the reserve, or cannot be priced reliably, it stays paused. Check the queue message or logs, fix the cause and [retry manually](#troubleshooting).
 - With either GiB setting enabled, the adapter records each quote in the state database before requesting a download. The daily total survives restarts and job deletion. Spending outside this adapter or while both GiB settings were off is excluded.
 - An interrupted or unsuccessful request may already have consumed transfer. Its quote still counts. Check your TwojLimit account before retrying. A new download request gets a fresh quote. Retrying the same direct link uses the original reservation.
-- Restart recovery works even with limits off. The adapter records each direct request just before sending it. An interruption before that point returns the job to the queue. After that point, the job stays paused for review. Check your account before retrying. A server job can resume polling without requesting another charge.
+- Restart recovery works even with limits off. The adapter records each direct request just before sending it. An interruption before that point returns the job to the queue. If another request could cost transfer, the job stays paused for [approval](#approval-queue). A server job can resume polling without requesting another charge.
 - With a daily limit, the adapter waits out the final 30 seconds before the reset so the download request has time to connect. Waiting jobs retry automatically after midnight with a fresh quote.
 
 #### Reconciling the balance
@@ -430,9 +430,17 @@ docker compose run --rm --no-deps twojlimitarr --reconcile-balance 91 &&
 
 The command requires exclusive access to the existing state database and a matching fresh reading from TwojLimit. A match confirms only the amount. It cannot prove settlement. Success resets the estimate and clears pending confirmations without erasing spending history. Only normal service startup recovers interrupted downloads. [Retry affected jobs manually](#troubleshooting) after startup.
 
+### Safer retries
+
+First grabs follow the usual download and title review settings. All download types keep per-file prices across pauses, budget waits and restarts. A lower price or a free copy still counts if a later part fails its check. A failed or cancelled preview that finds a lower price invalidates the previous approval revision. Preview again before deciding. A higher price, including a change from free server reuse to a paid transfer, requires a fresh preview and approval. A cheaper episode cannot offset a more expensive one.
+
+- **Resume** after a preflight failure, to poll a submitted server job, or to validate or extract files already saved and synced. Network retries within one transfer share the same direct link. A restart loses that link.
+- **Check the approval queue** when a direct request might have been charged, even at the same price and even with spending limits off. Check the provider account first. Approval covers one further submission for the affected file within the reviewed ceilings. A new interruption can require another decision. The reserve and daily limits still apply.
+- **Deleting a job** preserves unresolved purchases, free-copy ceilings and conflicts between server copies. If a lookup is still finishing, wait for it to release the file before grabbing again. On a new grab the adapter compares the filename, byte size and source URL, including known grouped mirrors. It ignores case in the scheme and hostname and treats default ports as equivalent. Paths, escaping and query strings must match exactly. A different release or a changed link outside that group may be unrecognizable. Records use file fingerprints and costs, without signed download links. They survive history cleanup and clear when the owning job completes.
+
 ### Approval queue
 
-Use the admin key in the `X-Api-Key` header. The queue lists TVmaze episodes and standard packs that need review, episode numbering corrections and season variants. Ordinary pauses, budget waits and account settlement stay separate.
+Use the admin key in the `X-Api-Key` header. The queue lists [transfer retries](#safer-retries), TVmaze episodes and standard packs that need review, episode numbering corrections and season variants. Ordinary pauses, budget waits and account settlement stay separate.
 
 ```sh
 base=http://127.0.0.1:8486/api/v1/approvals
@@ -441,8 +449,9 @@ curl -fsS -H "X-Api-Key: $ADAPTER_API_KEY" "$base?offset=0&limit=50"
 
 `GET` reads local state only. The response includes `approvals`, `total`, `offset` and the snapshot time `as_of`. The default limit is 50 and the maximum is 100. Inspect one entry before acting.
 
-- Compare each original `filename` with `import_filename`, episode number and Sonarr episode ID when known. Check the TVmaze title or corrected number against Sonarr. Reviewed packs retain the ordered Sonarr IDs across previews and restarts. For variants, the season listing and filename parser must agree. A changed mapping blocks further purchases and publication. Restore the original mapping to finish staged files.
-- `max_transfer_bytes` is the maximum remaining cost. The adapter quotes each file at grab time. Repeating an identical grab returns the existing job without refreshing its price. Use `preview` to request new quotes. A zero ceiling prevents a paid fallback if a reusable copy disappears. A missing quote appears as `null` and blocks approval.
+- Compare each original `filename` with `import_filename`, episode number and Sonarr episode ID when known. Check the TVmaze title or corrected number against Sonarr. Standard season packs and variants retain the ordered Sonarr IDs across previews and restarts. For variants, the season listing and filename parser must agree. A changed mapping blocks further purchases and publication. Restore the original mapping to finish staged files.
+- For a transfer retry, `reason` is `transfer_retry` or the original title review type. Inspect `retry_reason`, the one-based `retry_part` and `completed_parts`. Compare each file’s `previous_transfer_bytes` when known with its previewed `max_transfer_bytes`. A previous request marked `accepted` or `uncertain` in `prior_attempt` does not prove a deduction.
+- `max_transfer_bytes` is the maximum remaining cost. Title reviews get prices at grab time. Other jobs record prices before submission. For `price_changed`, the displayed ceiling is the old limit until a successful preview. Check `can_approve` before deciding. Repeating an identical grab returns the existing job without refreshing its price. Use `preview` to request new quotes. A zero ceiling prevents a paid fallback if a reusable copy disappears. A missing quote appears as `null` and blocks approval.
 - `projected_balance_bytes` and `projected_headroom_bytes` show the local balance and room above the reserve and rounding margin after this job alone, floored at zero. Both are null without a usable reserve estimate. See the [transfer API](#transfer-api) for reporting and settlement. Approval does not reserve funds. The worker checks current prices, library eligibility and limits before spending.
 - When `prior_charge_possible` is true, check TwojLimit before authorizing another attempt. A failed or interrupted direct request can cost transfer twice. A bound server job resumes polling. A file saved after a clean end of transfer and disk sync can be validated again locally. An unverified `.part` file at full size requires a fresh download. If an older installation already renamed a file without recording verification, inspect it manually before removing the job.
 
@@ -456,7 +465,7 @@ curl -fsS -H "X-Api-Key: $ADAPTER_API_KEY" --json '{"review_revision":<revision>
 | --- | --- |
 | `preview` | Refresh remaining quotes and recheck the match without purchasing. Inspect the updated `approval` and its new revision before deciding. |
 | `approve` | Queue this revision once, subject to all per-file ceilings. Higher prices stop the job. Use preview to consider a changed price. |
-| `reject` | Archive an untouched job and release its claim. A new grab starts a new review. Prior attempts or staged files block rejection. |
+| `reject` | Archive an untouched job and release its claim. After a copy conflict, a new grab may reuse a unique finished copy. Paying requires a new preview and approval. Prior attempts or staged files block rejection. |
 
 HTTP 409 means the decision is stale or unavailable. Read the queue again. Conflicting server copies invalidate the quote. An empty listing after a restart cannot authorize a new purchase for an affected file. Check the account and preview again once a unique finished copy is available for each affected file. A normal resume, retry or download key cannot approve a job. The SAB queue still accepts an admin POST with `mode=queue&name=approve&value=<job-id>&review_revision=<revision>`. To abandon a pending review with prior activity, verify the charges and staged files first. An explicit admin POST with `name=delete` and the same revision fields removes the job. Omit `del_files` to keep files.
 
@@ -528,7 +537,7 @@ Each login alert starts a 15-minute cooldown. Calls during that cooldown stay qu
 
 With a threshold set, the adapter checks the standard TwojLimit balance at startup, every 30 minutes and after submitting a download request, even if its outcome is uncertain. These account checks can trigger a login. The adapter also uses valid readings from [reserve checks](#transfer-limits), including checks that block a download. The threshold leaves spending limits unchanged.
 
-Delivery is best effort. The receiver has five seconds to return HTTP 2xx. The adapter logs failures and drops new events if its 32-slot queue fills. Queued events are lost on shutdown. The adapter marks newly interrupted direct downloads for one alert on the next startup with the current webhook settings. Earlier failures are not replayed. A failed manual retry generates a new event. A failed low-balance notification can be sent again on the next low reading.
+Delivery is best effort. The receiver has five seconds to return HTTP 2xx. The adapter logs failures and drops new events if its 32-slot queue fills. Queued events are lost on shutdown. On startup the adapter reports newly interrupted direct downloads once and sends `approval.required` when a decision is needed. Earlier failures are not replayed. A failed manual retry generates a new event. A failed low-balance notification can be sent again on the next low reading.
 
 ### Transfer and privacy settings
 
@@ -619,7 +628,7 @@ Start with `docker compose logs twojlimitarr` (or `docker logs twojlimitarr` for
 | Download shows as paused | Check the log for the job ID and reason. A [daily budget wait](#transfer-limits) retries at midnight in Warsaw. A pending balance increase is checked again after 30 seconds. Check the [approval queue](#approval-queue) for pending decisions. For other pauses, fix the cause and retry with the command below. |
 | Import fails | Same downloads folder in both containers, same user, or a Remote Path Mapping. |
 
-To retry a failed download that is still in the queue:
+For a failed download without a pending [approval](#approval-queue), request a retry with the following command.
 
 ```sh
 curl -H "X-Api-Key: $ADAPTER_API_KEY" 'http://127.0.0.1:8486/api?mode=queue&name=resume&value=<job-id>'
@@ -635,7 +644,7 @@ SQLite may need temporary files during a migration. If you use an older Compose 
 
 If startup fails with `disk I/O error (6410)`, check that `/tmp` is writable. The example allows up to 64 MiB. Increase it if your database needs more space.
 
-Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.22.0`, then run:
+Set `image:` to the desired version, such as `ghcr.io/cojoj/twojlimitarr:0.23.0`, then run:
 
 ```sh
 docker compose pull
@@ -643,6 +652,8 @@ docker compose up -d --wait
 ```
 
 `latest` follows tested releases. The `main` tag only updates during private development. To follow releases automatically, use `:latest` and configure your container manager to pull and recreate the container when the image changes.
+
+Version 0.23.0 upgrades state to schema 11. Back up the database before startup. Check [approvals](#approval-queue) for unfinished purchases after the upgrade. A legacy retry without a known price or ordered Sonarr episode IDs needs a preview. Schema 10 recorded attempts per job. Earlier parts may have used free server copies, so even a job waiting for the daily reset can require review before a paid retry. Existing title approvals with newly discovered charge history require a fresh preview and decision. Previously purged history cannot be reconstructed. Restore the matching state backup and image to roll back.
 
 Version 0.22.0 upgrades state to schema 10 at startup. Existing variant reviews keep their revisions and ceilings. Unfinished TVmaze jobs requiring review and episode corrections from earlier versions pause for preview and approval. Replace TVmaze resume and unversioned correction commands with [revisioned approvals](#approval-queue). Restore the matching state backup to roll back.
 

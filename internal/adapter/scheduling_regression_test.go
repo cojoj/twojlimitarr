@@ -220,12 +220,10 @@ func TestSchedulerSeasonPrice(t *testing.T) {
 					t.Fatal(err)
 				}
 
-				if spent != 100 || j.Volume != 1 || j.Status != "Failed" || !strings.Contains(j.Error, "price changed") || pr.bought.Load() != 0 {
+				if spent != 100 || j.Volume != 1 || j.Status != "Failed" || !j.needsApproval() || j.Error != errReviewPrice.Error() || pr.bought.Load() != 0 {
 					t.Fatal("accepted a price increase", j.Status, j.Error, spent)
 				}
-				if err := q.Action(id, "retry", false); err != nil {
-					t.Fatal(err)
-				}
+				approveRetry(t, a, id)
 				advanceScheduler(3)
 				if j := job(t, a, id); j.Status != "Completed" || pr.bought.Load() != 1 || p.resolves.Load() != 2 {
 					t.Fatal("manual retry did not refresh only outstanding episodes", j.Status, j.Error)
@@ -465,8 +463,15 @@ func TestSchedulerAmbiguousPollStopsPurchase(t *testing.T) {
 				}
 				advanceScheduler(15)
 				checkUnbilledFailure(t, a, p, id, "ambiguous")
-				if len(q.Webhooks.events) != 1 || (<-q.Webhooks.events).JobID != id {
-					t.Error("expected one failure notification")
+				if len(q.Webhooks.events) != 2 {
+					t.Fatal("expected approval and failure notifications")
+				}
+				review, failure := <-q.Webhooks.events, <-q.Webhooks.events
+				if review.JobID != id || review.Event != "approval.required" || failure.JobID != id || failure.Event != "download.failed" {
+					t.Error(review, failure)
+				}
+				if r := pendingReviews(t, a, 1)[0]; r.CanApprove || r.RetryReason != "copy_conflict" || a.Queue.Action(id, "retry", false) == nil {
+					t.Error("unresolved server conflict", r)
 				}
 			})
 		})
