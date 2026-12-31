@@ -40,11 +40,11 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - run: python3 .github/check-docs.py
       - name: Configure the documented installation with synthetic credentials
         shell: bash
         run: |
           set -euo pipefail
-          awk '/^```yaml$/ && !seen { block = 1; seen = 1; next } /^```$/ { block = 0 } block' README.md | diff - compose.yaml
           root="$RUNNER_TEMP/twojlimitarr-install-test"
           mkdir -p "$root/state" "$root/downloads"
           cp compose.yaml "$root/"

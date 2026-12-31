@@ -283,3 +283,25 @@ func TestEpisodeClaimLateNativeAlias(t *testing.T) {
 		t.Fatal(job(t, a, managed))
 	}
 }
+
+func TestMissingSourceBlocksAdmissionUntilJobRemoved(t *testing.T) {
+	a, _, _ := fixture(t)
+	id := addJob(t, a)
+	first := job(t, a, id)
+	next, err := a.Store.SaveSource(Source{Filename: "another.zip", Size: 1024, URL: "https://files.example.test/other"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Store.db.Exec("DELETE FROM sources WHERE id=?", first.SourceID); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := a.Store.Add(next, false, "other"); err == nil || got != "" {
+		t.Fatal("admitted a job without being able to check for overlap")
+	}
+	if err := a.Queue.Action(id, "delete", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Store.Add(next, false, "other"); err != nil {
+		t.Fatal(err)
+	}
+}

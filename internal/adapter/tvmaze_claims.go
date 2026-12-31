@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-var errMazeClaim = errors.New("TVmaze title requires an unambiguous Sonarr search by TVDB ID")
+const errMazeClaim clientError = "TVmaze title requires an unambiguous Sonarr search by TVDB ID"
 
 // Record evidence even when the provider has no files. These claims can veto
 // a purchase, but only a fresh lookup against Sonarr can authorize one.
@@ -133,14 +133,11 @@ func (s *Store) retainMazeTitles(cutoff time.Time) error {
 	if err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM tvmaze_titles WHERE seen<?)", cutoff.Unix()).Scan(&expired); err != nil || !expired {
 		return err
 	}
-	jobs, err := s.Jobs()
+	jobs, err := s.unarchivedJobs()
 	if err != nil {
 		return err
 	}
 	for _, job := range jobs {
-		if job.Archived {
-			continue
-		}
 		src, err := s.claimedSource(job)
 		if err != nil {
 			return err

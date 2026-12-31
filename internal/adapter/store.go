@@ -20,6 +20,12 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+const (
+	errInvalidJobID     clientError = "invalid job identifier"
+	errInvalidReleaseID clientError = "invalid release identifier"
+	errUnknownRelease   clientError = "release is unknown; search again"
+)
+
 type Store struct {
 	db         *sql.DB
 	signingKey []byte
@@ -192,11 +198,11 @@ func (s *Store) Source(id string) (Source, error) {
 	var v Source
 	var b []byte
 	if !sourceIDPattern.MatchString(id) {
-		return v, errors.New("invalid release identifier")
+		return v, errInvalidReleaseID
 	}
 	e := s.db.QueryRow("SELECT data FROM sources WHERE id=?", id).Scan(&b)
 	if e != nil {
-		return v, errors.New("release is unknown; search again")
+		return v, errUnknownRelease
 	}
 	e = json.Unmarshal(b, &v)
 	return v, e
@@ -205,16 +211,36 @@ func (s *Store) Job(id string) (Job, error) {
 	var j Job
 	var b []byte
 	if !jobIDPattern.MatchString(id) {
-		return j, errors.New("invalid job identifier")
+		return j, errInvalidJobID
 	}
 	if e := s.db.QueryRow("SELECT data FROM jobs WHERE id=?", id).Scan(&b); e != nil {
-		return j, errors.New("unknown job")
+		return j, clientError("unknown job")
 	}
 	e := json.Unmarshal(b, &j)
 	return j, e
 }
+
 func (s *Store) Jobs() ([]Job, error) {
-	rows, e := s.db.Query("SELECT data FROM jobs ORDER BY rowid")
+	return s.readJobs("SELECT data FROM jobs ORDER BY rowid")
+}
+
+// Completed jobs still claim their library entries until removed after import.
+func (s *Store) unarchivedJobs() ([]Job, error) {
+	return s.readJobs("SELECT data FROM jobs WHERE archived=0 ORDER BY rowid")
+}
+
+func (s *Store) queueJobs() ([]Job, error) {
+	return s.readJobs("SELECT data FROM jobs WHERE archived=0 AND status!='Completed' ORDER BY rowid")
+}
+
+func (s *Store) historyJobs() ([]Job, error) {
+	return s.readJobs(`SELECT data FROM jobs
+		WHERE (archived=0 AND status='Completed') OR (archived=1 AND status='Failed')
+		ORDER BY rowid`)
+}
+
+func (s *Store) readJobs(query string) ([]Job, error) {
+	rows, e := s.db.Query(query)
 	if e != nil {
 		return nil, e
 	}
@@ -280,7 +306,7 @@ func (s *Store) add(v Source, paused bool, category string, limit int64, index t
 		cat = categoryDirectory(v.CategoryID())
 	}
 	if !validDownloadCategory(cat) {
-		return "", errors.New("unsupported download category")
+		return "", errDownloadCategory
 	}
 	unavailable, err := s.unavailableFiles(recoveryTime)
 	if err != nil {
@@ -293,88 +319,23 @@ func (s *Store) add(v Source, paused bool, category string, limit int64, index t
 	if recoveryTime != 0 {
 		recoveryID = v.recoveryID(category)
 	}
-	jobs, err := s.Jobs()
+	existing, active, err := s.findDuplicate(v, index, cat, recoveryID, recoveryTime != 0, claimErr)
 	if err != nil {
 		return "", err
 	}
-	var active int64
-	key := v.claimKey()
-	for _, job := range jobs {
-		if !job.Archived && job.Status != "Completed" {
-			active++
-		}
-		if job.Archived {
-			continue
-		}
-		previous, err := s.claimedSource(job)
-		if err != nil {
-			return "", err
-		}
-		if index.seasonOverlap(previous, v) {
-			if previous.SeasonPack && v.SeasonPack && previous.SeriesID == v.SeriesID &&
-				previous.TVDB == v.TVDB && slices.Equal(previous.Parts, v.Parts) {
-				if !previous.sameMazeClaim(v) || (previous.Variant != nil || v.Variant != nil) && previous.ID != v.ID ||
-					(job.ReviewKind == reviewMaze || job.ReviewEpisodes != nil) && !slices.Equal(job.ReviewEpisodes, v.reviewEpisodes) {
-					return "", errGrabConflict
-				}
-				if err := rememberTitles(s.db, &job, v.SeasonTitles); err != nil {
-					return "", err
-				}
-				return job.ID, nil
-			}
-			return "", errSeasonOverlap
-		}
-		// A prior download for the same title cannot stand in for the
-		// replacement that Arr selected, even if it is still in history.
-		shared := previous.sharesFile(v)
-		sameKey := previous.claimKey() == key
-		overlap := index.episodeOverlap(previous, v)
-		if (previous.reviewKind() != "" || v.reviewKind() != "") && previous.ID != v.ID && (shared || sameKey || overlap) {
-			return "", errGrabConflict
-		}
-		if sameKey && previous.SonarrEpisodeID > 0 && v.SonarrEpisodeID > 0 && previous.SonarrEpisodeID != v.SonarrEpisodeID {
-			return "", errGrabConflict
-		}
-		if (shared || sameKey || overlap) && (!previous.sameMazeClaim(v) || previous.VerifiedEpisode != v.VerifiedEpisode) {
-			return "", errGrabConflict
-		}
-		if (v.isUpgrade() || previous.isUpgrade()) && (shared || sameKey || overlap) {
-			if previous.Upgrade != v.Upgrade || previous.releaseKey() != v.releaseKey() || job.DownloadCategory() != cat {
-				return "", errUpgradeConflict
+	if existing.ID != "" {
+		if v.SeasonPack {
+			if err := rememberTitles(s.db, &existing, v.SeasonTitles); err != nil {
+				return "", err
 			}
 		}
-		// An old local key or a generic job blocks another purchase but
-		// cannot stand in for the new Sonarr grab.
-		reuseManaged := shared && v.SeriesID == 0 && previous.SeriesID > 0
-		if overlap && !reuseManaged && (!sameKey || previous.SeriesID != v.SeriesID) {
-			return "", errGrabConflict
-		}
-		if shared && previous.TVDB > 0 && v.TVDB > 0 && previous.TVDB != v.TVDB {
-			return "", errGrabConflict
-		}
-		// Arr attributes a failure to the release it grabbed under this ID.
-		// A second release or a wildcard grab must not inherit that failure.
-		if recoveryTime != 0 && (shared || sameKey) && job.RecoverySourceID != recoveryID {
-			return "", errGrabConflict
-		}
-		if shared || sameKey {
-			if claimErr != nil {
-				return "", claimErr
-			}
-			if previous.SeasonPack || v.SeasonPack {
-				return "", errSeasonOverlap
-			}
-			if shared && !slices.Equal(previous.Parts, v.Parts) {
-				return "", errors.New("archive volumes overlap another download")
-			}
-			return job.ID, nil
-		}
+		return existing.ID, nil
 	}
 	if claimErr != nil {
 		return "", claimErr
 	}
 	if limit > 0 && active >= limit {
-		return "", errors.New("queue limit reached")
+		return "", clientError("queue limit reached")
 	}
 	if v.reviewKind() != "" && v.transferCosts == nil {
 		return "", errQuoteRequired
@@ -383,6 +344,7 @@ func (s *Store) add(v Source, paused bool, category string, limit int64, index t
 	if _, err = s.Source(v.ID); err != nil {
 		return "", err
 	}
+	key := v.claimKey()
 	b := make([]byte, 16)
 	if _, e := rand.Read(b); e != nil {
 		return "", e
@@ -434,6 +396,116 @@ func (s *Store) add(v Source, paused bool, category string, limit int64, index t
 	return id, nil
 }
 
+// Include completed jobs awaiting import. The left join makes missing sources
+// visible so admission stops if an existing claim cannot be checked.
+const activeClaims = `SELECT sources.data, jobs.data FROM jobs
+ LEFT JOIN sources ON sources.id=json_extract(CAST(jobs.data AS TEXT),'$.SourceID')
+ WHERE jobs.archived=0`
+
+func scanClaim(rows *sql.Rows) (Job, Source, error) {
+	var data, jobData []byte
+	var src Source
+	var job Job
+	if err := rows.Scan(&data, &jobData); err != nil {
+		return job, src, err
+	}
+	if err := json.Unmarshal(jobData, &job); err != nil {
+		return job, src, err
+	}
+	if !sourceIDPattern.MatchString(job.SourceID) {
+		return job, src, errInvalidReleaseID
+	}
+	if data == nil {
+		return job, src, errUnknownRelease
+	}
+	if err := json.Unmarshal(data, &src); err != nil {
+		return job, src, err
+	}
+	if len(job.SeasonTitles) > 0 {
+		src.SeasonTitles = job.SeasonTitles
+	}
+	return job, src, nil
+}
+
+// Called under the store lock. Close the read cursor before updating aliases
+// or inserting a job because the store uses one SQLite connection.
+func (s *Store) findDuplicate(v Source, index tvIndex, cat, recoveryID string, recovery bool, claimErr error) (Job, int64, error) {
+	rows, err := s.db.Query(activeClaims + " ORDER BY jobs.rowid")
+	if err != nil {
+		return Job{}, 0, err
+	}
+	defer rows.Close()
+	var active int64
+	key := v.claimKey()
+	for rows.Next() {
+		job, previous, err := scanClaim(rows)
+		if err != nil {
+			return Job{}, 0, err
+		}
+		if job.Status != "Completed" {
+			active++
+		}
+		if index.seasonOverlap(previous, v) {
+			if previous.SeasonPack && v.SeasonPack && previous.SeriesID == v.SeriesID &&
+				previous.TVDB == v.TVDB && slices.Equal(previous.Parts, v.Parts) {
+				if !previous.sameMazeClaim(v) || (previous.Variant != nil || v.Variant != nil) && previous.ID != v.ID ||
+					(job.ReviewKind == reviewMaze || job.ReviewEpisodes != nil) && !slices.Equal(job.ReviewEpisodes, v.reviewEpisodes) {
+					return Job{}, 0, errGrabConflict
+				}
+				return job, active, nil
+			}
+			return Job{}, 0, errSeasonOverlap
+		}
+		// A prior download for the same title cannot stand in for the
+		// replacement that Arr selected, even if it is still in history.
+		shared := previous.sharesFile(v)
+		sameKey := previous.claimKey() == key
+		overlap := index.episodeOverlap(previous, v)
+		if !shared && !sameKey && !overlap {
+			continue
+		}
+		if (previous.reviewKind() != "" || v.reviewKind() != "") && previous.ID != v.ID {
+			return Job{}, 0, errGrabConflict
+		}
+		if sameKey && previous.SonarrEpisodeID > 0 && v.SonarrEpisodeID > 0 && previous.SonarrEpisodeID != v.SonarrEpisodeID {
+			return Job{}, 0, errGrabConflict
+		}
+		if !previous.sameMazeClaim(v) || previous.VerifiedEpisode != v.VerifiedEpisode {
+			return Job{}, 0, errGrabConflict
+		}
+		if v.isUpgrade() || previous.isUpgrade() {
+			if previous.Upgrade != v.Upgrade || previous.releaseKey() != v.releaseKey() || job.DownloadCategory() != cat {
+				return Job{}, 0, errUpgradeConflict
+			}
+		}
+		// An old local key or a generic job blocks another purchase but
+		// cannot stand in for the new Sonarr grab.
+		reuseManaged := shared && v.SeriesID == 0 && previous.SeriesID > 0
+		if overlap && !reuseManaged && (!sameKey || previous.SeriesID != v.SeriesID) {
+			return Job{}, 0, errGrabConflict
+		}
+		if shared && previous.TVDB > 0 && v.TVDB > 0 && previous.TVDB != v.TVDB {
+			return Job{}, 0, errGrabConflict
+		}
+		// Arr attributes a failure to the release it grabbed under this ID.
+		// A second release or a wildcard grab must not inherit that failure.
+		if recovery && job.RecoverySourceID != recoveryID {
+			return Job{}, 0, errGrabConflict
+		}
+		if claimErr != nil {
+			return Job{}, 0, claimErr
+		}
+		if previous.SeasonPack || v.SeasonPack {
+			return Job{}, 0, errSeasonOverlap
+		}
+		if shared && !slices.Equal(previous.Parts, v.Parts) {
+			return Job{}, 0, clientError("archive volumes overlap another download")
+		}
+		return job, active, nil
+	}
+	return Job{}, active, rows.Err()
+}
+
 func (s *Store) hasTVClaims(ctx context.Context, includeSingles bool) (bool, error) {
 	var active bool
 	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM jobs WHERE archived=0 AND
@@ -473,22 +545,15 @@ func (s *Store) checkTVClaimLocked(j *Job, src Source, index tvIndex) error {
 	}
 	// Check completed jobs awaiting import too. Read the active sources in
 	// one query so the reservation never needs a database round trip per job.
-	rows, err := s.db.Query(`SELECT sources.data, jobs.data FROM jobs
- LEFT JOIN sources ON sources.id=json_extract(CAST(jobs.data AS TEXT),'$.SourceID')
- WHERE jobs.archived=0 AND jobs.id<>? AND jobs.episode_key NOT LIKE 'movie:%'`, j.ID)
+	rows, err := s.db.Query(activeClaims+` AND jobs.id<>? AND jobs.episode_key NOT LIKE 'movie:%'`, j.ID)
 	if err != nil {
 		return errSonarrCheck
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var data, jobData []byte
-		var other Source
-		var job Job
-		if rows.Scan(&data, &jobData) != nil || json.Unmarshal(data, &other) != nil || json.Unmarshal(jobData, &job) != nil {
+		_, other, err := scanClaim(rows)
+		if err != nil {
 			return errSonarrCheck
-		}
-		if len(job.SeasonTitles) > 0 {
-			other.SeasonTitles = job.SeasonTitles
 		}
 		if index.seasonOverlap(src, other) {
 			return errSeasonOverlap
@@ -553,12 +618,9 @@ func (p pendingJobs) covers(src Source) bool {
 }
 
 func (s *Store) Pending() (pendingJobs, error) {
-	jobs, e := s.Jobs()
+	jobs, e := s.unarchivedJobs()
 	out := pendingJobs{keys: make(map[string]bool)}
 	for _, j := range jobs {
-		if j.Archived {
-			continue
-		}
 		// Older single jobs use Sonarr's local ID in the stored key.
 		if j.EpisodeKey != "" && j.EpisodeKey[0] >= '0' && j.EpisodeKey[0] <= '9' {
 			src, err := s.Source(j.SourceID)

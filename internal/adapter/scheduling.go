@@ -219,7 +219,7 @@ func (q *Queue) releaseSpace(id string) {
 func (q *Queue) restoreSpace() bool {
 	q.actionMu.Lock()
 	defer q.actionMu.Unlock()
-	jobs, err := q.store.Jobs()
+	jobs, err := q.store.queueJobs()
 	if err != nil {
 		return false
 	}

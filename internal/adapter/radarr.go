@@ -9,8 +9,8 @@ import (
 	"time"
 )
 
-var errRadarrCheck = errors.New("Radarr eligibility check failed")
-var errMovieUnavailable = errors.New("movie is unmonitored or already exists in Radarr")
+const errRadarrCheck clientError = "Radarr eligibility check failed"
+const errMovieUnavailable clientError = "movie is unmonitored or already exists in Radarr"
 
 type Radarr struct {
 	base, key string

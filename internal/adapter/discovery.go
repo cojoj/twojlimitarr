@@ -45,39 +45,65 @@ type Discovery struct {
 func NewDiscovery(a *App, since time.Time) *Discovery {
 	return &Discovery{app: a, since: since, started: time.Now()}
 }
-func (d *Discovery) Refresh(ctx context.Context, now time.Time) (err error) {
+
+// Each refresh builds a private snapshot. A partial catalog outage can still
+// publish the healthy library, while a failed search invalidates the feed.
+type discoveryBatch struct {
+	history    func() (*releaseHistory, error)
+	candidates []Candidate
+	index      tvIndex
+	profiles   qualityProfiles
+	eligible   map[string]Candidate
+	movieCount int
+	warning    error
+}
+
+func (d *Discovery) Refresh(ctx context.Context, now time.Time) error {
 	d.refreshMu.Lock()
 	defer d.refreshMu.Unlock()
-	updated := false
-	defer func() {
-		if err != nil && !updated {
-			d.mu.Lock()
-			d.ready = false
-			d.lastError = err.Error()
-			d.mu.Unlock()
-		}
-	}()
-	var catalogErr error
-	var candidates []Candidate
-	var index tvIndex
+
+	batch := discoveryBatch{history: sync.OnceValues(d.history)}
+	err := d.loadCatalogs(ctx, now, &batch)
+	if err == nil {
+		err = d.refreshCandidates(ctx, now, &batch)
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.ready = err == nil
+	if err != nil {
+		d.lastError = err.Error()
+		return err
+	}
+	d.tv = batch.index
+	d.eligible = batch.eligible
+	d.movieCount = batch.movieCount
+	d.lastSuccess = now
+	d.lastError = ""
+	if batch.warning != nil {
+		d.lastError = batch.warning.Error()
+	}
+	return batch.warning
+}
+
+func (d *Discovery) loadCatalogs(ctx context.Context, now time.Time, b *discoveryBatch) error {
 	healthy := false
-	var tvProfiles qualityProfiles
 	if d.app.Catalog != nil {
 		if d.app.Config.SonarrUpgrades {
 			var e error
-			tvProfiles, e = d.app.Catalog.QualityProfiles(ctx)
+			b.profiles, e = d.app.Catalog.QualityProfiles(ctx)
 			if e != nil {
-				tvProfiles = nil
-				catalogErr = &discoveryError{stage: "sonarr quality profiles", cause: e}
+				b.profiles = nil
+				b.warning = &discoveryError{stage: "sonarr quality profiles", cause: e}
 			}
 		}
-		episodes, shows, e := d.app.Catalog.Candidates(ctx, d.since, now, tvProfiles)
+		episodes, shows, e := d.app.Catalog.Candidates(ctx, d.since, now, b.profiles)
 		if e != nil {
-			catalogErr = &discoveryError{stage: "sonarr catalog", cause: e}
+			b.warning = &discoveryError{stage: "sonarr catalog", cause: e}
 		} else {
 			healthy = true
-			index = indexTV(shows, d.app.tvTitles)
-			candidates = append(candidates, episodes...)
+			b.index = indexTV(shows, d.app.tvTitles)
+			b.candidates = append(b.candidates, episodes...)
 		}
 	}
 	if d.app.radarr != nil {
@@ -86,20 +112,75 @@ func (d *Discovery) Refresh(ctx context.Context, now time.Time) (err error) {
 			var e error
 			movieProfiles, e = loadProfiles(ctx, d.app.radarr)
 			if e != nil {
-				catalogErr = errors.Join(catalogErr, &discoveryError{stage: "radarr quality profiles", cause: e})
+				b.warning = errors.Join(b.warning, &discoveryError{stage: "radarr quality profiles", cause: e})
 			}
 		}
 		movies, e := d.app.radarr.candidates(ctx, d.since, now, movieProfiles)
 		if e != nil {
-			catalogErr = errors.Join(catalogErr, &discoveryError{stage: "radarr catalog", cause: e})
+			b.warning = errors.Join(b.warning, &discoveryError{stage: "radarr catalog", cause: e})
 		} else {
 			healthy = true
-			candidates = append(candidates, movies...)
+			b.candidates = append(b.candidates, movies...)
 		}
 	}
-	if !healthy && catalogErr != nil {
-		return &catalogOutage{catalogErr}
+	if !healthy && b.warning != nil {
+		return &catalogOutage{b.warning}
 	}
+	return nil
+}
+
+// Sort references instead of moving entire sources and formatting their keys
+// on every comparison. Titles checked least recently get the next search slots.
+type scheduledCandidate struct {
+	*Candidate
+	key     string
+	checked time.Time
+}
+
+func scheduleCandidates(candidates []Candidate, checked map[string]time.Time) []scheduledCandidate {
+	order := make([]scheduledCandidate, len(candidates))
+	for i := range candidates {
+		key := candidates[i].Key()
+		order[i] = scheduledCandidate{&candidates[i], key, checked[key]}
+	}
+	sort.Slice(order, func(i, j int) bool {
+		if order[i].checked.Equal(order[j].checked) {
+			return order[i].key < order[j].key
+		}
+		return order[i].checked.Before(order[j].checked)
+	})
+	return order
+}
+
+// Load at most one snapshot of old releases per refresh, and only if needed.
+type releaseHistory struct {
+	rows      []Source
+	upgrades  map[string]bool
+	firstSeen map[releaseKey]time.Time
+}
+
+func (d *Discovery) history() (*releaseHistory, error) {
+	rows, err := d.app.Store.Releases()
+	if err != nil {
+		return nil, &discoveryError{stage: "state releases", cause: err}
+	}
+	h := &releaseHistory{rows: rows, upgrades: make(map[string]bool)}
+	if d.app.Config.HostFallbackEnabled {
+		h.firstSeen = make(map[releaseKey]time.Time)
+	}
+	for _, src := range rows {
+		if src.SeriesID > 0 && src.isUpgrade() {
+			h.upgrades[src.Key()] = true
+		}
+		if h.firstSeen != nil {
+			// Releases are newest first. Keep the oldest date across mirrors.
+			h.firstSeen[src.releaseKey()] = src.Published
+		}
+	}
+	return h, nil
+}
+
+func (d *Discovery) refreshCandidates(ctx context.Context, now time.Time, b *discoveryBatch) error {
 	checked, err := d.app.Store.Checks()
 	if err != nil {
 		return &discoveryError{stage: "state checks", cause: err}
@@ -108,55 +189,33 @@ func (d *Discovery) Refresh(ctx context.Context, now time.Time) (err error) {
 	if err != nil {
 		return &discoveryError{stage: "state pending jobs", cause: err}
 	}
-	sort.Slice(candidates, func(i, j int) bool {
-		a, b := checked[candidates[i].Key()], checked[candidates[j].Key()]
-		if a.Equal(b) {
-			return candidates[i].Key() < candidates[j].Key()
-		}
-		return a.Before(b)
-	})
-	eligible := map[string]Candidate{}
-	history := sync.OnceValues(d.app.Store.Releases)
-	var firstSeen map[releaseKey]time.Time
-	retainedUpgrades := sync.OnceValues(func() (map[string]bool, error) {
-		stored, e := history()
-		if e != nil {
-			return nil, &discoveryError{stage: "state releases", cause: e}
-		}
-		keys := make(map[string]bool)
-		for _, src := range stored {
-			if src.SeriesID > 0 && src.isUpgrade() {
-				keys[src.Key()] = true
-			}
-		}
-		return keys, nil
-	})
+	b.eligible = make(map[string]Candidate)
 	verified := make(map[int]upgradeTargets)
-	count, movieCount := 0, 0
-	for _, v := range candidates {
-		if _, ok := eligible[v.Key()]; ok {
+	order := scheduleCandidates(b.candidates, checked)
+	count := 0
+	for _, v := range order {
+		if _, ok := b.eligible[v.key]; ok {
 			continue
 		}
-		due := !pending.covers(v.Source) && now.Sub(checked[v.Key()]) >= time.Hour && count < 10
+		due := count < 10 && now.Sub(v.checked) >= time.Hour && !pending.covers(v.Source)
 		if v.SeriesID > 0 && v.isUpgrade() {
-			// The calendar omits unmonitored and out-of-window siblings.
-			// Check the full series for both new and persisted upgrade results.
 			if !due {
-				retained, e := retainedUpgrades()
-				if e != nil {
-					return e
+				h, err := b.history()
+				if err != nil {
+					return err
 				}
-				if !retained[v.Key()] {
+				if !h.upgrades[v.key] {
 					continue
 				}
 			}
+			// The calendar omits unmonitored and out-of-window siblings.
+			// Check the full series for both new and persisted upgrade results.
 			targets, loaded := verified[v.SeriesID]
 			if !loaded {
-				var e error
-				targets, e = d.app.Catalog.UpgradeTargets(ctx, v.show, tvProfiles)
-				if e != nil {
+				targets, err = d.app.Catalog.UpgradeTargets(ctx, v.show, b.profiles)
+				if err != nil {
 					targets = nil
-					catalogErr = errors.Join(catalogErr, &discoveryError{stage: "sonarr series files", cause: e})
+					b.warning = errors.Join(b.warning, &discoveryError{stage: "sonarr series files", cause: err})
 				}
 				verified[v.SeriesID] = targets
 			}
@@ -164,95 +223,85 @@ func (d *Discovery) Refresh(ctx context.Context, now time.Time) (err error) {
 				continue
 			}
 		}
-		eligible[v.Key()] = v
+		b.eligible[v.key] = *v.Candidate
 		if v.movie != nil {
-			movieCount++
+			b.movieCount++
 		}
-		if !due {
-			continue
-		}
-		count++
-		var rows []Source
-		var e error
-		stage := "episode search"
-		if v.movie != nil {
-			stage = "movie search"
-			rows, e = d.app.searchMovie(ctx, v.movie, v.movie.Title, v.movie.Year)
-		} else {
-			var targets upgradeTargets
-			if v.isUpgrade() {
-				targets = upgradeTargets{{v.Season, v.Episode}: v.Upgrade}
+		if due {
+			count++
+			if err := d.recordCandidate(ctx, now, b, v); err != nil {
+				return err
 			}
-			rows, e = d.app.searchEpisodes(ctx, index, nil, v.show, v.Season, v.Episode, "", false, targets)
-		}
-		if e != nil {
-			if err = d.app.Store.Record(v.Key(), nil, now); err != nil {
-				return &discoveryError{stage: "state record failed search", cause: err}
-			}
-			return &discoveryError{stage: stage, cause: e}
-		}
-		if d.app.Config.HostFallbackEnabled && len(rows) > 0 {
-			// Carry the original date forward before retention removes old URLs.
-			if firstSeen == nil {
-				stored, e := history()
-				if e != nil {
-					return &discoveryError{stage: "state releases", cause: e}
-				}
-				firstSeen = make(map[releaseKey]time.Time)
-				for _, s := range stored {
-					// Store.Releases returns newest first.
-					firstSeen[s.releaseKey()] = s.Published
-				}
-			}
-			for i := range rows {
-				rows[i].Published = firstSeen[rows[i].releaseKey()]
-			}
-		}
-		if err = d.app.Store.Record(v.Key(), rows, now); err != nil {
-			return &discoveryError{stage: "state record releases", cause: err}
 		}
 	}
 	// A restart clears the in-memory TMDB cache while persisted releases
 	// can still be in the provider search cooldown.
-	if d.app.tvTitles != nil && len(index) > 0 && len(checked) > 0 {
-		stored, e := history()
-		if e != nil {
-			return &discoveryError{stage: "state releases", cause: e}
+	if d.app.tvTitles != nil && len(b.index) > 0 && len(checked) > 0 {
+		h, err := b.history()
+		if err != nil {
+			return err
 		}
-		needed := map[int]bool{}
-		for _, src := range stored {
-			if _, ok := eligible[src.Key()]; ok && src.SeriesID > 0 && !pending.covers(src) && !index.matches(src) {
-				needed[src.SeriesID] = true
-			}
+		b.restoreTitles(ctx, d.app.tvTitles, order, h.rows, pending)
+	}
+	return nil
+}
+
+func (d *Discovery) recordCandidate(ctx context.Context, now time.Time, b *discoveryBatch, v scheduledCandidate) error {
+	var rows []Source
+	var err error
+	stage := "episode search"
+	if v.movie != nil {
+		stage = "movie search"
+		rows, err = d.app.searchMovie(ctx, v.movie, v.movie.Title, v.movie.Year)
+	} else {
+		var targets upgradeTargets
+		if v.isUpgrade() {
+			targets = upgradeTargets{{v.Season, v.Episode}: v.Upgrade}
 		}
-		// Slow metadata lookups must not hold up the whole feed on restart.
-		restore, cancel := context.WithTimeout(ctx, 15*time.Second)
-		for _, v := range candidates {
-			if len(needed) == 0 || restore.Err() != nil {
-				break
-			}
-			if !needed[v.SeriesID] {
-				continue
-			}
-			index.enrich(restore, v.show, d.app.tvTitles)
+		rows, err = d.app.searchEpisodes(ctx, b.index, nil, v.show, episodeQuery{season: v.Season, episode: v.Episode, targets: targets})
+	}
+	if err != nil {
+		if recordErr := d.app.Store.Record(v.key, nil, now); recordErr != nil {
+			return &discoveryError{stage: "state record failed search", cause: recordErr}
+		}
+		return &discoveryError{stage: stage, cause: err}
+	}
+	if d.app.Config.HostFallbackEnabled && len(rows) > 0 {
+		h, err := b.history()
+		if err != nil {
+			return err
+		}
+		for i := range rows {
+			rows[i].Published = h.firstSeen[rows[i].releaseKey()]
+		}
+	}
+	if err := d.app.Store.Record(v.key, rows, now); err != nil {
+		return &discoveryError{stage: "state record releases", cause: err}
+	}
+	return nil
+}
+
+func (b *discoveryBatch) restoreTitles(ctx context.Context, titles *tvTranslations, order []scheduledCandidate, stored []Source, pending pendingJobs) {
+	needed := map[int]bool{}
+	for _, src := range stored {
+		if _, ok := b.eligible[src.Key()]; ok && src.SeriesID > 0 && !pending.covers(src) && !b.index.matches(src) {
+			needed[src.SeriesID] = true
+		}
+	}
+	// Slow metadata lookups must not hold up the whole feed on restart.
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	for _, v := range order {
+		if len(needed) == 0 || ctx.Err() != nil {
+			break
+		}
+		if needed[v.SeriesID] {
+			b.index.enrich(ctx, v.show, titles)
 			delete(needed, v.SeriesID)
 		}
-		cancel()
 	}
-	d.mu.Lock()
-	d.tv = index
-	d.eligible = eligible
-	d.movieCount = movieCount
-	d.ready = true
-	d.lastError = ""
-	if catalogErr != nil {
-		d.lastError = catalogErr.Error()
-	}
-	d.lastSuccess = now
-	updated = true
-	d.mu.Unlock()
-	return catalogErr
 }
+
 func (d *Discovery) Releases() ([]Source, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()

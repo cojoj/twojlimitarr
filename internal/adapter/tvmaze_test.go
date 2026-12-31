@@ -133,7 +133,7 @@ func TestTVMazeSearchScope(t *testing.T) {
 		t.Fatal(rows, p.queries)
 	}
 	index := indexTV(f.c.shows, nil)
-	if rows, err := f.searchEpisodes(t.Context(), index, nil, *show, 2, 2, "", false, nil); err != nil || len(rows) != 0 || len(index[normalize("Zorza Ciche Dni")]) != 0 {
+	if rows, err := f.searchEpisodes(t.Context(), index, nil, *show, episodeQuery{season: 2, episode: 2}); err != nil || len(rows) != 0 || len(index[normalize("Zorza Ciche Dni")]) != 0 {
 		t.Fatal("RSS leak", rows, err)
 	}
 	f.Queue.tvmaze = nil
@@ -298,7 +298,7 @@ func TestTVMazeAliasCannotUpgrade(t *testing.T) {
 	f := setupMaze(t, false)
 	shows := f.c.shows
 	search := func(target upgradeTarget) []Source {
-		rows, err := f.searchEpisodes(t.Context(), indexTV(shows, nil), shows, shows[0], 2, 2, "", false, upgradeTargets{{2, 2}: target})
+		rows, err := f.searchEpisodes(t.Context(), indexTV(shows, nil), shows, shows[0], episodeQuery{season: 2, episode: 2, targets: upgradeTargets{{2, 2}: target}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -593,7 +593,7 @@ func TestTVMazePreservesUpgradeQueries(t *testing.T) {
 			}}
 			f.Provider = p
 			shows := []Series{show}
-			rows, err := f.searchEpisodes(t.Context(), indexTV(shows, nil), shows, show, 2, tc.ep, "", false, targets)
+			rows, err := f.searchEpisodes(t.Context(), indexTV(shows, nil), shows, show, episodeQuery{season: 2, episode: tc.ep, targets: targets})
 			if err != nil || len(p.queries) != 4 || len(rows) != 1 {
 				t.Fatal(err, p.queries, rows)
 			}

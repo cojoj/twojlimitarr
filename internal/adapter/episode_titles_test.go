@@ -219,11 +219,11 @@ func TestEpisodeTitleScope(t *testing.T) {
 	f := setupEpisodeTitles(t)
 	ctx := t.Context()
 	show := f.c.shows[0]
-	if rows, err := f.searchEpisodes(ctx, indexTV(f.c.shows, nil), nil, show, 1, 2, "", false, nil); err != nil || len(rows) != 0 || f.calls != 0 {
+	if rows, err := f.searchEpisodes(ctx, indexTV(f.c.shows, nil), nil, show, episodeQuery{season: 1, episode: 2}); err != nil || len(rows) != 0 || f.calls != 0 {
 		t.Fatal("RSS", rows, err)
 	}
 	targets := upgradeTargets{{1, 2}: {FileID: 4, QualityID: 1, ProfileID: 1, EpisodeID: 12}, {1, 1}: {}}
-	if rows, err := f.searchEpisodes(ctx, indexTV(f.c.shows, nil), f.c.shows, show, 1, 0, "", true, targets); err != nil || len(rows) != 0 {
+	if rows, err := f.searchEpisodes(ctx, indexTV(f.c.shows, nil), f.c.shows, show, episodeQuery{season: 1, wholeSeason: true, targets: targets}); err != nil || len(rows) != 0 {
 		t.Fatal("upgrade", rows, err)
 	}
 }
