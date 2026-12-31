@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.22.1
+
+### Safer retries for single-file downloads
+
+After a restart, TwojLimitarr reuses a full-size `.part` file only if it recorded a clean end of transfer and synced the file to disk. If media validation failed after that point, retrying checks the file locally. **Check TwojLimit for charges before retrying.** An unverified file, including one from an older version, can require another paid download.
+
+Queue and history requests load fewer jobs from the database. The README now focuses on setup, with separate configuration and operations guides.
+
+**Upgrade from 0.22.0** — Finish active downloads, stop the adapter and back up `state`. Set the Compose image tag to `0.22.1` and run `docker compose pull && docker compose up -d --wait`. No schema or settings changes are required.
+
+**Rollback** — Stop the adapter, switch back to `0.22.0` and restart. Check any interrupted downloads before retrying on the older version.
+
 ## 0.22.0
 
 ### Review downloads and transfer costs in one queue
