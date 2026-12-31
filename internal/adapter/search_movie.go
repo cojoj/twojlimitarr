@@ -2,9 +2,7 @@ package adapter
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"net/url"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -80,17 +78,16 @@ func (m movie) releaseName(name string) string {
 	return strings.TrimSuffix(rest, ext) + "-" + group + ext
 }
 
-func (a *App) searchRadarr(ctx context.Context, p url.Values) ([]Source, error) {
+func (a *App) searchRadarr(ctx context.Context, p searchQuery) ([]Source, error) {
 	tmdb, imdb := p.Get("tmdbid"), imdbDigits(p.Get("imdbid"))
-	if (tmdb != "" && !validMovieID(tmdb)) || (p.Get("imdbid") != "" && !validMovieID(imdb)) || len(p["tmdbid"]) > 1 || len(p["imdbid"]) > 1 {
-		return nil, errors.New("invalid search number")
+	if (tmdb != "" && !validMovieID(tmdb)) || (p.Get("imdbid") != "" && !validMovieID(imdb)) || len(p.Values["tmdbid"]) > 1 || len(p.Values["imdbid"]) > 1 {
+		return nil, errInvalidNumber
 	}
 	id, _ := strconv.Atoi(tmdb)
 	byID := id > 0 || imdb != ""
-	year, _ := number(p, "year")
-	title := strings.TrimSpace(p.Get("q"))
+	title, year := p.title, p.year
 	if len(title) > 500 || strings.ContainsAny(title, "\x00\r\n") {
-		return nil, errors.New("invalid search query")
+		return nil, errInvalidQuery
 	}
 	if !byID {
 		if match := movieYear.FindStringSubmatch(title); match != nil {
@@ -159,7 +156,7 @@ func (a *App) searchMovie(ctx context.Context, m *movie, title string, year int)
 	queries := titleQueries(titles, " "+strconv.Itoa(year))
 	rows, err := a.collectQueries(ctx, key, queries, func(_ string, src *Source) bool {
 		return src.CategoryID() == 2000 && m.bindFile(src)
-	}, nil, false, targets)
+	}, false, targets)
 	if err != nil {
 		return nil, err
 	}

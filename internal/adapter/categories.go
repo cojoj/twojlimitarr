@@ -1,7 +1,6 @@
 package adapter
 
 import (
-	"errors"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -103,7 +102,7 @@ func parseCategories(raw string) ([]int, error) {
 	for _, value := range strings.Split(raw, ",") {
 		id, err := strconv.Atoi(strings.TrimSpace(value))
 		if err != nil || id < 1000 || id >= 9000 {
-			return nil, errors.New("unsupported search category")
+			return nil, clientError("unsupported search category")
 		}
 		ids = append(ids, id)
 	}

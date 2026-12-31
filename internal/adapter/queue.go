@@ -5,33 +5,29 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log"
 	"math"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
 
+const (
+	errDownloadCategory clientError = "unsupported download category"
+	errFileLimit        clientError = "download exceeds file limit"
+)
+
 const queuePollInterval = time.Second
 
 var errInterrupted = errors.New("job interrupted")
-var errTransport = errors.New("download transport failed")
-var errSonarrCheck = errors.New("Sonarr eligibility check failed")
-var errEpisodeUnavailable = errors.New("episode is unmonitored or already exists in Sonarr")
-var rangePattern = regexp.MustCompile(`^bytes ([0-9]+)-([0-9]+)/([0-9]+)$`)
 
 type Queue struct {
 	Webhooks        *Webhooks
@@ -129,253 +125,10 @@ func NewQueue(s *Store, p Provider, c Catalog, dir, ffprobe string, enabled bool
 	}
 	return q, nil
 }
-func (q *Queue) Close() error { q.client.CloseIdleConnections(); return q.root.Close() }
 
-func (q *Queue) unmatchedMovie(src Source) bool {
-	if q.radarr == nil || src.MovieID != 0 || src.SeriesID != 0 {
-		return false
-	}
-	if src.CategoryID() == 2000 {
-		return true
-	}
-	// Keep checking ambiguous generic revisions even after classifying them as TV.
-	name := normalizeEpisodeTokens(src.mediaName())
-	return videoFile(name) && episodeRevision.MatchString(name) && yearPattern.MatchString(name)
-}
-
-// A year and an episode revision can make the same release look like a movie
-// and an episode. An empty Radarr match must still pass Sonarr validation.
-func (q *Queue) matchLibrary(ctx context.Context, src *Source) (tvIndex, error) {
-	if !q.unmatchedMovie(*src) {
-		return q.checkLibrary(ctx, src)
-	}
-	movie, err := q.radarr.identify(ctx, *src)
-	if err != nil {
-		return nil, err
-	}
-	if movie.MovieID == 0 {
-		return q.checkLibrary(ctx, src)
-	}
-	if src.genericEpisode() {
-		return nil, errSonarrCheck
-	}
-	*src = movie
-	return q.checkLibrary(ctx, src)
-}
-
-// Claim a late library match before spending, including after a restart.
-func (q *Queue) recheck(ctx context.Context, id string, src *Source) (tvIndex, error) {
-	matched := *src
-	index, err := q.matchLibrary(ctx, &matched)
-	if err != nil {
-		return nil, err
-	}
-	if matched.Variant != nil {
-		j, err := q.store.Job(id)
-		if err != nil || j.ReviewRevision < 2 || j.SourceID != matched.ID || j.Volume < 0 || j.Volume > len(matched.Parts) {
-			return nil, errSeasonUnavailable
-		}
-		// At publication Sonarr imports each original name independently.
-		if j.Volume == len(matched.Parts) {
-			if !q.verifyMembers(ctx, matched, 0) {
-				return nil, errSeasonUnavailable
-			}
-		} else if !q.verifyMember(ctx, matched, j.Volume) {
-			return nil, errSeasonUnavailable
-		}
-	}
-	if index != nil {
-		if err := q.store.recheckTVClaim(id, matched, index); err != nil {
-			return nil, err
-		}
-	}
-	if !matched.sameLibraryMatch(*src) {
-		if err := q.claimLibraryMatch(id, src, matched); err != nil {
-			return nil, err
-		}
-	}
-	return index, nil
-}
-
-func (q *Queue) claimLibraryMatch(id string, src *Source, matched Source) error {
-	if matched.releaseName() != src.releaseName() {
-		j, err := q.store.Job(id)
-		if err != nil || !validDownloadCategory(j.DownloadCategory()) || !safeName(matched.releaseName()) {
-			return errRadarrCheck
-		}
-		target := filepath.Join(j.DownloadCategory(), id, matched.releaseName())
-		if _, err := q.root.Lstat(target); !errors.Is(err, os.ErrNotExist) {
-			return errors.New("cannot safely use the matched movie filename")
-		}
-	}
-	matched, err := q.store.SaveSource(matched)
-	if err != nil {
-		return errors.New("could not save library match")
-	}
-	err = q.store.Mutate(id, func(j *Job) error {
-		if j.Status != "Downloading" || j.Archived || j.SourceID != src.ID {
-			return errInterrupted
-		}
-		j.SourceID, j.EpisodeKey = matched.ID, matched.claimKey()
-		j.Name = matched.jobName()
-		return nil
-	})
-	if err != nil {
-		return errors.New("could not claim library item; check for another queued release")
-	}
-	*src = matched
-	return nil
-}
-
-func (q *Queue) eligible(ctx context.Context, src Source) error {
-	return q.checkEligibility(ctx, &src)
-}
-
-func (q *Queue) checkEligibility(ctx context.Context, src *Source) error {
-	if err := q.store.checkMazeClaim(*src); err != nil {
-		return err
-	}
-	_, err := q.checkLibrary(ctx, src)
-	return err
-}
-
-// Return the same title snapshot used for eligibility so the store can
-// check episode and pack overlaps under its lock without making network calls.
-func (q *Queue) checkLibrary(ctx context.Context, src *Source) (tvIndex, error) {
-	if src.isUpgrade() {
-		if !q.limits.requiresQuote() || len(src.Parts) != 0 || !videoFile(src.Filename) ||
-			!(src.MovieID > 0 && q.radarrUpgrades || src.SeriesID > 0 && q.sonarrUpgrades) {
-			return nil, errUpgrade
-		}
-	}
-	if src.MovieID != 0 {
-		// Old movie tickets may predate recognition of episode revisions.
-		if hasEpisodeMarker(src.mediaName()) {
-			return nil, errRadarrCheck
-		}
-		return nil, q.radarr.eligible(ctx, *src, "")
-	}
-	var season int
-	var title, base string
-	if src.SeriesID == 0 {
-		if !src.genericEpisode() {
-			return nil, nil
-		}
-		season, title, base = src.episodeNames()
-		if q.episodeTitles == nil || !src.singleVideo() {
-			base = ""
-		}
-		// Recheck aliases when another job may already own this episode.
-		// Disabling new packs does not release existing jobs' claims.
-		active, err := q.store.hasTVClaims(ctx, q.catalog != nil)
-		if err != nil {
-			return nil, errSonarrCheck
-		}
-		if !active && !q.sonarrUpgrades && base == "" {
-			return nil, nil
-		}
-	}
-	if q.catalog == nil {
-		return nil, errSonarrCheck
-	}
-	shows, err := q.catalog.Series(ctx)
-	if err != nil {
-		return nil, errSonarrCheck
-	}
-	index := indexTV(shows, q.tvTitles)
-	if src.SeriesID == 0 {
-		// Only a unique owner in this season can claim the full resolution name.
-		if base != "" && len(index[base]) != 0 && index.owner(title, season) == 0 {
-			return nil, errSonarrCheck
-		}
-		// Plain search tickets cannot authorize upgrades of known episodes.
-		if !q.sonarrUpgrades || len(index[title]) == 0 {
-			return index, nil
-		}
-		owner, ep := index.episode(src.mediaName())
-		if owner.id == 0 {
-			return nil, errSonarrCheck
-		}
-		src.SeriesID, src.TVDB, src.Season, src.Episode = owner.id, owner.tvdb, ep.season, ep.number
-	}
-	var show *Series
-	for i := range shows {
-		if shows[i].ID == src.SeriesID {
-			if show != nil {
-				return nil, errSonarrCheck
-			}
-			show = &shows[i]
-		}
-	}
-	if show == nil || src.TVDB > 0 && show.TVDB != src.TVDB {
-		return nil, errSonarrCheck
-	}
-	if !show.Monitored {
-		return nil, errEpisodeUnavailable
-	}
-	if src.VerifiedEpisode.ID != 0 {
-		if !q.limits.requiresQuote() || src.TVDB != show.TVDB {
-			return nil, errSonarrCheck
-		}
-		index.enrich(ctx, *show, q.tvTitles)
-		owner, ep := index.episode(src.Filename)
-		if owner.id != 0 || ep.season != src.Season {
-			return nil, errSonarrCheck
-		}
-		guide := q.episodeGuide(ctx, shows, *show, ep.season)
-		number, match := guide.identify(index, *show, *src, ep)
-		if match != src.VerifiedEpisode || number != src.Episode {
-			return nil, errSonarrCheck
-		}
-		if src.correctedEpisode() {
-			if !q.correctNumbers || ep.number == number || correctedFilename(src.Filename, number) != src.ImportName ||
-				!q.validCorrection(ctx, *src, ep.number) {
-				return nil, errSonarrCheck
-			}
-		} else if ep.number != number {
-			return nil, errSonarrCheck
-		}
-		return index, nil
-	}
-	if src.MazeTitle != nil {
-		if !q.limits.requiresQuote() || src.isUpgrade() || src.TVDB != show.TVDB {
-			return nil, errSonarrCheck
-		}
-		index.enrich(ctx, *show, q.tvTitles)
-		current, err := q.mazeTitles(ctx, shows, *show, src.Season, index)
-		if err != nil || !slices.Contains(current, *src.MazeTitle) {
-			return nil, errSonarrCheck
-		}
-		for _, title := range current {
-			index.add(*show, seriesTitle{Title: title.Name, Season: src.Season})
-		}
-	}
-	if src.SeasonPack {
-		return index, q.checkSeason(ctx, src, *show, index)
-	}
-	if !index.matches(*src) {
-		index.enrich(ctx, *show, q.tvTitles)
-		if !index.matches(*src) {
-			return nil, errSonarrCheck
-		}
-	}
-	id, ok, err := q.catalog.EligibleEpisode(ctx, *src, *show)
-	if err != nil {
-		return nil, errSonarrCheck
-	}
-	if !ok {
-		if src.isUpgrade() {
-			return nil, errUpgrade
-		}
-		return nil, errEpisodeUnavailable
-	}
-	if src.reviewKind() == reviewMaze && id <= 0 || src.SonarrEpisodeID > 0 && id != src.SonarrEpisodeID {
-		return nil, errSonarrCheck
-	}
-	if !src.isUpgrade() && id > 0 {
-		src.SonarrEpisodeID = id
-	}
-	return index, nil
+func (q *Queue) Close() error {
+	q.client.CloseIdleConnections()
+	return q.root.Close()
 }
 
 // Media probing is optional; without it a download is accepted on the transfer checks alone.
@@ -400,13 +153,25 @@ func (q *Queue) removeFiles(id string) error {
 	}
 	return q.root.RemoveAll(rel)
 }
+
 func (q *Queue) Folder(id string) (string, error) {
 	j, err := q.store.Job(id)
 	if err != nil {
 		return "", err
 	}
-	if j.ID != id || !validDownloadCategory(j.DownloadCategory()) {
-		return "", errors.New("unsupported download category")
+	if j.ID != id {
+		return "", errInvalidJobID
+	}
+	return q.jobFolder(j)
+}
+
+// History already has the job snapshot. Avoid a second database read per slot.
+func (q *Queue) jobFolder(j Job) (string, error) {
+	if !jobIDPattern.MatchString(j.ID) {
+		return "", errInvalidJobID
+	}
+	if !validDownloadCategory(j.DownloadCategory()) {
+		return "", errDownloadCategory
 	}
 	return filepath.Join(q.directory, j.relativeFolder()), nil
 }
@@ -425,6 +190,7 @@ func (j Job) relativeFolder() string {
 	}
 	return filepath.Join(j.DownloadCategory(), name)
 }
+
 func (q *Queue) Add(ctx context.Context, id string, paused bool, category string) (string, error) {
 	if !q.enabled {
 		return "", ErrDisabled
@@ -449,10 +215,10 @@ func (q *Queue) Add(ctx context.Context, id string, paused bool, category string
 		}
 	}
 	if !safeName(s.Filename) || !safeName(s.releaseName()) || s.Size <= 0 {
-		return "", errors.New("invalid download file")
+		return "", clientError("invalid download file")
 	}
 	if q.maxFileBytes > 0 && s.Size > q.maxFileBytes {
-		return "", errors.New("download exceeds file limit")
+		return "", errFileLimit
 	}
 	// Resolve duplicate grabs before consulting TwojLimit. After quoting
 	// outside the store lock, check the claims again before inserting.
@@ -469,6 +235,7 @@ func (q *Queue) Add(ctx context.Context, id string, paused bool, category string
 	}
 	return admit()
 }
+
 func (q *Queue) runnable(j Job, now time.Time) bool {
 	if j.Archived || j.TitleReview {
 		return false
@@ -490,7 +257,10 @@ func (q *Queue) runnable(j Job, now time.Time) bool {
 }
 
 func (q *Queue) Run(ctx context.Context) {
-	for q.enabled && !q.restoreSpace() {
+	if !q.enabled {
+		return
+	}
+	for !q.restoreSpace() {
 		select {
 		case <-ctx.Done():
 			return
@@ -509,27 +279,29 @@ func (q *Queue) Run(ctx context.Context) {
 }
 
 func (q *Queue) worker(ctx context.Context) {
-	for {
-		if ctx.Err() != nil {
-			return
-		}
-		if q.enabled && q.hasLocalSlot() {
-			jobs, e := q.store.Jobs()
-			if e == nil {
-				if q.serverDownloads {
-					q.prioritizeServerJobs(jobs)
-				}
-				for _, j := range jobs {
-					if q.runnable(j, q.now()) && q.Process(ctx, j.ID) {
-						break
-					}
-				}
-			}
+	for ctx.Err() == nil {
+		if q.hasLocalSlot() {
+			q.processNext(ctx)
 		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(queuePollInterval):
+		}
+	}
+}
+
+func (q *Queue) processNext(ctx context.Context) {
+	jobs, err := q.store.queueJobs()
+	if err != nil {
+		return
+	}
+	if q.serverDownloads {
+		q.prioritizeServerJobs(jobs)
+	}
+	for _, j := range jobs {
+		if q.runnable(j, q.now()) && q.Process(ctx, j.ID) {
+			return
 		}
 	}
 }
@@ -584,6 +356,13 @@ func (q *Queue) Process(parent context.Context, id string) bool {
 	if e == nil {
 		e = q.process(ctx, claimed, src, firstAttempt, &active.meter)
 	}
+	q.finishDownload(ctx, id, firstAttempt, e)
+	return true
+}
+
+// Commit the outcome before another worker can claim the job. A concurrent
+// pause or deletion takes precedence over the worker's result.
+func (q *Queue) finishDownload(ctx context.Context, id string, firstAttempt bool, result error) {
 	q.actionMu.Lock()
 	defer q.actionMu.Unlock()
 	delete(q.active, id)
@@ -594,9 +373,9 @@ func (q *Queue) Process(parent context.Context, id string) bool {
 	var held Job
 	saveErr := q.store.Mutate(id, func(j *Job) error {
 		// Pausing during a listing must not lose a detected conflict.
-		conflict := !j.Archived && j.holdCopyConflict(e)
+		conflict := !j.Archived && j.holdCopyConflict(result)
 		if conflict && j.Status != "Downloading" {
-			j.Status, j.TitleReview, j.Error = "Paused", true, safeDownloadError(e)
+			j.Status, j.TitleReview, j.Error = "Paused", true, safeDownloadError(result)
 			held = *j
 			return nil
 		}
@@ -606,25 +385,25 @@ func (q *Queue) Process(parent context.Context, id string) bool {
 		if ctx.Err() != nil && !conflict {
 			return q.store.recoverDownload(j, q.Webhooks != nil)
 		}
-		if errors.As(e, &busy) {
+		if errors.As(result, &busy) {
 			j.Status = "Queued"
 			// A capacity wait continues this attempt, including its selected host.
 			keepSpace = j.Volume > 0 || j.Server != nil
 			return nil
 		}
 		var pause *budgetPause
-		if errors.As(e, &pause) {
+		if errors.As(result, &pause) {
 			j.Status, j.Error, j.RetryAt = "Paused", pause.Error(), pause.until
 			outcome = "paused: " + j.Error
 			return nil
 		}
 		j.Finished = time.Now()
-		if e != nil {
+		if result != nil {
 			j.Status = "Failed"
-			j.Error = safeDownloadError(e)
+			j.Error = safeDownloadError(result)
 			failure = j.Error
 			outcome = "failed and stays paused until retried: " + j.Error
-			if e == errReleaseUnavailable && firstAttempt && q.store.neverSubmitted(*j) {
+			if result == errReleaseUnavailable && firstAttempt && q.store.neverSubmitted(*j) {
 				// Release the unique title claim in the same write as the failure.
 				j.Archived = true
 				j.UnavailableUntil = q.now().Add(time.Hour).Unix()
@@ -654,7 +433,6 @@ func (q *Queue) Process(parent context.Context, id string) bool {
 	if err == nil && j.Status == "Deleted" && j.DeleteData {
 		_ = q.removeFiles(id)
 	}
-	return true
 }
 
 func (q *Queue) reportOutcome(id, outcome, failure string) {
@@ -678,34 +456,11 @@ func safeDownloadError(e error) string {
 	return "download failed"
 }
 
-// transportReason names a transport failure for the log with fixed text only.
-// Raw client errors can quote the signed download URL or a redirect target.
-func transportReason(e error) string {
-	for _, known := range []error{errUnsafeURL, errDownloadAddress, errDownloadDNS, errNonPublic, errDownloadConnect, errRedirects} {
-		if errors.Is(e, known) {
-			return known.Error()
-		}
-	}
-	var network net.Error
-	switch {
-	case errors.Is(e, context.Canceled):
-		return "canceled"
-	case errors.Is(e, context.DeadlineExceeded) || (errors.As(e, &network) && network.Timeout()):
-		return "timed out or stalled"
-	case errors.Is(e, syscall.ECONNRESET):
-		return "connection reset"
-	case errors.Is(e, syscall.ECONNREFUSED):
-		return "connection refused"
-	case errors.Is(e, io.EOF) || errors.Is(e, io.ErrUnexpectedEOF):
-		return "connection closed early"
-	}
-	return "transport error"
-}
-
 type downloadError struct{ message string }
 
 func (e *downloadError) Error() string { return e.message }
 func fail(s string) error              { return &downloadError{s} }
+
 func (q *Queue) process(ctx context.Context, j Job, s Source, firstAttempt bool, meter *transferMeter) error {
 	id := j.ID
 	var e error
@@ -754,7 +509,7 @@ func (q *Queue) process(ctx context.Context, j Job, s Source, firstAttempt bool,
 	if partErr == nil && !info.Mode().IsRegular() {
 		return fail("partial download is not a regular file")
 	}
-	if partErr == nil && info.Size() == s.Size && (j.ReviewKind == "" || j.VolumeVerified) {
+	if partErr == nil && info.Size() == s.Size && j.VolumeVerified {
 		if err := q.checkCompletedFile(ctx, j, s, part); err != nil {
 			return err
 		}
@@ -798,296 +553,6 @@ func (q *Queue) checkCompletedFile(ctx context.Context, j Job, s Source, path st
 	return ctx.Err()
 }
 
-func (q *Queue) download(ctx context.Context, j Job, s *Source, part string, fresh bool, meter *transferMeter) error {
-	id := j.ID
-	file := s.volume(j.Volume)
-	if _, e := q.preflight(ctx, j, *s, part); e != nil {
-		return e
-	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	if q.detailedLogs {
-		log.Printf("job %s downloading: %s", id, printable(file.Filename, 240))
-	} else {
-		log.Printf("job %s downloading", id)
-	}
-	var raw string
-	var e error
-	if j.Server != nil {
-		raw, e = q.waitForServer(ctx, id, s, j.Server)
-	} else {
-		raw, e = q.resolve(ctx, id, s, fresh)
-	}
-	if e != nil {
-		return e
-	}
-	if e = ValidateDownloadURL(raw); e != nil {
-		return fail("unsafe download URL")
-	}
-	for attempt := 0; attempt < 3; attempt++ {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		e = q.transfer(ctx, id, *s, raw, part, meter)
-		if e == nil {
-			break
-		}
-		if !errors.Is(e, errTransport) {
-			return e
-		}
-		if attempt < 2 {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(time.Duration(1<<attempt) * time.Second):
-			}
-		}
-	}
-	if e != nil {
-		return e
-	}
-	return nil
-}
-
-// Serialize each destructive change with pause and delete. The worker keeps
-// exclusive ownership of the job until Process returns, even on quick resume.
-func (q *Queue) changePartial(ctx context.Context, id string, change func(*Job) error) error {
-	return q.store.Mutate(id, func(j *Job) error {
-		if ctx.Err() != nil || j.Status != "Downloading" || j.Archived {
-			return errInterrupted
-		}
-		return change(j)
-	})
-}
-
-func (q *Queue) preflight(ctx context.Context, j Job, source Source, part string) (int64, error) {
-	s := source.volume(j.Volume)
-	var offset int64
-	if info, e := q.root.Lstat(part); e == nil {
-		if !info.Mode().IsRegular() {
-			return 0, fail("partial download is not a regular file")
-		}
-		offset = info.Size()
-	} else if !errors.Is(e, os.ErrNotExist) {
-		return 0, fail("cannot inspect partial download")
-	}
-	if offset > s.Size || s.Size <= 0 {
-		return 0, fail("partial file exceeds advertised size")
-	}
-	// Reclaim an unusable partial and reserve the full restart together,
-	// so another worker cannot take that space between the two steps.
-	discard := offset > 0 && ((j.Validator == "" && offset < s.Size) || ((len(source.Parts) > 0 || j.ReviewKind != "") && offset == s.Size))
-	q.spaceMu.Lock()
-	defer q.spaceMu.Unlock()
-	if ctx.Err() != nil {
-		return 0, ctx.Err()
-	}
-	if discard {
-		err := q.changePartial(ctx, j.ID, func(current *Job) error {
-			if err := q.root.Remove(part); err != nil {
-				return fail("cannot discard non-resumable partial download")
-			}
-			current.Downloaded = j.VolumeOffset
-			return nil
-		})
-		if err != nil {
-			return 0, err
-		}
-		offset = 0
-	}
-	remaining := j.Size - j.VolumeOffset - offset + source.joinedSize()
-	q.space[j.ID] = &remaining
-	err := q.checkSpaceLocked()
-	if err != nil {
-		delete(q.space, j.ID)
-	}
-	return offset, err
-}
-
-func (q *Queue) checkSpace() error {
-	q.spaceMu.Lock()
-	defer q.spaceMu.Unlock()
-	return q.checkSpaceLocked()
-}
-
-func (q *Queue) checkSpaceLocked() error {
-	free, err := q.freeSpace()
-	if err != nil {
-		return fail("could not check free download space")
-	}
-	for _, reserved := range q.space {
-		free -= min(free, uint64(*reserved))
-	}
-	if free < gib {
-		return fail("insufficient free download space")
-	}
-	return nil
-}
-
-func (q *Queue) transfer(ctx context.Context, id string, source Source, raw, part string, meter *transferMeter) error {
-	j, e := q.store.Job(id)
-	if e != nil {
-		return e
-	}
-	s := source.volume(j.Volume)
-	offset, e := q.preflight(ctx, j, source, part)
-	if e != nil {
-		return e
-	}
-	req, e := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
-	if e != nil {
-		return fail("invalid download request")
-	}
-	req.Header.Set("Accept-Encoding", "identity")
-	req.Header.Set("User-Agent", "TwojLimitarr/"+Version)
-	// A broken final chunk can leave every advertised byte on disk.
-	// Restart on the same URL to avoid an unsatisfiable range.
-	if offset >= s.Size || j.Validator == "" {
-		offset = 0
-	}
-	if offset > 0 {
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
-		req.Header.Set("If-Range", j.Validator)
-	}
-	resp, e := q.client.Do(req)
-	if e != nil {
-		log.Printf("job %s: transfer attempt failed: %s", id, transportReason(e))
-		return errTransport
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == 200 {
-		offset = 0
-	} else if resp.StatusCode == 206 && offset > 0 {
-		m := rangePattern.FindStringSubmatch(resp.Header.Get("Content-Range"))
-		if len(m) != 4 {
-			return fail("invalid resumed download range")
-		}
-		start, _ := strconv.ParseInt(m[1], 10, 64)
-		end, _ := strconv.ParseInt(m[2], 10, 64)
-		total, _ := strconv.ParseInt(m[3], 10, 64)
-		if start != offset || end != s.Size-1 || total != s.Size {
-			return fail("invalid resumed download range")
-		}
-	} else {
-		log.Printf("job %s: download server answered HTTP %d", id, resp.StatusCode)
-		return fail("unexpected download response")
-	}
-	if encoding := resp.Header.Get("Content-Encoding"); encoding != "" && encoding != "identity" {
-		return fail("unexpected encoded download")
-	}
-	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-	media := source.SeasonPack || videoFile(source.Filename) || audioFile(source.Filename)
-	if strings.Contains(ct, "html") || (media && strings.Contains(ct, "text/")) ||
-		(strings.Contains(ct, "json") && !strings.HasSuffix(strings.ToLower(source.Filename), ".json")) {
-		return fail("download returned a page instead of media")
-	}
-	if resp.ContentLength >= 0 && resp.ContentLength != s.Size-offset {
-		return fail("download size differs from search result")
-	}
-	validator := resp.Header.Get("ETag")
-	if validator == "" || strings.HasPrefix(validator, "W/") {
-		validator = resp.Header.Get("Last-Modified")
-	}
-	if offset > 0 && validator != j.Validator {
-		return fail("file changed during resumed download")
-	}
-	flags := os.O_CREATE | os.O_WRONLY
-	if offset > 0 {
-		flags |= os.O_APPEND
-	} else {
-		flags |= os.O_TRUNC
-	}
-	// If Range was ignored, truncation releases the old partial's bytes.
-	// Reserve them again before another worker can claim the freed space.
-	q.spaceMu.Lock()
-	var f *os.File
-	e = q.changePartial(ctx, id, func(current *Job) error {
-		var err error
-		f, err = q.root.OpenFile(part, flags, 0600)
-		current.Validator, current.Downloaded = validator, j.VolumeOffset+offset
-		return err
-	})
-	remaining := j.Size - j.VolumeOffset - offset + source.joinedSize()
-	if f != nil {
-		q.space[id] = &remaining
-		defer f.Close()
-	}
-	q.spaceMu.Unlock()
-	if e != nil {
-		return e
-	}
-	meter.start(id, j.VolumeOffset+offset)
-	saved := offset
-	defer func() {
-		// Keep the last partial second visible after a pause or transport retry.
-		if offset != saved {
-			_ = q.store.Mutate(id, func(j *Job) error { j.Downloaded = j.VolumeOffset + offset; return nil })
-		}
-		meter.stop()
-	}()
-	buffer := make([]byte, 256*1024)
-	last := time.Now()
-	for {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		n, readErr := resp.Body.Read(buffer)
-		if n > 0 {
-			if int64(n) > s.Size-offset {
-				if len(source.Parts) > 0 || j.ReviewKind != "" {
-					if err := f.Truncate(0); err != nil {
-						return err
-					}
-					offset = 0
-				}
-				return fail("download exceeded advertised size")
-			}
-			// Each writer owns its counter. A disk sample must observe the
-			// write and the corresponding reduction together.
-			q.spaceMu.RLock()
-			written, e := f.Write(buffer[:n])
-			remaining -= int64(written)
-			q.spaceMu.RUnlock()
-			if e != nil || written != n {
-				return fail("could not write download")
-			}
-			offset += int64(n)
-			meter.record(j.VolumeOffset + offset)
-			if time.Since(last) >= time.Second {
-				if e = q.store.Mutate(id, func(j *Job) error { j.Downloaded = j.VolumeOffset + offset; return nil }); e != nil {
-					return e
-				}
-				saved = offset
-				last = time.Now()
-			}
-		}
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			log.Printf("job %s: transfer interrupted at %d of %d bytes: %s", id, offset, s.Size, transportReason(readErr))
-			return errTransport
-		}
-	}
-	if e = f.Sync(); e != nil {
-		return e
-	}
-	if offset != s.Size {
-		return errTransport
-	}
-	// A full-length .part can still have a broken final chunk. Record clean
-	// EOF and sync before a pause or restart can promote a reviewed file or volume.
-	if e = q.store.Mutate(id, func(j *Job) error {
-		j.Downloaded = j.VolumeOffset + offset
-		j.VolumeVerified = len(source.Parts) > 0 || j.ReviewKind != ""
-		return nil
-	}); e != nil {
-		return e
-	}
-	saved = offset
-	return nil
-}
 func (q *Queue) Action(id, action string, deleteData bool) error {
 	return q.action(id, action, deleteData, "")
 }
@@ -1104,7 +569,7 @@ func (q *Queue) action(id, action string, deleteData bool, revision string) erro
 			if action == "approve" || action == "reject" {
 				return errReview
 			}
-			return errors.New("job is archived")
+			return clientError("job is archived")
 		}
 		switch action {
 		case "reject":
@@ -1127,7 +592,7 @@ func (q *Queue) action(id, action string, deleteData bool, revision string) erro
 				return nil
 			}
 			if j.Status != "Queued" && j.Status != "Downloading" && j.Status != "Paused" {
-				return errors.New("job cannot be paused")
+				return clientError("job cannot be paused")
 			}
 			// Publish the last write with the pause, before the reader shuts down.
 			if active := q.active[id]; active != nil {
@@ -1153,7 +618,7 @@ func (q *Queue) action(id, action string, deleteData bool, revision string) erro
 				}
 				j.ReviewRevision++
 			} else if j.needsApproval() || (j.Status != "Paused" && j.Status != "Failed") {
-				return errors.New("job cannot be resumed")
+				return clientError("job cannot be resumed")
 			} else if j.Status == "Failed" {
 				j.TransferCosts = nil
 			}
@@ -1162,7 +627,7 @@ func (q *Queue) action(id, action string, deleteData bool, revision string) erro
 			j.RetryAt = 0
 			j.Error = ""
 		default:
-			return errors.New("unsupported job action")
+			return clientError("unsupported job action")
 		}
 		return nil
 	})

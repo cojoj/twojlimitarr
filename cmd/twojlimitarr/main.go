@@ -110,16 +110,21 @@ func run() error {
 	if hooks != nil {
 		workers.Go(func() { hooks.Run(ctx, provider) })
 	}
-	workers.Add(1)
-	go func() { defer workers.Done(); q.Run(ctx) }()
-	workers.Add(1)
-	go func() { defer workers.Done(); s.RunRetention(ctx, c.Retention) }()
+	workers.Go(func() { q.Run(ctx) })
+	workers.Go(func() { s.RunRetention(ctx, c.Retention) })
 	if c.RSSEnabled {
 		a.Discovery = adapter.NewDiscovery(a, c.RSSSince)
-		workers.Add(1)
-		go func() { defer workers.Done(); a.Discovery.Run(ctx) }()
+		workers.Go(func() { a.Discovery.Run(ctx) })
 	}
-	server := &http.Server{Handler: a, BaseContext: func(net.Listener) context.Context { return ctx }, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 150 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 * 1024}
+	server := &http.Server{
+		Handler:           a,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      150 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    32 * 1024,
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

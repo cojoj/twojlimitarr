@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -354,4 +355,19 @@ func (d *mazeShow) qualify(name string, id int, index tvIndex) *mazeTitle {
 		return nil
 	}
 	return &mazeTitle{ID: d.ID, Name: qualified, Review: !full}
+}
+
+func (q *Queue) verifyMazeTitle(ctx context.Context, src Source, shows []Series, show Series, index tvIndex) error {
+	if !q.limits.requiresQuote() || src.isUpgrade() || src.TVDB != show.TVDB {
+		return errSonarrCheck
+	}
+	index.enrich(ctx, show, q.tvTitles)
+	current, err := q.mazeTitles(ctx, shows, show, src.Season, index)
+	if err != nil || !slices.Contains(current, *src.MazeTitle) {
+		return errSonarrCheck
+	}
+	for _, title := range current {
+		index.add(show, seriesTitle{Title: title.Name, Season: src.Season})
+	}
+	return nil
 }

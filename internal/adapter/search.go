@@ -80,18 +80,16 @@ func number(p url.Values, key string) (int, error) {
 	}
 	n, e := strconv.Atoi(p.Get(key))
 	if e != nil || n < 0 || n > 9999 {
-		return 0, errors.New("invalid search number")
+		return 0, errInvalidNumber
 	}
 	return n, nil
 }
-func (a *App) searchTV(ctx context.Context, p url.Values) ([]Source, error) {
-	title := strings.TrimSpace(p.Get("q"))
+func (a *App) searchTV(ctx context.Context, p searchQuery) ([]Source, error) {
+	title, season, ep := p.title, p.season, p.episode
 	tvdb := p.Get("tvdbid")
-	season, _ := number(p, "season")
 	if p.Get("season") == "" {
 		season = anySeason
 	}
-	ep, _ := number(p, "ep")
 	seasonSearch := season > 0 && !p.Has("ep") && !episodeToken.MatchString(normalizeEpisodeTokens(title))
 	if m := episodePattern.FindStringSubmatch(title + "."); m != nil {
 		title = strings.TrimRight(m[1], " ._-")
@@ -109,26 +107,31 @@ func (a *App) searchTV(ctx context.Context, p url.Values) ([]Source, error) {
 	normalized := normalize(title)
 	index := indexTV(shows, a.tvTitles)
 	owner := index.owner(normalized, season)
-	matches := []Series{}
-	for _, s := range shows {
-		match := tvdb != "" && strconv.Itoa(s.TVDB) == tvdb
-		if tvdb == "" {
-			match = owner > 0 && s.ID == owner
+	var show *Series
+	for i := range shows {
+		s := &shows[i]
+		match := owner > 0 && s.ID == owner
+		if tvdb != "" {
+			match = strconv.Itoa(s.TVDB) == tvdb
 		}
-		if match {
-			matches = append(matches, s)
+		if !match {
+			continue
 		}
+		if show != nil {
+			return nil, nil
+		}
+		show = s
 	}
-	if len(matches) == 0 && len(index[normalized]) == 0 && strings.TrimSpace(p.Get("q")) != "" {
-		// A show outside the Sonarr library still gets a plain title search; the client judges the results.
-		return a.searchGeneral(ctx, p)
-	}
-	if len(matches) != 1 {
-		return []Source{}, nil
+	if show == nil {
+		// Only fall back for titles outside the library, never for ambiguous aliases.
+		if len(index[normalized]) == 0 && p.title != "" {
+			return a.searchGeneral(ctx, p)
+		}
+		return nil, nil
 	}
 	var targets upgradeTargets
 	if a.Config.SonarrUpgrades {
-		if !matches[0].Monitored {
+		if !show.Monitored {
 			return nil, nil
 		}
 		// A profile outage disables replacements but leaves confirmed missing episodes searchable.
@@ -136,81 +139,95 @@ func (a *App) searchTV(ctx context.Context, p url.Values) ([]Source, error) {
 		if err != nil {
 			profiles = nil
 		}
-		targets, e = a.Catalog.UpgradeTargets(ctx, matches[0], profiles)
+		targets, e = a.Catalog.UpgradeTargets(ctx, *show, profiles)
 		if e != nil {
 			return nil, errSonarrCheck
 		}
 	}
-	return a.searchEpisodes(ctx, index, shows, matches[0], season, ep, title, seasonSearch, targets)
+	return a.searchEpisodes(ctx, index, shows, *show, episodeQuery{
+		season: season, episode: ep, requested: title, wholeSeason: seasonSearch, targets: targets,
+	})
 }
 
-func (a *App) searchEpisodes(ctx context.Context, index tvIndex, shows []Series, show Series, season, ep int, requested string, seasonSearch bool, targets upgradeTargets) ([]Source, error) {
-	packs := seasonSearch && a.Config.SeasonPacksEnabled
+type episodeQuery struct {
+	season, episode int
+	requested       string
+	wholeSeason     bool // An omitted ep parameter can request a pack. An empty one cannot.
+	targets         upgradeTargets
+}
+
+func (q episodeQuery) suffix() string {
 	suffix := ""
-	if season != anySeason {
-		suffix += " S" + pad(season)
+	if q.season != anySeason {
+		suffix = " S" + pad(q.season)
 	}
-	if ep > 0 {
-		suffix += "E" + pad(ep)
+	if q.episode > 0 {
+		suffix += "E" + pad(q.episode)
 	}
-	if show.ID <= 0 || !targets.includes(season, ep) {
+	return suffix
+}
+
+func (a *App) searchEpisodes(ctx context.Context, index tvIndex, shows []Series, show Series, q episodeQuery) ([]Source, error) {
+	if show.ID <= 0 || !q.targets.includes(q.season, q.episode) {
 		return nil, nil
 	}
+	packs := q.wholeSeason && a.Config.SeasonPacksEnabled
 	names := index.enrich(ctx, show, a.tvTitles)
 	var queries []string
-	for _, title := range show.titles(season, names) {
-		if index.owner(normalize(title), season) == show.ID {
+	for _, title := range show.titles(q.season, names) {
+		if index.owner(normalize(title), q.season) == show.ID {
 			queries = append(queries, stripParens.Replace(title))
 		}
 	}
-	key := normalize(requested)
-	known := index.owner(key, season) == show.ID
+	key := normalize(q.requested)
+	known := index.owner(key, q.season) == show.ID
 	if known && key != normalize(show.Title) {
-		queries = append([]string{stripParens.Replace(requested)}, queries...)
+		queries = append([]string{stripParens.Replace(q.requested)}, queries...)
 	}
 	prefix := "tv:" + strconv.Itoa(show.ID) + ":" + strconv.Itoa(show.TVDB) + ":"
 	// Only explicit season searches get a private, augmented index. RSS shares its index.
 	var maze []mazeTitle
 	var guide *episodeGuide
-	if targets.includesMissing(season, ep) {
-		if len(shows) > 0 {
-			guide = a.Queue.episodeGuide(ctx, shows, show, season)
-		}
+	if len(shows) > 0 && q.targets.includesMissing(q.season, q.episode) {
+		guide = a.Queue.episodeGuide(ctx, shows, show, q.season)
 		var err error
-		maze, err = a.Queue.mazeTitles(ctx, shows, show, season, index)
+		maze, err = a.Queue.mazeTitles(ctx, shows, show, q.season, index)
 		if err != nil {
 			return nil, err
 		}
 	}
 	for i, title := range maze {
-		index.add(show, seriesTitle{Title: title.Name, Season: season})
+		index.add(show, seriesTitle{Title: title.Name, Season: q.season})
 		queries = slices.Insert(queries, min(i+1, len(queries)), title.Name)
 		prefix += fmt.Sprintf("maze:%d:%t:%d:%q:%q:", title.ID, title.Review, title.Count, title.Parent, title.Name)
 	}
-	correct := a.Queue.correctNumbers && guide != nil && (seasonSearch || guide.missing[ep].ID != 0)
-	queries = titleQueries(queries, suffix)
+	correct := a.Queue.correctNumbers && guide != nil && (q.wholeSeason || guide.missing[q.episode].ID != 0)
+	queries = titleQueries(queries, q.suffix())
 	// A search for E01 cannot find a file labeled E02. Reserve one
 	// query for the season, shared across individual episode requests.
 	seasonQuery := ""
-	if correct && ep > 0 && index.owner(normalize(show.Title), season) == show.ID {
-		if names := titleQueries([]string{stripParens.Replace(show.Title)}, " S"+pad(season)); len(names) > 0 {
+	if correct && q.episode > 0 && index.owner(normalize(show.Title), q.season) == show.ID {
+		if names := titleQueries([]string{stripParens.Replace(show.Title)}, " S"+pad(q.season)); len(names) > 0 {
 			seasonQuery = names[0]
 			queries = append(queries[:min(len(queries), maxTitleQueries-1)], seasonQuery)
 		}
 	}
 	var outsideSeason []Source
-	count := show.seasonCount(season)
+	count := show.seasonCount(q.season)
 	accept := func(query string, src *Source) bool {
 		owner, parsed := index.episode(src.mediaName())
-		if season != anySeason && season != parsed.season {
+		if q.season != anySeason && q.season != parsed.season {
 			return false
 		}
-		if owner.id != show.ID {
-			if owner.id != 0 {
-				return false
-			}
+		if known && q.season == anySeason && index.owner(key, parsed.season) != show.ID {
+			return false
+		}
+		if owner.id != 0 && owner.id != show.ID {
+			return false
+		}
+		if owner.id == 0 {
 			number, match := guide.identify(index, show, *src, parsed)
-			if match.ID == 0 || !targets.includesMissing(parsed.season, number) {
+			if match.ID == 0 || !q.targets.includesMissing(parsed.season, number) {
 				return false
 			}
 			if number != parsed.number {
@@ -225,7 +242,7 @@ func (a *App) searchEpisodes(ctx context.Context, index tvIndex, shows []Series,
 			}
 			src.VerifiedEpisode = match
 		}
-		if ep > 0 && ep != parsed.number || query == seasonQuery && !src.correctedEpisode() {
+		if q.episode > 0 && q.episode != parsed.number || query == seasonQuery && !src.correctedEpisode() {
 			return false
 		}
 		for i, title := range maze {
@@ -242,14 +259,12 @@ func (a *App) searchEpisodes(ctx context.Context, index tvIndex, shows []Series,
 		src.Season, src.Episode = parsed.season, parsed.number
 		// Upgrade filtering drops unknown episodes before grouping. They
 		// still disprove a complete release, even when hidden as singles.
-		if packs && a.Config.SeasonPackVariants && targets != nil && (src.Episode < 1 || src.Episode > count) {
+		if packs && a.Config.SeasonPackVariants && q.targets != nil && (src.Episode < 1 || src.Episode > count) {
 			outsideSeason = append(outsideSeason, *src)
 		}
 		return true
 	}
-	rows, err := a.collectQueries(ctx, prefix, queries, accept, func(src Source) bool {
-		return !known || season != anySeason || index.owner(key, src.Season) == show.ID
-	}, packs || correct, targets)
+	rows, err := a.collectQueries(ctx, prefix, queries, accept, packs || correct, q.targets)
 	if err != nil {
 		return nil, err
 	}
@@ -257,7 +272,7 @@ func (a *App) searchEpisodes(ctx context.Context, index tvIndex, shows []Series,
 		rows = a.Queue.filterCorrections(ctx, index, rows)
 	}
 	if packs && len(rows) > 1 {
-		rows, err = a.withSeasonPacks(ctx, index, show, season, rows, outsideSeason)
+		rows, err = a.withSeasonPacks(ctx, index, show, q.season, rows, outsideSeason)
 		if err != nil {
 			return nil, err
 		}
@@ -295,7 +310,7 @@ func titleQueries(titles []string, suffix string) []string {
 	return queries
 }
 
-func (a *App) collectQueries(ctx context.Context, prefix string, queries []string, accept func(string, *Source) bool, include func(Source) bool, collectAll bool, targets upgradeTargets) ([]Source, error) {
+func (a *App) collectQueries(ctx context.Context, prefix string, queries []string, accept func(string, *Source) bool, collectAll bool, targets upgradeTargets) ([]Source, error) {
 	var rows []Source
 	files := map[string]bool{}
 	for _, query := range queries {
@@ -315,11 +330,6 @@ func (a *App) collectQueries(ctx context.Context, prefix string, queries []strin
 			return nil, err
 		}
 		for _, src := range batch {
-			// A caller's season-scoped alias must not narrow the shared cache
-			// or let ineligible results consume the ranking and pagination limit.
-			if include != nil && !include(src) {
-				continue
-			}
 			if key := src.FileKey(); !files[key] {
 				files[key] = true
 				rows = append(rows, src)
@@ -351,13 +361,7 @@ func (a *App) search(ctx context.Context, key, query string, accept func(*Source
 	if err != nil {
 		return nil, err
 	}
-	out := rows[:0]
-	for _, row := range rows {
-		if !unavailable.contains(row) {
-			out = append(out, row)
-		}
-	}
-	return out, nil
+	return slices.DeleteFunc(rows, unavailable.contains), nil
 }
 
 func (a *App) providerSearch(ctx context.Context, key, query string, accept func(*Source) bool) ([]Source, error) {
@@ -395,7 +399,7 @@ func (a *App) providerCandidates(ctx context.Context, key, query string) (cached
 		return cached, nil
 	}
 	if !a.searches.allow(now, 60) {
-		return cachedSearch{}, errors.New("search rate limit reached")
+		return cachedSearch{}, clientError("search rate limit reached")
 	}
 	results, err := a.Provider.Search(ctx, query)
 	if err != nil {
@@ -415,10 +419,4 @@ func (a *App) providerCandidates(ctx context.Context, key, query string) (cached
 	return cached, nil
 }
 
-func pad(n int) string {
-	v := strconv.Itoa(n)
-	if n < 10 {
-		return "0" + v
-	}
-	return v
-}
+func pad(n int) string { return fmt.Sprintf("%02d", n) }

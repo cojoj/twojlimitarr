@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
-	"errors"
 	"fmt"
 	"path/filepath"
 	"regexp"
@@ -17,7 +16,8 @@ import (
 
 var Version = "dev"
 
-var ErrDisabled = errors.New("downloads are disabled")
+const ErrDisabled clientError = "downloads are disabled"
+
 var episodePattern = regexp.MustCompile(`(?i)^(.*?)\bS([0-9]{1,3})E([0-9]{1,4})([ ._-])`)
 var multiEpisode = regexp.MustCompile(`(?i)S[0-9]+E[0-9]+(?:[ ._-]*E[0-9]+|[ ._]*-[ ._]*[0-9]+)`)
 var sourceIDPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
@@ -63,6 +63,10 @@ func (s Source) episodeID() int {
 
 func (s Source) sameLibraryMatch(other Source) bool {
 	return s.Key() == other.Key() && s.episodeID() == other.episodeID()
+}
+
+func (s Source) singleVideo() bool {
+	return len(s.Parts) == 0 && videoFile(s.Filename)
 }
 
 func (s Source) correctedEpisode() bool {

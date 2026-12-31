@@ -22,7 +22,7 @@ func (s Source) checkArchive(enabled bool) error {
 	if len(s.Parts) == 0 {
 		if enabled {
 			if archive, media := archiveMatch(s.Filename); archive != nil || media != nil {
-				return errors.New("archive settings changed; search again")
+				return clientError("archive settings changed; search again")
 			}
 		}
 		return nil
@@ -31,10 +31,10 @@ func (s Source) checkArchive(enabled bool) error {
 		return nil
 	}
 	if !enabled {
-		return errors.New("archive extraction is disabled")
+		return clientError("archive extraction is disabled")
 	}
 	if s.joinedSize() > maxExtractedBytes {
-		return errors.New("download exceeds file limit")
+		return errFileLimit
 	}
 	return nil
 }
@@ -44,7 +44,17 @@ func (q *Queue) currentVolume(id string, s Source) (Source, error) {
 		return s, nil
 	}
 	j, err := q.store.Job(id)
-	if err != nil || j.SourceID != s.ID || j.Volume < 0 || j.Volume >= len(s.Parts) {
+	if err != nil {
+		return Source{}, errInterrupted
+	}
+	return j.currentVolume(s)
+}
+
+func (j Job) currentVolume(s Source) (Source, error) {
+	if len(s.Parts) == 0 {
+		return s, nil
+	}
+	if j.SourceID != s.ID || j.Volume < 0 || j.Volume >= len(s.Parts) {
 		return Source{}, errInterrupted
 	}
 	return s.volume(j.Volume), nil
@@ -109,26 +119,8 @@ func (q *Queue) processParts(ctx context.Context, j Job, s Source, folder string
 		}
 	}
 	for i, path := range paths {
-		info, err := q.root.Lstat(path)
-		if err == nil {
-			if s.SeasonPack && i >= j.Volume && !j.VolumeVerified {
-				return fail("unexpected unverified episode")
-			}
-			if !info.Mode().IsRegular() || info.Size() != s.Parts[i].Size {
-				return fail("unexpected archive volume")
-			}
-		} else {
-			if !errors.Is(err, os.ErrNotExist) || i < j.Volume {
-				return fail("missing completed archive volume")
-			}
-			if s.SeasonPack && s.transferCosts == nil && j.Server == nil && !j.VolumeVerified {
-				if err = q.checkSeasonPrices(ctx, j, &s); err != nil {
-					return err
-				}
-			}
-			if err = q.downloadVolume(ctx, j, &s, path, meter); err != nil {
-				return err
-			}
+		if err := q.stageVolume(ctx, j, &s, i, path, meter); err != nil {
+			return err
 		}
 		// A failed probe leaves the synced file and VolumeVerified intact.
 		// Retry can probe it again without paying for a second copy.
@@ -142,7 +134,7 @@ func (q *Queue) processParts(ctx context.Context, j Job, s Source, folder string
 		}
 		// Persist the next volume and clear the previous charge and validator
 		// together. A crash after rename can finish this step without a new POST.
-		if err = q.changePartial(ctx, j.ID, func(current *Job) error {
+		if err := q.changePartial(ctx, j.ID, func(current *Job) error {
 			current.Volume = i + 1
 			current.VolumeVerified = false
 			current.VolumeOffset += s.Parts[i].Size
@@ -167,25 +159,43 @@ func (q *Queue) processParts(ctx context.Context, j Job, s Source, folder string
 	return q.publishArchive(ctx, j.ID, s, folder, stage, paths)
 }
 
-func (q *Queue) downloadVolume(ctx context.Context, j Job, s *Source, path string, meter *transferMeter) error {
-	partial := path + ".part"
-	info, err := q.root.Lstat(partial)
+func (q *Queue) stageVolume(ctx context.Context, j Job, s *Source, i int, path string, meter *transferMeter) error {
+	size := s.Parts[i].Size
+	info, err := q.root.Lstat(path)
 	if err == nil {
-		if !info.Mode().IsRegular() || info.Size() > s.Parts[j.Volume].Size {
+		if s.SeasonPack && i >= j.Volume && !j.VolumeVerified {
+			return fail("unexpected unverified episode")
+		}
+		if !info.Mode().IsRegular() || info.Size() != size {
+			return fail("unexpected archive volume")
+		}
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) || i != j.Volume {
+		return fail("missing completed archive volume")
+	}
+	if s.SeasonPack && s.transferCosts == nil && j.Server == nil && !j.VolumeVerified {
+		if err := q.checkSeasonPrices(ctx, j, s); err != nil {
+			return err
+		}
+	}
+
+	partial := path + ".part"
+	info, err = q.root.Lstat(partial)
+	if err == nil {
+		if !info.Mode().IsRegular() || info.Size() > size {
 			return fail("invalid partial archive volume")
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-
 	if j.VolumeVerified {
-		if info == nil || info.Size() != s.Parts[j.Volume].Size {
+		if info == nil || info.Size() != size {
 			return fail("missing or incomplete verified archive volume")
 		}
 		return q.root.Rename(partial, path)
 	}
-
-	if !s.SeasonPack && j.Volume == 0 && j.Server == nil {
+	if !s.SeasonPack && i == 0 && j.Server == nil {
 		if err := q.checkParts(ctx, s, 1, nil); err != nil {
 			return err
 		}

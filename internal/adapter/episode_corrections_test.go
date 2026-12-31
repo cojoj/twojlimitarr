@@ -167,11 +167,11 @@ func TestCorrectionMustParse(t *testing.T) {
 func TestCorrectionScope(t *testing.T) {
 	f := setupCorrections(t)
 	ctx := t.Context()
-	rows, err := f.searchEpisodes(ctx, indexTV(f.c.shows, nil), nil, f.c.shows[0], 1, 2, "", false, nil)
+	rows, err := f.searchEpisodes(ctx, indexTV(f.c.shows, nil), nil, f.c.shows[0], episodeQuery{season: 1, episode: 2})
 	if err != nil || len(rows) != 0 || f.parses != 0 {
 		t.Fatal("RSS", rows, err)
 	}
-	rows, err = f.searchEpisodes(ctx, indexTV(f.c.shows, nil), f.c.shows, f.c.shows[0], 1, 0, "", true, upgradeTargets{{1, 2}: {FileID: 42}, {1, 3}: {}})
+	rows, err = f.searchEpisodes(ctx, indexTV(f.c.shows, nil), f.c.shows, f.c.shows[0], episodeQuery{season: 1, wholeSeason: true, targets: upgradeTargets{{1, 2}: {FileID: 42}, {1, 3}: {}}})
 	if err != nil || len(rows) != 0 || f.parses != 0 {
 		t.Fatal("upgrade", rows, err)
 	}
