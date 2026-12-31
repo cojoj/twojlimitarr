@@ -2,7 +2,6 @@ package adapter
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"path/filepath"
@@ -13,8 +12,8 @@ import (
 	"time"
 )
 
-var errSeasonOverlap = errors.New("season pack overlaps another download")
-var errSeasonUnavailable = errors.New("season pack is disabled or no longer eligible")
+const errSeasonOverlap clientError = "season pack overlaps another download"
+const errSeasonUnavailable clientError = "season pack is disabled or no longer eligible"
 
 type sonarrSeason struct {
 	Number     int  `json:"seasonNumber"`
@@ -25,6 +24,14 @@ type sonarrSeason struct {
 }
 
 func (show Series) seasonCount(number int) int {
+	count := show.monitoredEpisodeCount(number)
+	if count < 2 || count > maxVolumes {
+		return 0
+	}
+	return count
+}
+
+func (show Series) monitoredEpisodeCount(number int) int {
 	if !show.Monitored || number <= 0 {
 		return 0
 	}
@@ -33,7 +40,7 @@ func (show Series) seasonCount(number int) int {
 		if s.Number != number {
 			continue
 		}
-		if count != 0 || !s.Monitored || s.Statistics.Total < 2 || s.Statistics.Total > maxVolumes {
+		if count != 0 || !s.Monitored || s.Statistics.Total <= 0 {
 			return 0
 		}
 		count = s.Statistics.Total

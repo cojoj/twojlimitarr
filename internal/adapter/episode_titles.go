@@ -27,10 +27,6 @@ func resolutionBase(prefix string) string {
 	return normalize(m[1])
 }
 
-func (src Source) singleVideo() bool {
-	return len(src.Parts) == 0 && videoFile(src.Filename)
-}
-
 func episodeTitleKey(title string) string {
 	var b strings.Builder
 	for _, r := range norm.NFC.String(strings.ToLower(title)) {
@@ -56,7 +52,7 @@ type episodeGuide struct {
 // Sonarr's parser accepts the number even when the filename names a different
 // episode. Require a complete season listing to rule out duplicate titles.
 func (q *Queue) episodeGuide(ctx context.Context, shows []Series, show Series, season int) *episodeGuide {
-	if q.episodeTitles == nil || !show.Monitored || show.ID <= 0 || show.TVDB <= 0 || season <= 0 {
+	if q.episodeTitles == nil || show.ID <= 0 || show.TVDB <= 0 {
 		return nil
 	}
 	owners := 0
@@ -65,15 +61,7 @@ func (q *Queue) episodeGuide(ctx context.Context, shows []Series, show Series, s
 			owners++
 		}
 	}
-	count := 0
-	for _, s := range show.Seasons {
-		if s.Number == season {
-			if count != 0 || !s.Monitored || s.Statistics.Total <= 0 {
-				return nil
-			}
-			count = s.Statistics.Total
-		}
-	}
+	count := show.monitoredEpisodeCount(season)
 	if owners != 1 || count == 0 {
 		return nil
 	}
@@ -141,4 +129,29 @@ func (g *episodeGuide) titleNumber(tail string) int {
 		}
 	}
 	return found
+}
+
+func (q *Queue) verifyEpisodeTitle(ctx context.Context, src Source, shows []Series, show Series, index tvIndex) error {
+	if !q.limits.requiresQuote() || src.TVDB != show.TVDB {
+		return errSonarrCheck
+	}
+	index.enrich(ctx, show, q.tvTitles)
+	owner, ep := index.episode(src.Filename)
+	if owner.id != 0 || ep.season != src.Season {
+		return errSonarrCheck
+	}
+	guide := q.episodeGuide(ctx, shows, show, ep.season)
+	number, match := guide.identify(index, show, src, ep)
+	if match != src.VerifiedEpisode || number != src.Episode {
+		return errSonarrCheck
+	}
+	if src.correctedEpisode() {
+		if !q.correctNumbers || ep.number == number || correctedFilename(src.Filename, number) != src.ImportName ||
+			!q.validCorrection(ctx, src, ep.number) {
+			return errSonarrCheck
+		}
+	} else if ep.number != number {
+		return errSonarrCheck
+	}
+	return nil
 }

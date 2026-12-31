@@ -4,6 +4,8 @@ import (
 	"crypto/subtle"
 	"net"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 )
@@ -97,4 +99,31 @@ func limited(w http.ResponseWriter) {
 }
 func forbidden(w http.ResponseWriter) {
 	send(w, 403, map[string]string{"error": "insufficient permission"}, "application/json")
+}
+
+// Check the effective request after form fields have overridden query parameters.
+func (a *App) allowSab(role access, r *http.Request, p url.Values) bool {
+	if role == downloadAccess && p.Get("del_files") == "1" && !a.Config.AllowDownloadDelete {
+		// Arr requests file deletion even for a failed grab with no files.
+		// Only acknowledge a single such history entry, as metadata only.
+		j, err := a.Store.Job(p.Get("value"))
+		if err != nil || !j.reportedFailure() || p.Get("mode") != "history" || p.Get("name") != "delete" {
+			return false
+		}
+		p.Del("del_files")
+	}
+	decision := p.Get("name") == "approve" || p.Get("name") == "delete" && p.Has("review_revision")
+	if decision {
+		return r.Header.Get("X-Api-Key") != "" && role == adminAccess && r.Method == http.MethodPost && p.Get("mode") == "queue" && jobIDPattern.MatchString(p.Get("value"))
+	}
+	// Queue actions also recheck approval under the store lock.
+	if p.Get("name") == "resume" && (role != adminAccess || strings.Contains(p.Get("value"), ",")) && (p.Get("mode") == "queue" || p.Get("mode") == "history") {
+		for id := range strings.SplitSeq(p.Get("value"), ",") {
+			j, err := a.Store.Job(id)
+			if err != nil || j.needsApproval() {
+				return false
+			}
+		}
+	}
+	return true
 }

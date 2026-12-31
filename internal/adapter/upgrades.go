@@ -2,7 +2,6 @@ package adapter
 
 import (
 	"context"
-	"errors"
 	"net/url"
 	"strconv"
 )
@@ -43,8 +42,8 @@ func (targets upgradeTargets) includesMissing(season, episode int) bool {
 	return false
 }
 
-var errUpgradeConflict = errors.New("another release for this title is still in the queue or history")
-var errUpgrade = errors.New("quality upgrade is disabled or no longer eligible")
+const errUpgradeConflict clientError = "another release for this title is still in the queue or history"
+const errUpgrade clientError = "quality upgrade is disabled or no longer eligible"
 
 type quality struct {
 	ID int `json:"id"`
@@ -210,7 +209,7 @@ func (a *App) bindUpgrades(rows []Source, targets upgradeTargets) ([]Source, err
 			continue
 		}
 		if target != (upgradeTarget{}) {
-			if src.VerifiedEpisode.ID != 0 || src.MazeTitle != nil || !videoFile(src.Filename) || len(src.Parts) != 0 {
+			if src.VerifiedEpisode.ID != 0 || src.MazeTitle != nil || !src.singleVideo() {
 				continue
 			}
 			src.Upgrade = target

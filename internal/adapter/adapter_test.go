@@ -101,7 +101,7 @@ func responseFor(b []byte, status int, headers map[string]string) *http.Response
 	}
 	return &http.Response{StatusCode: status, Header: h, ContentLength: int64(len(b)), Body: io.NopCloser(bytes.NewReader(b))}
 }
-func fixture(t *testing.T) (*App, *fakeProvider, *fakeCatalog) {
+func fixture(t testing.TB) (*App, *fakeProvider, *fakeCatalog) {
 	t.Helper()
 	dir := t.TempDir()
 	s, e := OpenStore(filepath.Join(dir, "state.db"))
@@ -761,10 +761,23 @@ func TestHTTPBodyLimitsAndSafeErrors(t *testing.T) {
 	if !bytes.Contains(b, []byte("request body too large")) {
 		t.Fatal(string(b))
 	}
-	if strings.Contains(publicError(errors.New("https://secret.invalid/token")), "secret") {
-		t.Fatal("raw upstream error leaked")
+}
+
+func TestPublicErrorOnlyExposesExplicitMessages(t *testing.T) {
+	if got := publicError(errInvalidQuery); got != "invalid search query" {
+		t.Fatal(got)
+	}
+	for _, err := range []error{
+		errors.New("https://secret.invalid/token"),
+		errors.New(errInvalidQuery.Error()),
+		fmt.Errorf("upstream token: %w", errInvalidQuery),
+	} {
+		if got := publicError(err); got != "adapter request failed; upstream or state unavailable" {
+			t.Fatalf("unexpected public message %q", got)
+		}
 	}
 }
+
 func TestConfigDefaultsAndValidation(t *testing.T) {
 	t.Setenv("PREFERRED_HOSTS", "")
 	t.Setenv("HOST_FALLBACK_ENABLED", "")

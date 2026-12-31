@@ -3,21 +3,23 @@ package adapter
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"strings"
 )
 
 var (
-	errHostsUnavailable    = fail("TwojLimit rejected all matching hosts")
-	errReleaseUnavailable  = fail("release unavailable on all checked hosts")
-	errRecentlyUnavailable = errors.New("release recently unavailable; search for another release")
-	errGrabConflict        = errors.New("another grab already owns this download")
+	errHostsUnavailable   = fail("TwojLimit rejected all matching hosts")
+	errReleaseUnavailable = fail("release unavailable on all checked hosts")
+)
+
+const (
+	errRecentlyUnavailable clientError = "release recently unavailable; search for another release"
+	errGrabConflict        clientError = "another grab already owns this download"
 )
 
 // An inferred directory does not mean that Arr owns the grab. Remember the
 // original release even if fallback later pins a different source.
 func (src Source) recoveryID(category string) string {
-	if src.SeasonPack || src.correctedEpisode() || len(src.Parts) != 0 || !videoFile(src.Filename) {
+	if src.SeasonPack || src.correctedEpisode() || !src.singleVideo() {
 		return ""
 	}
 	if src.SeriesID > 0 && category == "tv" || src.MovieID > 0 && category == "movies" {
