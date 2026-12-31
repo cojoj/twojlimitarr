@@ -60,24 +60,18 @@ func (m mirror) rank(hosts []string) int {
 func (s Source) primary() mirror { return mirror{s.URL, s.Host} }
 
 func (s Source) sharesFile(other Source) bool {
-	if len(s.Parts) > 0 || len(other.Parts) > 0 {
-		// A pre-upgrade reference may identify just one volume of this set.
-		urls := map[string]bool{s.URL: true}
-		for _, p := range s.Parts {
-			urls[p.URL] = true
-		}
-		for _, m := range s.Mirrors {
-			urls[m.URL] = true
-		}
-		return urls[other.URL] || slices.ContainsFunc(other.Parts, func(p SearchRow) bool { return urls[p.URL] }) || slices.ContainsFunc(other.Mirrors, func(m mirror) bool { return urls[m.URL] })
-	}
-	if s.Filename != other.Filename || s.Size != other.Size {
+	// A pre-upgrade reference may identify just one volume of a set.
+	if len(s.Parts) == 0 && len(other.Parts) == 0 && (s.Filename != other.Filename || s.Size != other.Size) {
 		return false
 	}
-	contains := func(raw string) bool {
-		return other.URL == raw || slices.ContainsFunc(other.Mirrors, func(m mirror) bool { return m.URL == raw })
+	urls := sourceURLs{sourceURLKey(s.URL): true}
+	for _, p := range s.Parts {
+		urls[sourceURLKey(p.URL)] = true
 	}
-	return contains(s.URL) || slices.ContainsFunc(s.Mirrors, func(m mirror) bool { return contains(m.URL) })
+	for _, m := range s.Mirrors {
+		urls[sourceURLKey(m.URL)] = true
+	}
+	return urls.contains(other)
 }
 
 func (s *Source) addMirror(m mirror, hosts []string) {
@@ -195,7 +189,7 @@ func (q *Queue) pinHost(ctx context.Context, id string, src, next Source, copyID
 	return next, err
 }
 
-func (q *Queue) checkMirrors(ctx context.Context, src Source) (Source, FileQuote, error) {
+func (q *Queue) checkMirrors(ctx context.Context, src Source, workerID string) (Source, FileQuote, error) {
 	for i := range src.Mirrors {
 		if err := ctx.Err(); err != nil {
 			return Source{}, FileQuote{}, err
@@ -207,6 +201,9 @@ func (q *Queue) checkMirrors(ctx context.Context, src Source) (Source, FileQuote
 		}
 		if err != nil {
 			return Source{}, FileQuote{}, fail("TwojLimit could not check selected download")
+		}
+		if err := q.observePrice(workerID, src, 0, 0, quotedCost(quote.Charge)); err != nil {
+			return Source{}, FileQuote{}, err
 		}
 		return next, quote, nil
 	}

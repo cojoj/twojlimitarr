@@ -48,12 +48,14 @@ func TestSingleFileRetryAfterRestart(t *testing.T) {
 				}
 				reopenStore(t, a)
 				q.client.Transport, q.validate = transport, validate
-				if err := q.Action(id, "retry", false); err != nil {
-					t.Fatal(err)
-				}
 				wantBytes := int64(len(testData))
 				if tc.tail == nil {
 					wantBytes = 0
+					if err := q.Action(id, "retry", false); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					approveRetry(t, a, id)
 				}
 				if got := job(t, a, id).queuedBytes(); got != wantBytes {
 					t.Fatalf("queued bytes %d, want %d", got, wantBytes)

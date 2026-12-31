@@ -332,7 +332,7 @@ func (q *Queue) writeDownload(ctx context.Context, j Job, source Source, part, v
 	}
 	// A full-length .part can still have a broken final chunk. Record clean
 	// EOF and sync before a pause or restart can promote the file.
-	if e = q.store.Mutate(id, func(j *Job) error {
+	if e = q.changePartial(ctx, id, func(j *Job) error {
 		j.Downloaded = j.VolumeOffset + offset
 		j.VolumeVerified = true
 		return nil

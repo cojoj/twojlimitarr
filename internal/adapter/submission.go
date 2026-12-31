@@ -43,6 +43,11 @@ func (q *Queue) planTransfer(ctx context.Context, j Job, src *Source, fresh bool
 		quote.Server = true
 	} else {
 		quote, err = q.provider.Check(ctx, file)
+		if err == nil {
+			if err := q.observePrice(j.ID, *src, j.Volume, j.Volume, quotedCost(quote.Charge)); err != nil {
+				return transferPlan{}, err
+			}
+		}
 	}
 	offline := errors.Is(err, errFileUnavailable)
 	var staging serverProvider
@@ -70,7 +75,7 @@ func (q *Queue) planTransfer(ctx context.Context, j Job, src *Source, fresh bool
 	case fresh && offline && len(src.Mirrors) == 0 && q.failureRecovery:
 		return transferPlan{}, errHostsUnavailable
 	case fresh && offline && q.hostFallback && len(src.Mirrors) > 0 && len(src.Parts) == 0:
-		file, quote, err = q.checkMirrors(ctx, *src)
+		file, quote, err = q.checkMirrors(ctx, *src, j.ID)
 		if err != nil {
 			return transferPlan{}, err
 		}
@@ -93,7 +98,7 @@ func (q *Queue) planTransfer(ctx context.Context, j Job, src *Source, fresh bool
 		}
 		server, err = serverTransferFor(files, file, j.PendingCopyID)
 		if err != nil {
-			if j.ReviewKind != "" && j.PendingCopyID == "" {
+			if j.PendingCopyID == "" {
 				return transferPlan{}, listingConflict(files, *src, j.Volume, err)
 			}
 			return transferPlan{}, err
@@ -102,8 +107,12 @@ func (q *Queue) planTransfer(ctx context.Context, j Job, src *Source, fresh bool
 			return transferPlan{}, errServerMissing
 		}
 		if server.ID != "" && j.PendingCopyID == "" {
-			// A budget pause or restart must not turn a known copy into a purchase.
-			if err := q.changePartial(ctx, j.ID, func(current *Job) error {
+			// Save copy evidence even when a pause or deletion cancelled the worker.
+			if err := q.store.Mutate(j.ID, func(current *Job) error {
+				if current.SourceID != j.SourceID || current.Volume != j.Volume ||
+					current.Server != nil || current.PendingCopyID != "" {
+					return errInterrupted
+				}
 				current.PendingCopyID = server.ID
 				return nil
 			}); err != nil {
@@ -128,6 +137,23 @@ func (q *Queue) submit(ctx context.Context, id string, src *Source, fresh bool) 
 	}
 	file, quote, server := plan.file, plan.quote, plan.server
 	reuse := server != nil && server.ID != ""
+	cost := quotedCost(quote.Charge)
+	if reuse {
+		cost = 0
+	}
+	if len(src.Parts) == 0 {
+		if err := q.checkPrices(ctx, id, 0, []int64{cost}); err != nil {
+			return "", nil, err
+		}
+	} else {
+		if len(src.transferCosts) != len(src.Parts) {
+			return "", nil, errReview
+		}
+		src.transferCosts[j.Volume] = cost
+		if err := q.checkPrices(ctx, id, j.Volume, src.transferCosts); err != nil {
+			return "", nil, err
+		}
+	}
 	if src.SeasonPack {
 		if err := q.seasonBudget(ctx, id, *src, quote, reuse); err != nil {
 			return "", nil, err
@@ -140,9 +166,6 @@ func (q *Queue) submit(ctx context.Context, id string, src *Source, fresh bool) 
 	charge, err := q.transferCost(quote)
 	if err != nil {
 		return "", nil, err
-	}
-	if j.ReviewKind != "" && !src.SeasonPack && (!j.quoted(*src) || charge > j.TransferCosts[0]) {
-		return "", nil, errReviewPrice
 	}
 	if !src.SeasonPack && q.limits.Reserve > 0 && charge > 0 {
 		if err := q.checkBalance(ctx, charge); err != nil {

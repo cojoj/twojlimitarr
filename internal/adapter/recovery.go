@@ -63,7 +63,7 @@ func (q *Queue) RetireDisabledRecovery() error {
 // A retry may have reset AttemptID. Any prior reservation, even one whose
 // response was lost, rules out automatic replacement.
 func (s *Store) neverSubmitted(j Job) bool {
-	if j.AttemptID != 0 || j.Server != nil || j.Downloaded != 0 || j.Validator != "" {
+	if len(j.PriorCosts) != 0 || j.AttemptID != 0 || j.Server != nil || j.Downloaded != 0 || j.Validator != "" {
 		return false
 	}
 	var submitted bool
@@ -75,11 +75,11 @@ func (j Job) reportedFailure() bool {
 	return j.Archived && j.Status == "Failed" && j.RecoverySourceID != "" && j.UnavailableUntil != 0
 }
 
-type unavailableFiles map[string]bool
+type sourceURLs map[string]bool
 
 // Only compare the scheme and authority case-insensitively. Keep the
 // original path, escaping, query and fragment byte-for-byte, including signatures.
-func cooldownKey(raw string) string {
+func sourceURLKey(raw string) string {
 	scheme, rest, ok := strings.Cut(raw, "://")
 	if !ok {
 		return raw
@@ -99,26 +99,26 @@ func cooldownKey(raw string) string {
 	return scheme + "://" + host + rest[end:]
 }
 
-func (files unavailableFiles) contains(src Source) bool {
+func (files sourceURLs) contains(src Source) bool {
 	if len(files) == 0 {
 		return false
 	}
 	for _, m := range src.Mirrors {
-		if files[cooldownKey(m.URL)] {
+		if files[sourceURLKey(m.URL)] {
 			return true
 		}
 	}
 	for _, part := range src.Parts {
-		if files[cooldownKey(part.URL)] {
+		if files[sourceURLKey(part.URL)] {
 			return true
 		}
 	}
-	return files[cooldownKey(src.URL)]
+	return files[sourceURLKey(src.URL)]
 }
 
 // Keep rejected links out of warm search results and RSS even after Arr
 // removes the history entry. The original source includes every checked mirror.
-func (s *Store) unavailableFiles(now int64) (unavailableFiles, error) {
+func (s *Store) unavailableFiles(now int64) (sourceURLs, error) {
 	if now == 0 {
 		return nil, nil
 	}
@@ -139,9 +139,9 @@ func (s *Store) unavailableFiles(now int64) (unavailableFiles, error) {
 		if err := json.Unmarshal(raw, &src); err != nil {
 			return nil, err
 		}
-		files[cooldownKey(src.URL)] = true
+		files[sourceURLKey(src.URL)] = true
 		for _, m := range src.Mirrors {
-			files[cooldownKey(m.URL)] = true
+			files[sourceURLKey(m.URL)] = true
 		}
 	}
 	return files, rows.Err()

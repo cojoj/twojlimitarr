@@ -17,7 +17,7 @@ twojlimitarr_api() {
 twojlimitarr_api 'http://127.0.0.1:8486/api?mode=queue&output=json'
 ```
 
-For an ordinary pause, fix the cause before resuming. Resuming a failed pack accepts fresh prices for remaining episodes. Completed jobs can block another grab until removed. Verify import first.
+For an ordinary pause, fix the cause before resuming. Resume can continue polling a submitted server job or validate files already saved and synced. If another charge is possible, use the [approval queue](#approval-queue). Completed jobs can block another grab until removed. Verify import first.
 
 ```sh
 twojlimitarr_api 'http://127.0.0.1:8486/api?mode=queue&name=resume&value=<job-id>'
@@ -25,7 +25,7 @@ twojlimitarr_api 'http://127.0.0.1:8486/api?mode=queue&name=resume&value=<job-id
 
 ## Approval queue
 
-TVmaze reviews, numbering corrections and season variants require admin approval. Resume and retry cannot approve them. Use the helper above to list pending reviews.
+Possible repeat purchases, price increases, TVmaze reviews, numbering corrections and season variants require admin approval. Resume and retry cannot approve them. Use the helper above to list pending reviews.
 
 ```sh
 base=http://127.0.0.1:8486/api/v1/approvals
@@ -34,15 +34,23 @@ twojlimitarr_api "$base?offset=0&limit=50"
 
 Compare each `filename`, `import_filename` and episode ID with Sonarr. Check the maximum remaining cost (`max_transfer_bytes`). A missing quote (`null`) blocks approval. If `prior_charge_possible` is true, verify charges in TwojLimit before risking a second payment.
 
+For a retry, check `retry_reason`, `retry_part` and `completed_parts`. Compare each file’s `previous_transfer_bytes` with its `max_transfer_bytes`. A higher price requires a preview, even if a different part became cheaper. A zero ceiling prevents a paid fallback if a free copy disappears. A failed or cancelled preview that finds a lower price invalidates the old revision. Check `can_approve` before deciding.
+
+Check the ordered Sonarr episode IDs for season packs. A changed mapping blocks further purchases and publication. Restore the original mapping to finish staged files.
+
 Use the same entry's `job_id` and numeric `review_revision`. Choose one action.
 
 ```sh
 twojlimitarr_api --json '{"review_revision":<revision>}' "$base/<job-id>/approve"
 ```
 
-- `approve` queues this revision within its per-file price limits. The worker rechecks prices and budget before spending.
+- `approve` queues this revision within its per-file price limits. A new interruption can require another decision. The worker rechecks prices and budget before spending.
 - Replace `approve` with `preview` to refresh quotes without purchasing. Review the new revision before deciding. On HTTP 409, read the queue again.
 - Use `reject` for untouched jobs. After prior activity, check charges and staged files before removing a pending review by admin POST to `/api?mode=queue&name=delete&value=<job-id>&review_revision=<revision>`. Omit `del_files` to keep files.
+
+A conflicting server listing requires a unique finished match to resume that job. Deleting or rejecting a job preserves unresolved charges, free-copy ceilings and conflicts across history cleanup. A new grab may reuse a finished match. A paid fallback requires review. Wait for any in-flight lookup to finish before grabbing again.
+
+The adapter compares filename, byte size and source URL, including known grouped mirrors. Scheme and host case and default ports are ignored. Paths, escaping and query strings must match exactly. A changed link outside the group may go unrecognized.
 
 ## Transfer API
 
@@ -74,6 +82,10 @@ Set `WEBHOOK_URL_FILE` or `WEBHOOK_URL` to a trusted JSON POST receiver. Optiona
 
 ## Upgrades and rollback
 
-After [backing up](../README.md#updating-and-backups), change the image tag in Compose and run `docker compose pull && docker compose up -d --wait`. Migrations run at startup. After upgrading to schema 10 (0.22.0), preview and approve older unfinished title reviews and corrections. Read-only containers need writable `/tmp` as shown in [compose.yaml](../compose.yaml). When upgrading from 0.1.1, rotate the admin key and update clients.
+After [backing up](../README.md#updating-and-backups), change the image tag in Compose and run `docker compose pull && docker compose up -d --wait`. Migrations run at startup.
+
+Version 0.23.0 upgrades the database to schema 11. Check the [approval queue](#approval-queue) for unfinished purchases. Older records lack part numbers, so even a job waiting for a daily reset may require review. Preview and approve title reviews again if the upgrade discovers earlier attempts. Previously purged history cannot be reconstructed.
+
+After upgrading to schema 10 (0.22.0), preview and approve older unfinished title reviews and corrections. Read-only containers need writable `/tmp` as shown in [compose.yaml](../compose.yaml). When upgrading from 0.1.1, rotate the admin key and update clients.
 
 To roll back, stop the adapter, restore the matching pre-upgrade state and restart the previous image. Restoring rewinds the spending ledger and discards newer jobs. Check outstanding charges before resuming.

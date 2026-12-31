@@ -314,7 +314,9 @@ func TestFailureRecoveryStaysPaused(t *testing.T) {
 				if reason != "manual retry" && p.resolves.Load() != 1 {
 					t.Fatal("expected a submission")
 				}
-				if err := q.Action(id, "retry", false); err != nil {
+				if reason == "uncertain" {
+					approveRetry(t, a, id)
+				} else if err := q.Action(id, "retry", false); err != nil {
 					t.Fatal(err)
 				}
 				q.failureRecovery = true

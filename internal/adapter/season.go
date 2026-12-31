@@ -211,7 +211,7 @@ func (q *Queue) checkSeason(ctx context.Context, s *Source, show Series, index t
 	if len(ids) != len(s.Parts) {
 		return errSeasonUnavailable
 	}
-	if s.reviewKind() == reviewMaze {
+	if s.Variant == nil {
 		if !validReviewEpisodes(ids, len(s.Parts)) || s.reviewEpisodes != nil && !slices.Equal(s.reviewEpisodes, ids) {
 			return errSeasonUnavailable
 		}

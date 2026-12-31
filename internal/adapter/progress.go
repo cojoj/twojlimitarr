@@ -94,9 +94,9 @@ func (m *transferMeter) snapshot() (id string, offset int64, rate float64) {
 }
 
 func (j Job) queuedBytes() int64 {
-	// Unverified full files must restart even if they have a validator.
+	// A full-length partial still needs a clean response.
 	if !j.VolumeVerified && (j.Validator == "" || j.Downloaded >= j.Size) {
-		return j.Size - j.VolumeOffset
+		return max(0, j.Size-j.VolumeOffset)
 	}
 	return max(0, j.Size-j.Downloaded)
 }

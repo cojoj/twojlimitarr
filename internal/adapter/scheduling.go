@@ -190,7 +190,7 @@ func (q *Queue) failBlockedLocked(id string, cause error, conflicts []serverFile
 		if j.Status != "Queued" || j.Archived {
 			return errInterrupted
 		}
-		if conflicts != nil && j.ReviewKind != "" {
+		if conflicts != nil {
 			src, err := q.store.Source(j.SourceID)
 			if err != nil {
 				return err

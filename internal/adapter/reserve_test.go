@@ -137,6 +137,9 @@ func TestReserveReconciliationDefersCrashRecovery(t *testing.T) {
 	if err := q.checkBalance(t.Context(), provider.charge); err != nil {
 		t.Fatal(err)
 	}
+	if err := q.checkPrices(t.Context(), id, 0, []int64{provider.charge}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := q.reserveDownload(t.Context(), id, int64(len(testData)), provider.charge, nil, &provider.charge, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +235,14 @@ func TestReserveAfterDailyLimit(t *testing.T) {
 			if !r.ReviewRequired || r.Estimated != nil || j.Status != "Failed" || !strings.Contains(j.Error, "--reconcile-balance") || j.RetryAt != 0 || p.resolves.Load() != 1 {
 				t.Fatal("unconfirmed spending did not block submission", r, j.Status, j.Error)
 			}
-			if err := q.Action(old, "delete", true); err != nil {
+			if scenario == "uncertain" {
+				if decision(a, old, "reject", job(t, a, old).ReviewRevision) != 409 {
+					t.Fatal("rejected uncertain charge")
+				}
+				if err := q.action(old, "delete", true, "1"); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := q.Action(old, "delete", true); err != nil {
 				t.Fatal(err)
 			}
 			if err := a.Store.prune(time.Now().Add(48 * time.Hour)); err != nil {

@@ -246,15 +246,20 @@ func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int
 	if !j.approvedFor(src) {
 		return 0, errReview
 	}
+	cost := quotedCost(quoted)
+	reuse := server != nil && server.ID != ""
+	if reuse {
+		cost = 0
+	}
+	if j.Volume < 0 || j.Volume >= len(j.TransferCosts) || j.TransferCosts[j.Volume] != cost || charge > 0 && charge != cost {
+		return 0, errReviewPrice
+	}
 	if j.ReviewKind != "" {
-		if j.Volume >= len(j.TransferCosts) || !q.limits.requiresQuote() || j.AttemptID != 0 || j.VolumeVerified {
+		if !j.canQuote(q.limits) || cost < 0 || j.AttemptID != 0 || j.VolumeVerified {
 			return 0, errReview
 		}
 		if bound, held := j.ReviewCopies[j.Volume]; held && (server == nil || server.ID != bound) {
 			return 0, errReview
-		}
-		if charge > j.TransferCosts[j.Volume] {
-			return 0, errReviewPrice
 		}
 	}
 	if j.PendingCopyID != "" && (server == nil || server.ID != j.PendingCopyID) {
@@ -277,8 +282,18 @@ func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int
 	if !cutoff.IsZero() && !now.Add(apiTimeout).Before(cutoff) {
 		return 0, &budgetPause{until: cutoff.Unix(), message: rolloverMessage}
 	}
+	var before reservationSnapshot
+	if !cutoff.IsZero() {
+		if err := before.capture(tx, now, src.volume(j.Volume)); err != nil {
+			return 0, fail("could not check transfer accounting")
+		}
+	}
 	if err := reserveUTC(tx, now, size, q.dailyBytes); err != nil {
 		return 0, err
+	}
+	// Keep the evidence in the same transaction as the reservation.
+	if err := recordPurchase(tx, src.volume(j.Volume), id, cost); err != nil {
+		return 0, fail("could not record purchase")
 	}
 	// Record direct submissions even without GiB limits. A zero-byte entry
 	// protects restart recovery without adding unpriced spending to the budget.
@@ -322,18 +337,8 @@ func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int
 	}
 	// Recheck after a potentially slow commit.
 	if !cutoff.IsZero() && !q.now().Add(apiTimeout).Before(cutoff) {
-		if project {
-			// No POST will be sent for this reservation.
-			if _, err := s.db.Exec("UPDATE transfer_balance SET available=available+? WHERE id=1", charge); err != nil {
-				return 0, fail("could not release transfer balance")
-			}
-		}
-		if server != nil {
-			j.PendingCopyID = server.ID
-			j.Server = nil
-			if err := writeJob(s.db, j); err != nil {
-				return 0, fail("could not defer server download")
-			}
+		if err := before.restore(s, j, now); err != nil {
+			return 0, fail("could not defer download")
 		}
 		return 0, &budgetPause{until: cutoff.Unix(), message: rolloverMessage}
 	}

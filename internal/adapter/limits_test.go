@@ -132,6 +132,10 @@ func TestMidnightDuringBudgetCommit(t *testing.T) {
 			if _, err := q.resolve(t.Context(), id, &src, false); err == nil || p.resolves.Load() != 0 {
 				t.Fatal("sent a download using yesterday's reservation")
 			}
+			var evidence int
+			if err := a.Store.db.QueryRow("SELECT count(*) FROM retry_files").Scan(&evidence); err != nil || evidence != 0 || !a.Store.neverSubmitted(job(t, a, id)) {
+				t.Fatal("cancelled reservation counted as possible charge", evidence, err)
+			}
 			if _, err := q.resolve(t.Context(), id, &src, false); err != nil || p.resolves.Load() != 1 {
 				t.Fatal("fresh reservation failed", err)
 			}
@@ -161,9 +165,7 @@ func TestRetryInterruptedBeforeReservation(t *testing.T) {
 	if job(t, a, id).Status != "Failed" || p.resolves.Load() != 1 {
 		t.Fatal("expected failure after acceptance")
 	}
-	if err := q.Action(id, "resume", false); err != nil {
-		t.Fatal(err)
-	}
+	approveRetry(t, a, id)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	q.provider = cancelDuringCheck{p, cancel}
@@ -216,9 +218,7 @@ func TestInterruptedDirectUpgrade(t *testing.T) {
 				if j.Status != "Failed" || !strings.Contains(j.Error, "check TwojLimit") || p.resolves.Load() != 0 {
 					t.Fatal("interrupted direct request was not held for review", j.Status, j.Error, p.resolves.Load())
 				}
-				if err := a.Queue.Action(id, "retry", false); err != nil {
-					t.Fatal(err)
-				}
+				approveRetry(t, a, id)
 			}
 			a.Queue.Process(t.Context(), id)
 			if j := job(t, a, id); j.Status != "Completed" || p.resolves.Load() != 1 {
@@ -310,8 +310,8 @@ func TestDirectRestartAfterFallback(t *testing.T) {
 					}
 				} else if j.Status != "Failed" || !strings.Contains(j.Error, "check TwojLimit") {
 					t.Fatal("submitted job was not held for review", j.Status, j.Error)
-				} else if len(q.Webhooks.events) != 1 {
-					t.Fatal("expected one recovery alert across two restarts")
+				} else if len(q.Webhooks.events) != 2 || (<-q.Webhooks.events).Event != "approval.required" {
+					t.Fatal("expected one approval and one failure alert across two restarts")
 				} else if event := <-q.Webhooks.events; event.Event != "download.failed" || event.JobID != id || !strings.Contains(event.Message, "Check TwojLimit") {
 					t.Fatal("wrong recovery alert", event)
 				}
@@ -598,9 +598,7 @@ func TestUncertainTransferSurvivesRestart(t *testing.T) {
 	if j := job(t, a, id); j.Status != "Failed" || !strings.Contains(j.Error, "uncertain") {
 		t.Fatal(j)
 	}
-	if err := q.Action(id, "retry", false); err != nil {
-		t.Fatal(err)
-	}
+	approveRetry(t, a, id)
 	q.Process(t.Context(), id)
 	if p.resolves.Load() != 1 || job(t, a, id).Status != "Paused" {
 		t.Fatal("unconfirmed charge was spent again")
@@ -619,9 +617,7 @@ func TestAcceptedRequestStillCountsAfterTransferFailure(t *testing.T) {
 	if j := job(t, a, id); j.Status != "Failed" || p.resolves.Load() != 1 {
 		t.Fatal(j)
 	}
-	if err := q.Action(id, "resume", false); err != nil {
-		t.Fatal(err)
-	}
+	approveRetry(t, a, id)
 	q.Process(t.Context(), id)
 	if j := job(t, a, id); j.Status != "Paused" || j.RetryAt == 0 || p.resolves.Load() != 1 {
 		t.Fatal("retry exceeded the daily budget", j)

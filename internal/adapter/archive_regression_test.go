@@ -350,9 +350,7 @@ func TestArchiveRejectedPrefixRetry(t *testing.T) {
 				t.Fatal(j)
 			}
 			reopenStore(t, a)
-			if err := q.Action(id, "retry", false); err != nil {
-				t.Fatal(err)
-			}
+			approveRetry(t, a, id)
 			q.client.Transport = roundTrip(func(*http.Request) (*http.Response, error) { return responseFor(b, 200, nil), nil })
 			q.Process(t.Context(), id)
 			verifyArchive(t, a, id)
