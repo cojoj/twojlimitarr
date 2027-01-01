@@ -23,7 +23,7 @@ Pair these two clients. Only TwojLimitarr can download its signed results. If us
 | Generic Newznab indexer | URL `<PUBLIC_URL>/newznab`, API path `/api`, search key |
 | SABnzbd download client | TwojLimitarr host, port `8486`, download key. Category `*` in Prowlarr, `tv` in Sonarr or `movies` in Radarr |
 
-For imports, run Sonarr or Radarr as the same user, enable Completed Download Handling and share `/downloads` or configure a Remote Path Mapping.
+For imports, run Sonarr or Radarr as the same user, enable Completed Download Handling and share `/downloads` or configure a Remote Path Mapping. Optional [import verification](docs/operations.md#import-verification) shows which movies and episodes Arr imported and which need attention.
 
 Downloads start disabled. Test a search and review [spending limits](docs/configuration.md#spending-limits). Set `DOWNLOADS_ENABLED: "true"` and run `docker compose up -d`. Test a download before enabling automation.
 

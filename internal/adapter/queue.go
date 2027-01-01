@@ -31,6 +31,7 @@ var errInterrupted = errors.New("job interrupted")
 
 type Queue struct {
 	Webhooks        *Webhooks
+	imports         map[string]*importVerifier
 	store           *Store
 	provider        Provider
 	catalog         Catalog
@@ -432,6 +433,11 @@ func (q *Queue) finishDownload(ctx context.Context, id string, firstAttempt bool
 		} else {
 			j.Status = "Completed"
 			j.Downloaded = j.Size
+			if len(q.imports) != 0 {
+				if src, err := q.store.Source(j.SourceID); err == nil {
+					j.Import = q.importTarget(*j, src)
+				}
+			}
 			outcome = "completed in " + j.Finished.Sub(j.Started).Round(time.Second).String()
 		}
 		return nil

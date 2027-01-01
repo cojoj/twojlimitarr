@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.25.0
+
+### Sonarr and Radarr import verification
+
+Set `SONARR_IMPORT_CLIENT_NAME` or `RADARR_IMPORT_CLIENT_NAME` to the exact SABnzbd client name in each connected library. Both checks default to off. Use the admin endpoint `GET /api/v1/imports` to see confirmed imports, missing episodes and suggested actions. After fixing an issue, use `POST /api/v1/imports/<job-id>/refresh` to recheck Arr. Verification leaves SAB completion, download retries, approvals and spending limits unchanged.
+
+Back up state before upgrading. Schema 12 is unchanged. Verification begins with newly completed jobs that have known library targets. To roll back, preserve newer state, check outstanding charges and restore the previous image with its matching backup.
+
 ## 0.24.0
 
 ### Per-file transfer history

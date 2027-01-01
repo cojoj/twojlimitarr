@@ -111,6 +111,7 @@ func run() error {
 		workers.Go(func() { hooks.Run(ctx, provider) })
 	}
 	workers.Go(func() { q.Run(ctx) })
+	workers.Go(func() { a.RunImportChecks(ctx) })
 	workers.Go(func() { s.RunRetention(ctx, c.Retention) })
 	if c.RSSEnabled {
 		a.Discovery = adapter.NewDiscovery(a, c.RSSSince)

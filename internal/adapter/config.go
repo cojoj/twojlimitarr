@@ -17,6 +17,7 @@ type Config struct {
 	Listen, PublicURL, StatePath, DownloadDir, FFprobe string
 	Username, Password, APIKey                         string
 	SonarrURL, SonarrKey, RadarrURL, RadarrKey         string
+	SonarrImportClient, RadarrImportClient             string
 	TMDBToken                                          string
 	WebhookURL, WebhookToken                           string
 	WebhookLowBalance                                  int64
@@ -41,13 +42,15 @@ type Config struct {
 
 func LoadConfig() (Config, error) {
 	c := Config{
-		Listen:      cmp.Or(os.Getenv("LISTEN_ADDR"), "127.0.0.1:8486"),
-		PublicURL:   cmp.Or(os.Getenv("PUBLIC_URL"), "http://127.0.0.1:8486"),
-		StatePath:   cmp.Or(os.Getenv("STATE_PATH"), "./state/adapter-go.db"),
-		DownloadDir: cmp.Or(os.Getenv("DOWNLOAD_DIR"), "./downloads"),
-		SonarrURL:   os.Getenv("SONARR_URL"),
-		RadarrURL:   os.Getenv("RADARR_URL"),
-		FFprobe:     os.Getenv("FFPROBE_PATH"),
+		Listen:             cmp.Or(os.Getenv("LISTEN_ADDR"), "127.0.0.1:8486"),
+		PublicURL:          cmp.Or(os.Getenv("PUBLIC_URL"), "http://127.0.0.1:8486"),
+		StatePath:          cmp.Or(os.Getenv("STATE_PATH"), "./state/adapter-go.db"),
+		DownloadDir:        cmp.Or(os.Getenv("DOWNLOAD_DIR"), "./downloads"),
+		SonarrURL:          os.Getenv("SONARR_URL"),
+		RadarrURL:          os.Getenv("RADARR_URL"),
+		SonarrImportClient: os.Getenv("SONARR_IMPORT_CLIENT_NAME"),
+		RadarrImportClient: os.Getenv("RADARR_IMPORT_CLIENT_NAME"),
+		FFprobe:            os.Getenv("FFPROBE_PATH"),
 	}
 	if err := c.loadCredentials(); err != nil {
 		return c, err
@@ -193,6 +196,14 @@ func readFlag(name string, dst *bool) error {
 }
 
 func (c *Config) loadFeatures() error {
+	for _, app := range []struct{ name, base, client string }{
+		{"SONARR", c.SonarrURL, c.SonarrImportClient},
+		{"RADARR", c.RadarrURL, c.RadarrImportClient},
+	} {
+		if app.client != "" && (app.base == "" || strings.TrimSpace(app.client) != app.client || strings.ContainsAny(app.client, "\r\n")) {
+			return fmt.Errorf("%s_IMPORT_CLIENT_NAME requires a connected library and an exact client name", app.name)
+		}
+	}
 	hosts, err := parsePreferredHosts(os.Getenv("PREFERRED_HOSTS"))
 	if err != nil {
 		return err

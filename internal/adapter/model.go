@@ -148,6 +148,7 @@ type Job struct {
 	Archived       bool
 	Validator      string
 	DeleteData     bool
+	Import         *importRecord   `json:",omitempty"`
 	RetryAt        int64           `json:",omitempty"`
 	AttemptID      int64           `json:",omitempty"`
 	PriorAttemptID int64           `json:",omitempty"`
