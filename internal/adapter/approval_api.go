@@ -98,7 +98,15 @@ func (q *Queue) reviewEntry(ctx context.Context, j Job, report *transferReport) 
 	}
 	quoted := j.quoted(s)
 	entry.CanPreview = enabled && j.canQuote(q.limits) && s.validReviewFiles()
+	if err := q.mirrorSettings(j); err != nil {
+		entry.CanPreview, entry.Message = false, err.Error()
+	}
 	entry.CanApprove = entry.CanPreview && quoted && j.RetryReason != "price_changed"
+	if entry.CanApprove {
+		if err := q.reviewLimit(j, s); err != nil {
+			entry.CanApprove, entry.Message = false, err.Error()
+		}
+	}
 	var total int64
 	for i := range max(1, len(s.Parts)) {
 		file := s.volume(i)
@@ -123,7 +131,7 @@ func (q *Queue) reviewEntry(ctx context.Context, j Job, report *transferReport) 
 		} else if s.SeasonPack && len(j.ReviewEpisodes) == len(s.Parts) {
 			f.EpisodeID = j.ReviewEpisodes[i]
 		}
-		if quoted {
+		if quoted && j.TransferCosts[i] >= 0 {
 			f.Maximum = &j.TransferCosts[i]
 			if i >= j.firstUnpaid() {
 				total += *f.Maximum
@@ -156,7 +164,7 @@ func (q *Queue) reviewEntry(ctx context.Context, j Job, report *transferReport) 
 // invalidates this snapshot before it can replace the reviewed ceilings.
 func (q *Queue) preview(ctx context.Context, id, revision string) (Job, error) {
 	j, err := q.store.Job(id)
-	if err != nil || !j.currentReview(revision) || !q.enabled || !j.canQuote(q.limits) {
+	if err != nil || !j.currentReview(revision) || !q.enabled || !j.canQuote(q.limits) || q.mirrorSettings(j) != nil {
 		return Job{}, errReview
 	}
 	s, err := q.store.Source(j.SourceID)
@@ -174,6 +182,7 @@ func (q *Queue) preview(ctx context.Context, id, revision string) (Job, error) {
 		}
 	}
 	before := j.MirrorLookup.evidence()
+	q.prepareMirrors(&j, s, false)
 	costs, quoteErr := q.reviewQuote(ctx, &s, j)
 	q.actionMu.Lock()
 	defer q.actionMu.Unlock()
@@ -188,18 +197,12 @@ func (q *Queue) preview(ctx context.Context, id, revision string) (Job, error) {
 		}
 		if quoteErr != nil {
 			conflict := j.holdCopyConflict(quoteErr)
-			changed := false
-			for i, cost := range costs {
-				if i >= j.firstUnpaid() && i < len(j.TransferCosts) && cost >= 0 && j.TransferCosts[i] > cost {
-					changed = true
-					break
-				}
-			}
-			if !changed && !conflict && before == s.reviewMirrors.evidence() {
+			if !conflict && !current.lowersPrice(costs) && before == s.reviewMirrors.evidence() {
 				return quoteErr
 			}
 		}
 		current.ReviewCopies = j.ReviewCopies
+		current.ReviewKind = j.ReviewKind
 		current.RetryReason, current.RetryVolume = j.RetryReason, j.RetryVolume
 		current.MirrorLookup = s.reviewMirrors
 		// A failed refresh can still discover a pending or ambiguous copy.
@@ -217,13 +220,20 @@ func (q *Queue) preview(ctx context.Context, id, revision string) (Job, error) {
 			if current.RetryReason == "price_changed" {
 				current.RetryReason = "price_review"
 			}
+			for i, old := range current.TransferCosts {
+				if i >= current.firstUnpaid() && i < len(costs) && old >= 0 && costs[i] > old {
+					current.rememberPrices(nil)
+					break
+				}
+			}
 			current.TransferCosts = costs
 			current.ReviewEpisodes = s.reviewEpisodes
+			current.QuotedHost = s.quotedHost
 			if !current.quoted(s) {
 				return errReview
 			}
 		}
-		if quoteErr == nil && (current.Error == errReviewPrice.Error() || current.Error == reviewUpgradeMessage || current.Error == errNoQuote.Error()) {
+		if quoteErr == nil && (current.RetryReason == "copy_conflict" || current.Error == errReviewPrice.Error() || current.Error == reviewUpgradeMessage || current.Error == errNoQuote.Error() || current.Error == errThreshold.Error()) {
 			current.Error = ""
 		}
 		current.ReviewRevision++
@@ -284,6 +294,7 @@ func (a *App) listApprovals(w http.ResponseWriter, r *http.Request) {
 		"approvals": entries, "total": total, "offset": offset, "as_of": a.Queue.now().UTC(),
 		"estimated_balance_bytes": report.Estimated, "minimum_balance_bytes": report.Reserve,
 		"settlement_review_required": report.ReviewRequired, "daily_budget": report.Budget,
+		"approval_threshold_bytes": a.Queue.reviewAbove,
 	}, kind)
 }
 

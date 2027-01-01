@@ -79,12 +79,53 @@ func (q *Queue) listServerFiles(ctx context.Context) (serverProvider, []serverFi
 	return p, files, nil
 }
 
-// The original group order stays fixed until selection. Remember verified
-// IDs by position even if selection is interrupted, never temporary links.
+// Remember verified IDs by position in the stored source, never temporary links.
 type mirrorLookup struct {
-	CopyIDs   map[int]string `json:"Pending,omitempty"`
-	SawReady  bool           `json:",omitempty"`
-	Ambiguous bool           `json:",omitempty"`
+	CopyIDs    map[int]string `json:"Pending,omitempty"`
+	SawReady   bool           `json:",omitempty"`
+	Ambiguous  bool           `json:",omitempty"`
+	PinnedHost bool           `json:",omitempty"`
+}
+
+func (q *Queue) thresholdMirrors(j Job) bool {
+	return q.reviewAbove > 0 || j.ReviewKind == reviewThreshold || j.QuotedHost != 0
+}
+
+// A quote failure or budget wait can pin the host before any purchase.
+// Check for free copies again without reopening paid host selection.
+func (q *Queue) prepareMirrors(j *Job, src Source, firstAttempt bool) {
+	if j.MirrorLookup != nil || len(j.ReviewCopies) != 0 || !q.hostFallback || !q.serverDownloads ||
+		j.PendingCopyID != "" || len(src.Mirrors) == 0 || len(src.Parts) != 0 {
+		return
+	}
+	if firstAttempt {
+		j.MirrorLookup = &mirrorLookup{}
+	} else if q.thresholdMirrors(*j) && !j.VolumeVerified && q.store.neverSubmitted(*j) {
+		j.MirrorLookup = &mirrorLookup{PinnedHost: true}
+	}
+}
+
+// withMirror swaps the selected host with the primary. Keep each pending
+// copy bound to its original URL through the same swap.
+func (lookup *mirrorLookup) pin(src Source, selected string) {
+	lookup.PinnedHost = true
+	if len(lookup.CopyIDs) == 0 || selected == src.URL {
+		return
+	}
+	for i, m := range src.Mirrors {
+		if selected != m.URL {
+			continue
+		}
+		ids := lookup.CopyIDs
+		ids[0], ids[i+1] = ids[i+1], ids[0]
+		if ids[0] == "" {
+			delete(ids, 0)
+		}
+		if ids[i+1] == "" {
+			delete(ids, i+1)
+		}
+		return
+	}
 }
 
 func (lookup *mirrorLookup) inspect(files []serverFile, src Source, index int) (string, error) {
@@ -195,8 +236,7 @@ func (lookup *mirrorLookup) selectReady(files []serverFile, src Source) (Source,
 
 // Refresh after checking the alternatives, including before reporting
 // exhaustion to Arr. A server copy may have appeared during those checks.
-func (q *Queue) selectMirror(ctx context.Context, job Job, src *Source, quote FileQuote, offline bool) (FileQuote, serverProvider, *ServerTransfer, error) {
-	selected := *src
+func (q *Queue) selectMirror(ctx context.Context, job Job, src *Source, selected Source, quote FileQuote, offline bool) (FileQuote, serverProvider, *ServerTransfer, error) {
 	exhausted := false
 	for {
 		provider, files, err := q.listServerFiles(ctx)
@@ -220,6 +260,9 @@ func (q *Queue) selectMirror(ctx context.Context, job Job, src *Source, quote Fi
 			}
 			return FileQuote{}, nil, nil, errHostsUnavailable
 		} else if offline {
+			if job.MirrorLookup.PinnedHost || job.QuotedHost != 0 {
+				return FileQuote{}, nil, nil, fail("TwojLimit could not check selected download")
+			}
 			selected, quote, err = q.checkMirrors(ctx, *src, job.ID)
 			exhausted = err == errHostsUnavailable
 			if err != nil && !exhausted {

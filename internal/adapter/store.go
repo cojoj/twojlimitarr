@@ -384,6 +384,7 @@ func (s *Store) add(v Source, paused bool, category string, limit int64, index t
 		}
 		j.ReviewKind, j.ReviewRevision, j.TransferCosts = kind, 1, ceilings
 		j.MirrorLookup = v.reviewMirrors
+		j.QuotedHost = v.quotedHost
 		if !j.validReview(v) || !j.quoted(v) {
 			return "", errReview
 		}
@@ -579,11 +580,17 @@ func (s *Store) Mutate(id string, fn func(*Job) error) error {
 		return e
 	}
 	previous := j.Status
+	previousCosts := j.PreviousCosts
 	if e = fn(&j); e != nil {
 		return e
 	}
 	if j.Status == "Deleted" && previous != "Completed" && j.hasCopyEvidence() {
-		return s.deleteWithCopyEvidence(j)
+		return s.saveWithCopyEvidence(j, j.PreviousCosts)
+	}
+	// Approval only authorizes this job. Preserve the free-copy ceiling
+	// for a future grab until the actual reservation replaces it.
+	if j.Status == "Queued" && j.PreviousCosts == nil && slices.Contains(previousCosts, int64(0)) {
+		return s.saveWithCopyEvidence(j, previousCosts)
 	}
 	return s.saveTransition(previous, j)
 }

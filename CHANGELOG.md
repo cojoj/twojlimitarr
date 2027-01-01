@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.26.0
+
+### Optional approval for expensive downloads
+
+Set `TRANSFER_APPROVAL_THRESHOLD_GIB` to pause jobs above a per-job transfer quote in the existing approval queue. The worker checks single files, whole season packs and multipart downloads before spending. Reusable server copies count as zero. Existing reviews, daily limits and the balance reserve still apply.
+
+Back up state before upgrading. Schema 12 is unchanged. Leave the setting unset to keep the previous behavior. To roll back, resolve or remove active threshold reviews and finish approved jobs before restoring the previous image. Remove the setting from Compose. Preserve newer state and check transfer history before restoring a backup.
+
 ## 0.25.0
 
 ### Sonarr and Radarr import verification

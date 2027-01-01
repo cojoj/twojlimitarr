@@ -356,8 +356,9 @@ func TestAutomationTransferSettings(t *testing.T) {
 	for _, flag := range []string{"SONARR_QUALITY_UPGRADES_ENABLED", "RADARR_QUALITY_UPGRADES_ENABLED", "ARR_FAILURE_RECOVERY_ENABLED"} {
 		t.Run(flag, func(t *testing.T) {
 			t.Setenv(flag, "true")
-			t.Run("file sizes alone", func(t *testing.T) {
+			t.Run("file sizes and approval threshold", func(t *testing.T) {
 				t.Setenv("DAILY_TRANSFER_BYTES", "4096")
+				t.Setenv("TRANSFER_APPROVAL_THRESHOLD_GIB", "10")
 				if _, err := LoadConfig(); err == nil || !strings.Contains(err.Error(), flag) || !strings.Contains(err.Error(), "MIN_TRANSFER_REMAINING_GIB") {
 					t.Fatal("expected a quoted transfer protection requirement", err)
 				}
@@ -379,8 +380,9 @@ func TestTransferSettings(t *testing.T) {
 	}
 	t.Setenv("DAILY_TRANSFER_LIMIT_GIB", "10.5")
 	t.Setenv("MIN_TRANSFER_REMAINING_GIB", "50")
+	t.Setenv("TRANSFER_APPROVAL_THRESHOLD_GIB", "3.25")
 	c, err := LoadConfig()
-	if err != nil || c.Limits != (TransferLimits{Daily: 10*gib + gib/2, Reserve: 50 * gib}) {
+	if err != nil || c.Limits != (TransferLimits{Daily: 10*gib + gib/2, Reserve: 50 * gib}) || c.ApprovalThreshold != 3*gib+gib/4 {
 		t.Fatalf("limits %+v: %v", c.Limits, err)
 	}
 	t.Run("conflicting daily limits", func(t *testing.T) {
@@ -389,7 +391,7 @@ func TestTransferSettings(t *testing.T) {
 			t.Fatal("accepted overlapping daily limits", err)
 		}
 	})
-	for _, key := range []string{"DAILY_TRANSFER_LIMIT_GIB", "MIN_TRANSFER_REMAINING_GIB"} {
+	for _, key := range []string{"DAILY_TRANSFER_LIMIT_GIB", "MIN_TRANSFER_REMAINING_GIB", "TRANSFER_APPROVAL_THRESHOLD_GIB"} {
 		for _, bad := range []string{"", "0", "-1", "1e4", "NaN", "8589934592", "1.0000000001", "2.", "0.5x"} {
 			t.Run(key+"/"+bad, func(t *testing.T) {
 				t.Setenv(key, bad)

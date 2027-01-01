@@ -184,6 +184,8 @@ func (q *Queue) sabSlot(j Job) map[string]any {
 		message := review.Message
 		if len(review.Files) > 0 {
 			switch j.ReviewKind {
+			case reviewThreshold:
+				message += " Review the transfer cost and approve this job with the admin key."
 			case reviewRetry:
 				message += " Review the transfer cost and approve this retry with the admin key."
 			case reviewCorrection:
@@ -194,8 +196,17 @@ func (q *Queue) sabSlot(j Job) map[string]any {
 			case reviewVariant:
 				message += " Review season files and transfer limits before approving with the admin key."
 			}
-			if j.ReviewKind == reviewRetry {
-				v["retry_reason"], v["retry_part"], v["completed_parts"], v["files"] = review.RetryReason, review.RetryPart, review.CompletedParts, review.Files
+			if !review.CanApprove {
+				message = review.Message
+				if review.CanPreview {
+					message += " Use preview to refresh the quote before approving."
+				}
+			}
+			if j.costReview() {
+				v["completed_parts"], v["files"] = review.CompletedParts, review.Files
+				if j.ReviewKind == reviewRetry {
+					v["retry_reason"], v["retry_part"] = review.RetryReason, review.RetryPart
+				}
 			} else if len(review.Files) > 1 {
 				v["season_files"], v["completed_episodes"] = review.Files, j.Volume
 			}

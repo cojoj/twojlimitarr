@@ -31,10 +31,14 @@ type transferPlan struct {
 }
 
 func (q *Queue) planTransfer(ctx context.Context, j Job, src *Source, fresh bool) (transferPlan, error) {
+	if err := q.mirrorSettings(j); err != nil {
+		return transferPlan{}, err
+	}
 	file, err := j.currentVolume(*src)
 	if err != nil {
 		return transferPlan{}, err
 	}
+	file = j.quotedSource(file)
 	var quote FileQuote
 	if j.PendingCopyID != "" {
 		if !q.serverDownloads {
@@ -54,9 +58,6 @@ func (q *Queue) planTransfer(ctx context.Context, j Job, src *Source, fresh bool
 	var server *ServerTransfer
 	switch {
 	case j.MirrorLookup != nil:
-		if !q.hostFallback || !q.serverDownloads {
-			return transferPlan{}, fail("unfinished mirror check requires host fallback and server downloads")
-		}
 		if err != nil && !offline {
 			// A failed initial quote keeps the original host on manual retry.
 			// Never discard an outstanding listing check from a prior attempt.
@@ -67,25 +68,27 @@ func (q *Queue) planTransfer(ctx context.Context, j Job, src *Source, fresh bool
 			}
 			return transferPlan{}, fail("TwojLimit could not check selected download")
 		}
-		quote, staging, server, err = q.selectMirror(ctx, j, src, quote, offline)
+		quote, staging, server, err = q.selectMirror(ctx, j, src, file, quote, offline)
 		if err != nil {
 			return transferPlan{}, err
 		}
 		file = *src
 	case fresh && offline && len(src.Mirrors) == 0 && q.failureRecovery:
 		return transferPlan{}, errHostsUnavailable
-	case fresh && offline && q.hostFallback && len(src.Mirrors) > 0 && len(src.Parts) == 0:
+	case fresh && offline && j.QuotedHost == 0 && q.hostFallback && len(src.Mirrors) > 0 && len(src.Parts) == 0:
 		file, quote, err = q.checkMirrors(ctx, *src, j.ID)
 		if err != nil {
 			return transferPlan{}, err
 		}
+	case err != nil:
+		return transferPlan{}, fail("TwojLimit could not check selected download")
+	}
+	if len(src.Parts) == 0 && file.URL != src.URL {
 		file, err = q.pinHost(ctx, j.ID, *src, file, "", nil)
 		if err != nil {
 			return transferPlan{}, err
 		}
 		*src = file
-	case err != nil:
-		return transferPlan{}, fail("TwojLimit could not check selected download")
 	}
 	if len(src.Parts) > 0 && quote.Server && !q.serverDownloads {
 		return transferPlan{}, fail("archive volume requires server downloads")

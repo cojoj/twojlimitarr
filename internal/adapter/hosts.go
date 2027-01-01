@@ -168,6 +168,23 @@ func (s Source) withMirror(i int) Source {
 	return s
 }
 
+func (j Job) quotedSource(s Source) Source {
+	if j.QuotedHost > 1 {
+		return s.withMirror(j.QuotedHost - 2)
+	}
+	return s
+}
+
+func (q *Queue) mirrorSettings(j Job) error {
+	if !q.hostFallback && (j.MirrorLookup != nil || j.QuotedHost > 1) {
+		return fail("Restore HOST_FALLBACK_ENABLED to check the selected mirrors.")
+	}
+	if !q.serverDownloads && j.MirrorLookup != nil {
+		return fail("Restore SERVER_DOWNLOADS_ENABLED to check for reusable copies.")
+	}
+	return nil
+}
+
 // Keep the full mirror group for duplicate detection. Store the winning
 // source and any known server ID together before accounting or polling.
 func (q *Queue) pinHost(ctx context.Context, id string, src, next Source, copyID string, quote *int64) (Source, error) {
@@ -183,10 +200,20 @@ func (q *Queue) pinHost(ctx context.Context, id string, src, next Source, copyID
 			return errInterrupted
 		}
 		j.SourceID, j.EpisodeKey, j.PendingCopyID = next.ID, next.claimKey(), copyID
+		if j.QuotedHost != 0 {
+			j.QuotedHost = 1
+		}
 		if copyID != "" {
 			j.PendingCopyQuote = quote
 		}
-		j.MirrorLookup = nil
+		// Pin the paid host, but keep watching even an initially empty
+		// mirror group until a copy is bound or a purchase is reserved.
+		lookup := j.MirrorLookup
+		if copyID == "" && lookup != nil && (lookup.PinnedHost || q.thresholdMirrors(*j)) {
+			lookup.pin(src, next.URL)
+		} else {
+			j.MirrorLookup = nil
+		}
 		return nil
 	})
 	return next, err

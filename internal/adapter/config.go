@@ -38,6 +38,7 @@ type Config struct {
 	SonarrUpgrades, RadarrUpgrades                     bool
 	RSSSince                                           time.Time
 	Limits                                             TransferLimits
+	ApprovalThreshold                                  int64
 }
 
 func LoadConfig() (Config, error) {
@@ -183,6 +184,10 @@ func (c *Config) loadLimits() error {
 		return errors.New("set only one of DAILY_TRANSFER_BYTES and DAILY_TRANSFER_LIMIT_GIB")
 	}
 	c.Limits.Reserve, err = transferSetting("MIN_TRANSFER_REMAINING_GIB")
+	if err != nil {
+		return err
+	}
+	c.ApprovalThreshold, err = transferSetting("TRANSFER_APPROVAL_THRESHOLD_GIB")
 	return err
 }
 

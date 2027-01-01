@@ -42,6 +42,7 @@ func NewApp(c Config, s *Store, p Provider, cat Catalog, q *Queue) *App {
 	q.workers = max(1, c.MaxConcurrentDownloads)
 	q.detailedLogs = c.DetailedLogs
 	q.limits = c.Limits
+	q.reviewAbove = c.ApprovalThreshold
 	q.serverDownloads = c.ServerDownloadsEnabled
 	q.seasonPacks = c.SeasonPacksEnabled
 	if c.SeasonPackVariants && c.SeasonPacksEnabled {
