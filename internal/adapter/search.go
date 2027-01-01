@@ -53,6 +53,7 @@ func NewApp(c Config, s *Store, p Provider, cat Catalog, q *Queue) *App {
 	q.archives = c.ArchiveExtractionEnabled
 	q.hostFallback = c.HostFallbackEnabled
 	q.failureRecovery = c.FailureRecoveryEnabled
+	q.imports = importVerifiers(c)
 	a := &App{
 		Config: c, Store: s, Provider: p, Catalog: cat, Queue: q, cache: map[string]cachedSearch{},
 		requests: make(chan struct{}, 32),

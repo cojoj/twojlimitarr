@@ -39,8 +39,9 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.Query()
 	transferAPI := r.URL.Path == balancePath || r.URL.Path == "/api/v1/transfers" || r.URL.Path == attemptsPath
 	approvalAPI := r.URL.Path == approvalsPath || strings.HasPrefix(r.URL.Path, approvalsPath+"/")
+	importAPI := r.URL.Path == importsPath || strings.HasPrefix(r.URL.Path, importsPath+"/")
 	key := r.Header.Get("X-Api-Key")
-	if key == "" && !transferAPI && !approvalAPI {
+	if key == "" && !transferAPI && !approvalAPI && !importAPI {
 		key = p.Get("apikey")
 	}
 	if r.URL.Path == "/health" && key == "" {
@@ -76,9 +77,13 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		send(w, 401, map[string]any{"status": false, "error": "API Key Incorrect or invalid reference"}, "application/json")
 		return
 	}
-	if r.URL.Path == "/health" || transferAPI || approvalAPI {
+	if r.URL.Path == "/health" || transferAPI || approvalAPI || importAPI {
 		if role != adminAccess {
 			forbidden(w)
+			return
+		}
+		if importAPI {
+			a.serveImports(w, r)
 			return
 		}
 		if approvalAPI {

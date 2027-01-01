@@ -47,6 +47,10 @@ Choose at most one daily cap. Switching caps mid-day can exclude earlier spendin
 
 For each connected library, set `SONARR_URL` and `SONARR_API_KEY` or `RADARR_URL` and `RADARR_API_KEY`. Omit `/api/v3`. Library matches must be monitored and missing unless upgrades are enabled.
 
+To enable [import verification](operations.md#import-verification) independently for either app, set `SONARR_IMPORT_CLIENT_NAME` or `RADARR_IMPORT_CLIENT_NAME` to the exact name of the adapter's SABnzbd client under **Settings → Download Clients** in that app. For example, use `SONARR_IMPORT_CLIENT_NAME: "TwojLimitarr"` if that is the client name. Leave the setting empty to disable checks for that app.
+
+Each job uses the library URL and client name configured at completion. Changing either pauses verification of older jobs until you restore their original settings. Rotating the API key does not interrupt verification.
+
 | Setting | Effect |
 | --- | --- |
 | `RSS_ENABLED` | Set `RSS_SINCE` to a fixed cutoff such as `2025-01-01T00:00:00Z`. Enable RSS on the indexer. All connected libraries share the cutoff. |

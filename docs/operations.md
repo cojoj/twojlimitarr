@@ -23,6 +23,38 @@ For an ordinary pause, fix the cause before resuming. Resume can continue pollin
 twojlimitarr_api 'http://127.0.0.1:8486/api?mode=queue&name=resume&value=<job-id>'
 ```
 
+## Import verification
+
+After [enabling verification](configuration.md#sonarr-and-radarr), use the [admin helper](#paused-jobs) to list new completions or recheck one job. The refresh reads Arr and updates the local report. It never requests an import, starts a transfer or changes an approval.
+
+```sh
+imports=http://127.0.0.1:8486/api/v1/imports
+twojlimitarr_api "$imports?limit=50&offset=0"
+twojlimitarr_api "$imports?job_id=<job-id>"
+twojlimitarr_api -X POST "$imports/<job-id>/refresh"
+```
+
+Use the admin key in `X-Api-Key`. The list returns the newest completions first, up to 100 per page. Advance `offset` by `limit` while `has_more` is true. Refresh takes an empty body. HTTP 429 means a check is running. The API returns 404 when both checks are disabled.
+
+| Status | What to check |
+| --- | --- |
+| `pending` or `delayed` | Arr may still be processing the file. After ten minutes, check Completed Download Handling and the client category. A delay alone cannot establish failure. |
+| `blocked` or `failed` | Follow `action` and inspect Activity → Queue or History. Check shared paths, permissions and media before retrying anything. |
+| `ignored` | Arr ignored this download. Inspect Activity and the files before deciding whether to import manually. |
+| `partial` | Compare `confirmed` with `expected` and review `missing_episode_ids` in Sonarr. These are Sonarr episode IDs. Verify the files before a manual import. |
+| `unverified` | Check the client name, library targets and conflicting history. For `configuration_changed`, the counts belong to the previous configuration. Restore the original URL and client name to resume checks. |
+| `imported` | Arr recorded an import for every expected target. Later upgrades or deletions can change the files currently in the library. |
+
+The adapter still reports SAB completion immediately. Verification tracks new completions with known library IDs, including one target per extracted release and one per season episode. It checks the exact download ID, client, library targets and imported file IDs. An empty queue or an existing library file alone cannot prove an import. Check `checked_at` and `check_error` before acting on old results. Raw Arr messages and paths stay out of the report.
+
+Use `confirmed` for the count of undisputed imports. The `imports` array can retain previously observed file IDs for disputed targets. These targets appear in `disputed_target_ids` and count as neither confirmed nor missing. If the conflict cannot be tied to one episode, the whole pack stays disputed until a single check sees a consistent queue and matching history for every expected episode.
+
+The arrays `failed_target_ids` and `ignored_target_ids` identify affected Sonarr episodes or Radarr movies, including in partial imports. A current import block takes precedence over an earlier ignore for the same item.
+
+If one Arr endpoint is unavailable, the other can still update the report. Check `issue` and `action` even when `check_error` is present. An outage or inconsistent queue pages cannot clear a known queue conflict. If `queue_unavailable` appears while the queue is changing, refresh once it settles.
+
+Polling starts within about 30 seconds, backs off for older jobs and ends on confirmation or after seven days. Manual refresh remains available while the job is retained. Removing a completed job from SAB history preserves the report until the archived job expires under `RETENTION_DAYS`. Verification cannot authorize spending or release a reservation.
+
 ## Approval queue
 
 Possible repeat purchases, price increases, TVmaze reviews, numbering corrections and season variants require admin approval. Resume and retry cannot approve them. Use the helper above to list pending reviews.
@@ -113,6 +145,8 @@ Set `WEBHOOK_URL_FILE` or `WEBHOOK_URL` to a trusted JSON POST receiver. Optiona
 ## Upgrades and rollback
 
 After [backing up](../README.md#updating-and-backups), change the image tag in Compose and run `docker compose pull && docker compose up -d --wait`. Migrations run at startup.
+
+Version 0.25.0 keeps schema 12 and adds optional import evidence to completed job records. Previously completed jobs have no import snapshot. Older releases can discard this evidence when rewriting a job.
 
 Version 0.24.0 upgrades the database to schema 12. Earlier reservations and approvals stay in place. Older records lack the information needed to reconstruct a per-file history. When upgrading from before v0.23.0, check the [approval queue](#approval-queue) for unfinished purchases. Even a job waiting for a daily reset may require review. Preview and approve title reviews again if the upgrade discovers earlier attempts.
 
