@@ -144,6 +144,23 @@ func (q *Queue) noticeFinished(files []serverFile) {
 	q.actionMu.Lock()
 	defer q.actionMu.Unlock()
 	for id, wait := range q.blocked {
+		// A deferred purchase may still have pending copies on other hosts.
+		// Check the whole group before accepting an ID on the selected host.
+		if wait.server.Submitted.IsZero() && len(wait.file.Mirrors) > 0 {
+			j, err := q.store.Job(id)
+			if err != nil {
+				continue
+			}
+			if j.MirrorLookup != nil {
+				_, copyID, err := q.readyMirror(j, files, wait.file)
+				if err != nil {
+					q.failBlockedLocked(id, err, nil)
+				} else if copyID != "" {
+					delete(q.blocked, id)
+				}
+				continue
+			}
+		}
 		f, err := matchServerFile(files, wait.file, wait.server.ID)
 		if err != nil {
 			// A later lookup could hide the conflict or switch to direct mode.
@@ -196,8 +213,9 @@ func (q *Queue) failBlockedLocked(id string, cause error, conflicts []serverFile
 			if err != nil {
 				return err
 			}
-			j.holdCopyConflict(listingConflict(conflicts, src, j.Volume, cause))
+			cause = listingConflict(conflicts, src, j.Volume, cause)
 		}
+		j.holdCopyConflict(cause)
 		j.Status, j.Error, j.Finished = "Failed", message, time.Now()
 		return nil
 	}); err != nil {

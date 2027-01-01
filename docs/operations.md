@@ -57,14 +57,26 @@ Polling starts within about 30 seconds, backs off for older jobs and ends on con
 
 ## Approval queue
 
-Possible repeat purchases, price increases, TVmaze reviews, numbering corrections and season variants require admin approval. Resume and retry cannot approve them. Use the helper above to list pending reviews.
+Jobs above the optional [transfer threshold](configuration.md#spending-limits), possible repeat purchases, price increases, TVmaze reviews, numbering corrections and season variants require admin approval. Resume and retry cannot approve them. Use the helper above to list pending reviews.
+
+The list reports the current `approval_threshold_bytes` (zero when disabled). A worker pauses an expensive job with `reason` set to `transfer_threshold`. Check `max_transfer_bytes` for the total left to buy, including every remaining archive part or season episode. Already submitted transfers and reusable copies need no new purchase. If another review already covers the same files, its approval also covers the quoted costs.
+
+Use `preview` to refresh prices and copy availability. With the threshold, host fallback and server downloads enabled, the worker checks for free copies across mirrors before the first purchase, even below the threshold. It keeps checking during server capacity waits and checks again after a budget wait, failed quote or price reapproval. The quoted host stays selected for paid requests. These rules also apply when a TVmaze title or episode correction review covers the purchase.
+
+If a pending review requires a disabled mirror setting, `can_preview` and `can_approve` are false. Restore the setting named in `message` to continue, or reject the job if `can_reject` is true.
+
+If a pending copy disappears, changes ID or moves to another host during a wait, the worker stops. Check the listing in TwojLimit before retrying.
+
+Even if the price drops or the threshold is disabled, an existing hold still requires an explicit decision. A new review is required if any approved file becomes more expensive, including when a free copy disappears. An incomplete preview can still record a free copy. If you delete an approved job before purchase, a later grab still needs approval to pay for that file.
+
+A job that cannot fit a full day's cap fails before a threshold review. A season must fit as a whole. Archive volumes can span days if each fits individually. If a changed cap or a refreshed quote makes a pending job too expensive, `can_approve` becomes false. Check the message and refresh the quote before deciding.
 
 ```sh
 base=http://127.0.0.1:8486/api/v1/approvals
 twojlimitarr_api "$base?offset=0&limit=50"
 ```
 
-Compare each `filename`, `import_filename` and episode ID with Sonarr. Check the maximum remaining cost (`max_transfer_bytes`). A missing quote (`null`) blocks approval. If `prior_charge_possible` is true, verify charges in TwojLimit before risking a second payment.
+Compare each `filename`, `import_filename` and episode ID with Sonarr. Check the maximum remaining cost (`max_transfer_bytes`). A missing quote (`null`) for a remaining purchase blocks approval. A completed part can have an unknown historical price without affecting the remaining total. If `prior_charge_possible` is true, verify charges in TwojLimit before risking a second payment.
 
 Each file in an admin listing or preview includes the three newest [transfer attempts](#per-file-transfer-history) under `history.attempts`. Compare the previous host, quote and outcome with the proposed price. A file can have attempts from several jobs. Follow `history.next_before` for older entries. An empty history or `history.unavailable` cannot rule out a previous charge.
 

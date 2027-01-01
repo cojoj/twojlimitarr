@@ -23,10 +23,15 @@ Container defaults are `LISTEN_ADDR=0.0.0.0:8486`, `STATE_PATH=/state/adapter-go
 | Setting | Effect |
 | --- | --- |
 | `MIN_TRANSFER_REMAINING_GIB` | Keep this standard balance plus 0.01 GiB for rounding. Without a daily cap, automation can spend everything above the reserve. |
+| `TRANSFER_APPROVAL_THRESHOLD_GIB` | Pause a job for [admin approval](operations.md#approval-queue) when its remaining quoted cost exceeds this amount. Unset by default. |
 | `DAILY_TRANSFER_LIMIT_GIB` | Cap quoted charges per Warsaw day. Jobs that fit a full day’s budget retry at midnight. |
 | `DAILY_TRANSFER_BYTES` | Alternative daily cap on advertised bytes, resetting at midnight UTC. Requires manual retry when exhausted. |
 
 Choose at most one daily cap. Switching caps mid-day can exclude earlier spending. Failed requests and retries can count separately. Limits only cover this instance. [Check usage and settlement](operations.md#transfer-api).
+
+For example, set `TRANSFER_APPROVAL_THRESHOLD_GIB: "10"` to allow up to and including 10 GiB per job without an extra approval. A pack of three episodes quoted at 4 GiB each pauses before the first purchase. If one is already reusable on TwojLimit, the remaining 8 GiB falls below the threshold. This check uses the provider quote, which can differ from the file size. Missing or invalid prices block purchases.
+
+The threshold works on its own or alongside a daily cap and reserve. Separate jobs can each spend up to the threshold. Features that require a reserve or daily GiB limit still need one. An approval never overrides a spending limit.
 
 ## Downloads
 

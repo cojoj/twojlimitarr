@@ -210,7 +210,8 @@ func (q *Queue) checkPartPrices(ctx context.Context, j Job, s *Source) error {
 	if s.Variant != nil && !q.verifyMembers(ctx, *s, j.Volume) {
 		return fail(errSeasonUnavailable.Error())
 	}
-	if err := q.checkParts(ctx, s, j.firstUnpaid(), j.ReviewCopies, s.SeasonPack || j.ReviewKind != "", j.ID); err != nil {
+	requireQuote := s.SeasonPack || j.ReviewKind != "" || q.reviewAbove > 0
+	if err := q.checkParts(ctx, s, j.firstUnpaid(), j.ReviewCopies, requireQuote, j.ID); err != nil {
 		return err
 	}
 	if j.PendingCopyID != "" {
@@ -263,7 +264,7 @@ func (q *Queue) checkParts(ctx context.Context, s *Source, start int, copies rev
 		} else if _, held := copies[i]; held {
 			return errReview
 		}
-		if !s.SeasonPack {
+		if !s.SeasonPack && workerID != "" {
 			if _, err := q.transferCost(quote); err != nil {
 				return err
 			}

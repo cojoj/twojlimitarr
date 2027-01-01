@@ -51,6 +51,7 @@ type Source struct {
 	transferCosts   []int64
 	reviewEpisodes  []int
 	reviewMirrors   *mirrorLookup
+	quotedHost      int
 	Parts           []SearchRow `json:"parts,omitempty"`
 	lastSeen        int64
 }
@@ -155,6 +156,8 @@ type Job struct {
 	Server         *ServerTransfer `json:",omitempty"`
 
 	MirrorLookup *mirrorLookup `json:",omitempty"`
+	// One-based position in the signed source, primary first. Zero leaves host selection open.
+	QuotedHost int `json:",omitempty"`
 	// A pinned copy still needs local byte accounting.
 	PendingCopyID    string `json:",omitempty"`
 	PendingCopyQuote *int64 `json:",omitempty"`

@@ -220,9 +220,9 @@ func TestApprovalSinglePublication(t *testing.T) {
 	}
 }
 
-func approvalMirrors(t *testing.T) (*App, *mirrorAccount, Source, serverFile, serverFile) {
+func approvalMirrors(t *testing.T, kind string) (*App, *mirrorAccount, Source, serverFile, serverFile) {
 	t.Helper()
-	a, p, s := reviewFixture(t, "correction")
+	a, p, s := reviewFixture(t, kind)
 	s.Mirrors = []mirror{{URL: "https://another.test/other", Host: "another"}}
 	s, err := a.Store.SaveSource(s)
 	if err != nil {
@@ -238,7 +238,7 @@ func approvalMirrors(t *testing.T) (*App, *mirrorAccount, Source, serverFile, se
 func TestApprovalMirrorSelection(t *testing.T) {
 	for _, state := range []string{"failed primary", "failed alternate", "both failed", "ambiguous"} {
 		t.Run(state, func(t *testing.T) {
-			a, p, s, primary, alt := approvalMirrors(t)
+			a, p, s, primary, alt := approvalMirrors(t, "correction")
 			failed := json.RawMessage(`"error_download"`)
 			if state != "failed alternate" {
 				primary.Status = failed
@@ -280,7 +280,7 @@ func TestApprovalPendingMirror(t *testing.T) {
 	for _, seen := range []string{"grab", "preview"} {
 		for _, change := range []string{"missing", "replaced", "finished", "quote failure"} {
 			t.Run(seen+"/"+change, func(t *testing.T) {
-				a, p, s, _, alt := approvalMirrors(t)
+				a, p, s, _, alt := approvalMirrors(t, "correction")
 				pending := alt
 				pending.Status = json.RawMessage(`"pending"`)
 				if seen == "grab" {
@@ -339,7 +339,7 @@ func TestApprovalPendingMirror(t *testing.T) {
 }
 
 func TestApprovalAmbiguousPreview(t *testing.T) {
-	a, p, s, _, alt := approvalMirrors(t)
+	a, p, s, _, alt := approvalMirrors(t, "correction")
 	id := addReview(t, a, s)
 	other := alt
 	other.ID = "14"

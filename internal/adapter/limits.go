@@ -93,6 +93,57 @@ func (q *Queue) transferCost(quote FileQuote) (int64, error) {
 	return *quote.Charge, nil
 }
 
+// Existing reviews already cover the remaining set with per-file ceilings.
+func (q *Queue) checkThreshold(j Job) error {
+	if q.reviewAbove == 0 || j.ReviewKind != "" {
+		return nil
+	}
+	total, ok := quotedTotal(j.TransferCosts[j.Volume:])
+	if !ok {
+		return errNoQuote
+	}
+	if total > q.reviewAbove {
+		return errThreshold
+	}
+	return nil
+}
+
+// A season must fit in one day. Archive volumes may span several days.
+// Check the full caps here, leaving today's usage to the reservation gate.
+func (q *Queue) reviewLimit(j Job, s Source) error {
+	if q.limits.Daily == 0 && q.dailyBytes == 0 {
+		return nil
+	}
+	start := j.firstUnpaid()
+	if start < 0 || start > len(j.TransferCosts) || len(j.TransferCosts) != max(1, len(s.Parts)) {
+		return errNoQuote
+	}
+	remaining := q.limits.Daily
+	if q.dailyBytes > 0 {
+		remaining = q.dailyBytes
+		// A pending reusable copy still needs a local byte reservation.
+		if j.PendingCopyID != "" {
+			start = j.Volume
+		}
+	}
+	for i := start; i < len(j.TransferCosts); i++ {
+		cost := j.TransferCosts[i]
+		if q.dailyBytes > 0 {
+			cost = s.volume(i).Size
+		}
+		if cost > remaining {
+			if s.SeasonPack {
+				return fail("season exceeds the entire daily transfer limit")
+			}
+			return fail("file exceeds the entire daily transfer limit")
+		}
+		if s.SeasonPack {
+			remaining -= cost
+		}
+	}
+	return nil
+}
+
 // ReconcileBalance holds the same exclusive lock as the service. Only the
 // operator can distinguish a settled top-up from a delayed debit.
 func ReconcileBalance(ctx context.Context, path string, provider Provider, settledGiB string) error {
@@ -227,7 +278,10 @@ func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	j, err := s.Job(id)
-	if err != nil || j.Status != "Downloading" || j.Archived || j.Server != nil || j.MirrorLookup != nil {
+	if err != nil || j.Status != "Downloading" || j.Archived || j.Server != nil {
+		return nil, errInterrupted
+	}
+	if lookup := j.MirrorLookup; lookup != nil && (!lookup.PinnedHost || lookup.SawReady || lookup.Ambiguous) {
 		return nil, errInterrupted
 	}
 	// Alias discovery can finish between the library recheck and this lock.
@@ -243,7 +297,7 @@ func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int
 			return nil, fail(err.Error())
 		}
 	}
-	if !j.approvedFor(src) {
+	if !j.approvedFor(src) || j.QuotedHost > 1 {
 		return nil, errReview
 	}
 	cost := quotedCost(quoted)
@@ -253,6 +307,9 @@ func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int
 	}
 	if j.Volume < 0 || j.Volume >= len(j.TransferCosts) || j.TransferCosts[j.Volume] != cost || charge > 0 && charge != cost {
 		return nil, errReviewPrice
+	}
+	if err := q.checkThreshold(j); err != nil {
+		return nil, err
 	}
 	if j.ReviewKind != "" {
 		if !j.canQuote(q.limits) || cost < 0 || j.AttemptID != 0 || j.VolumeVerified {
@@ -296,6 +353,9 @@ func (q *Queue) reserveDownload(ctx context.Context, id string, size, charge int
 			return nil, fail("could not check transfer accounting")
 		}
 	}
+	// Discard pending mirror IDs only with the reservation. A rollback
+	// or a midnight deferral must restore the same bindings.
+	j.MirrorLookup = nil
 	if err := reserveUTC(tx, now, size, q.dailyBytes); err != nil {
 		return nil, err
 	}

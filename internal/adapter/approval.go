@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"slices"
 	"strconv"
 )
 
@@ -14,9 +15,11 @@ const (
 	reviewVariant        = "season_variant"
 	reviewCorrection     = "episode_correction"
 	reviewMaze           = "tvmaze_title"
+	reviewThreshold      = "transfer_threshold"
 )
 
 var errNoQuote = fail("could not confirm transfer cost for review")
+var errThreshold = fail("remaining transfer exceeds the automatic approval threshold")
 var errReview = errors.New("approval missing or outdated; review the current queue entry")
 var errReviewPrice = fail("transfer cost exceeds approval; preview the current price before approving again")
 
@@ -32,11 +35,15 @@ func (s Source) reviewKind() string {
 	return ""
 }
 
+func (j Job) costReview() bool {
+	return j.ReviewKind == reviewRetry || j.ReviewKind == reviewThreshold
+}
+
 func (j Job) needsApproval() bool {
 	if j.Archived || (j.Status != "Paused" && j.Status != "Failed") {
 		return false
 	}
-	return j.TitleReview || j.Status == "Failed" && j.ReviewKind != "" && j.ReviewKind != reviewRetry
+	return j.TitleReview || j.Status == "Failed" && j.ReviewKind != "" && !j.costReview()
 }
 
 func (j Job) currentReview(revision string) bool {
@@ -44,13 +51,18 @@ func (j Job) currentReview(revision string) bool {
 }
 
 func (j Job) validReview(s Source) bool {
-	kind := s.reviewKind()
-	if kind == "" {
-		kind = reviewRetry
-	} else if !s.SeasonPack && len(s.Parts) > 0 {
+	if j.QuotedHost < 0 || j.QuotedHost > len(s.Mirrors)+1 || j.QuotedHost != 0 && len(s.Parts) != 0 {
 		return false
 	}
-	if j.ReviewKind != kind || j.SourceID != s.ID || j.Name != s.jobName() || j.Size != s.Size ||
+	kind := s.reviewKind()
+	if kind == "" {
+		if !j.costReview() {
+			return false
+		}
+	} else if j.ReviewKind != kind || !s.SeasonPack && len(s.Parts) > 0 {
+		return false
+	}
+	if j.SourceID != s.ID || j.Name != s.jobName() || j.Size != s.Size ||
 		j.Volume < 0 || j.Volume > len(s.Parts) || s.SeasonPack && len(s.Parts) == 0 || len(s.Parts) > maxVolumes {
 		return false
 	}
@@ -106,6 +118,13 @@ func listingConflict(files []serverFile, src Source, volume int, cause error) er
 }
 
 func (j *Job) holdCopyConflict(err error) bool {
+	// Mirror lookup tracks conflicts across the group, independently of
+	// per-volume bindings. Only a finished match can clear the lookup.
+	if err != nil && !j.Archived && j.ReviewKind == reviewThreshold && j.MirrorLookup != nil && j.MirrorLookup.Ambiguous {
+		j.holdRetry("copy_conflict", j.Volume)
+		j.invalidateQuote(nil)
+		return true
+	}
 	var conflict *copyConflict
 	if !errors.As(err, &conflict) {
 		return false
@@ -131,9 +150,29 @@ func (j *Job) holdCopyConflict(err error) bool {
 	return held
 }
 
-// Keep the lowest observed prices for review and deletion. An incomplete
-// quote must never be approvable, even if all earlier prices were known.
-func (j *Job) invalidateQuote(partial []int64) {
+// Incomplete previews move prices out of the approvable quote. Later
+// observations can still tighten those prices, including down to zero.
+func (j Job) lowersPrice(prices []int64) bool {
+	start := j.firstUnpaid()
+	for i, cost := range prices {
+		// A copy conflict already forbids any purchase for this file.
+		if _, reuseOnly := j.ReviewCopies[i]; reuseOnly || i < start || cost < 0 {
+			continue
+		}
+		old := int64(unknownCost)
+		if i < len(j.TransferCosts) {
+			old = j.TransferCosts[i]
+		} else if i < len(j.PreviousCosts) {
+			old = j.PreviousCosts[i]
+		}
+		if old < 0 || cost < old {
+			return true
+		}
+	}
+	return false
+}
+
+func (j *Job) rememberPrices(partial []int64) {
 	start := j.firstUnpaid()
 	n := max(len(j.TransferCosts), len(partial), len(j.PreviousCosts))
 	if n > start {
@@ -147,7 +186,11 @@ func (j *Job) invalidateQuote(partial []int64) {
 		}
 		j.PreviousCosts = previous
 	}
-	j.TransferCosts = j.TransferCosts[:min(start, len(j.TransferCosts))]
+}
+
+func (j *Job) invalidateQuote(partial []int64) {
+	j.rememberPrices(partial)
+	j.TransferCosts = j.TransferCosts[:min(j.firstUnpaid(), len(j.TransferCosts))]
 }
 
 func (copies reviewCopies) check(files []serverFile, src Source, volume int) (bool, error) {
@@ -199,19 +242,28 @@ func (j Job) quoted(s Source) bool {
 			return false
 		}
 	}
+	start := j.firstUnpaid()
+	if start < 0 || start > len(j.TransferCosts) {
+		return false
+	}
+	_, ok := quotedTotal(j.TransferCosts[start:])
+	return ok
+}
+
+func quotedTotal(prices []int64) (int64, bool) {
 	var sum int64
-	for _, n := range j.TransferCosts {
+	for _, n := range prices {
 		if n < 0 || n > math.MaxInt64-sum {
-			return false
+			return 0, false
 		}
 		sum += n
 	}
-	return true
+	return sum, true
 }
 
 func (j Job) approvedFor(s Source) bool {
 	if j.ReviewKind == "" {
-		return s.reviewKind() == "" && j.ReviewRevision == 0 && !j.TitleReview
+		return s.reviewKind() == "" && j.ReviewRevision == 0 && !j.TitleReview && j.QuotedHost == 0
 	}
 	return j.ReviewRevision >= 2 && !j.TitleReview && j.validReview(s) && j.quoted(s)
 }
@@ -279,6 +331,7 @@ func migrateReviews(tx *sql.Tx, jobs []Job) error {
 func (q *Queue) reviewQuote(ctx context.Context, src *Source, j Job) ([]int64, error) {
 	s := *src
 	src.reviewMirrors = j.MirrorLookup
+	src.quotedHost = j.QuotedHost
 	start := j.firstUnpaid()
 	if start > max(1, len(s.Parts)) {
 		return nil, errReview
@@ -288,14 +341,13 @@ func (q *Queue) reviewQuote(ctx context.Context, src *Source, j Job) ([]int64, e
 			return nil, errSeasonUnavailable
 		}
 		err := q.checkParts(ctx, &s, start, j.ReviewCopies, true, "")
-		for i := 0; i < min(start, len(j.TransferCosts)); i++ {
-			s.transferCosts[i] = max(0, j.TransferCosts[i])
-		}
+		copy(s.transferCosts[:start], j.TransferCosts)
 		return s.transferCosts, err
 	}
 	if start > 0 {
 		return []int64{0}, nil
 	}
+	s = j.quotedSource(s)
 	quote, err := q.provider.Check(ctx, s)
 	offline := errors.Is(err, errFileUnavailable)
 	if err != nil && !offline {
@@ -318,7 +370,7 @@ func (q *Queue) reviewQuote(ctx context.Context, src *Source, j Job) ([]int64, e
 		if src.reviewMirrors == nil {
 			src.reviewMirrors = &mirrorLookup{}
 		}
-		_, copyID, err := src.reviewMirrors.selectReady(files, s)
+		_, copyID, err := src.reviewMirrors.selectReady(files, *src)
 		if err != nil {
 			return observed, err
 		}
@@ -327,7 +379,7 @@ func (q *Queue) reviewQuote(ctx context.Context, src *Source, j Job) ([]int64, e
 		}
 	}
 	if offline {
-		if !mirrors {
+		if !mirrors || j.QuotedHost != 0 || src.reviewMirrors != nil && src.reviewMirrors.PinnedHost {
 			return observed, errNoQuote
 		}
 		s, quote, err = q.checkMirrors(ctx, s, "")
@@ -335,6 +387,18 @@ func (q *Queue) reviewQuote(ctx context.Context, src *Source, j Job) ([]int64, e
 			return nil, err
 		}
 		observed = []int64{quotedCost(quote.Charge)}
+	}
+	// Keep the signed ticket unchanged for duplicate grabs until the worker
+	// selects a free copy or commits to the quoted host.
+	if len(src.Mirrors) > 0 && q.thresholdMirrors(j) {
+		src.quotedHost = 1
+		if s.URL != src.URL {
+			i := slices.Index(src.Mirrors, s.primary())
+			if i < 0 {
+				return observed, errNoQuote
+			}
+			src.quotedHost = i + 2
+		}
 	}
 	if quote.Server {
 		if !q.serverDownloads {

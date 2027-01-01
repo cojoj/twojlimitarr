@@ -1,6 +1,6 @@
 services:
   twojlimitarr:
-    image: ghcr.io/cojoj/twojlimitarr:0.25.0
+    image: ghcr.io/cojoj/twojlimitarr:0.26.0
     user: "1000:1000"
     read_only: true
     tmpfs:
@@ -16,6 +16,7 @@ services:
       DOWNLOAD_API_KEY:
       PUBLIC_URL: http://127.0.0.1:8486
       DOWNLOADS_ENABLED: "false"
+      TRANSFER_APPROVAL_THRESHOLD_GIB:
     volumes:
       - ./state:/state
       - ./downloads:/downloads

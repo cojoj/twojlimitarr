@@ -53,6 +53,7 @@ type Queue struct {
 	maxFileBytes    int64
 	dailyBytes      int64
 	limits          TransferLimits
+	reviewAbove     int64
 	now             func() time.Time
 	maxQueue        int64
 	detailedLogs    bool
@@ -347,9 +348,7 @@ func (q *Queue) Process(parent context.Context, id string) bool {
 		firstAttempt = j.Started.IsZero() && j.AttemptID == 0 && j.Downloaded == 0 && j.Validator == "" && j.Server == nil
 		// Record unfinished selection before the worker can be interrupted.
 		// Jobs already started by older versions keep their chosen host.
-		if firstAttempt && j.MirrorLookup == nil && len(j.ReviewCopies) == 0 && q.hostFallback && q.serverDownloads && j.PendingCopyID == "" && len(src.Mirrors) > 0 && len(src.Parts) == 0 {
-			j.MirrorLookup = &mirrorLookup{}
-		}
+		q.prepareMirrors(j, src, firstAttempt)
 		j.Status = "Downloading"
 		j.RecoveryPending = false
 		j.RetryAt = 0
@@ -372,8 +371,26 @@ func (q *Queue) Process(parent context.Context, id string) bool {
 	if e == nil {
 		e = q.process(ctx, claimed, src, firstAttempt, &active.meter)
 	}
+	if e == errThreshold && claimed.Volume == 0 {
+		// Preflight can create folders before a purchase. Leave any files intact.
+		folder := claimed.relativeFolder()
+		if src.SeasonPack {
+			q.removeEmptyDir(seasonStage(folder))
+		} else {
+			if len(src.Parts) > 0 {
+				q.removeEmptyDir(filepath.Join(folder, ".archive"))
+			}
+			q.removeEmptyDir(folder)
+		}
+	}
 	q.finishDownload(ctx, id, firstAttempt, e)
 	return true
+}
+
+func (q *Queue) removeEmptyDir(path string) {
+	if info, err := q.root.Lstat(path); err == nil && info.IsDir() {
+		_ = q.root.Remove(path)
+	}
 }
 
 // Commit the outcome before another worker can claim the job. A concurrent
@@ -392,6 +409,10 @@ func (q *Queue) finishDownload(ctx context.Context, id string, firstAttempt bool
 		// job only contributes evidence to a later grab.
 		conflict := j.holdCopyConflict(result)
 		if j.Archived {
+			return nil
+		}
+		if result == errThreshold && j.needsApproval() {
+			held = *j
 			return nil
 		}
 		if conflict && j.Status != "Downloading" {
@@ -551,7 +572,11 @@ func (q *Queue) process(ctx context.Context, j Job, s Source, firstAttempt bool,
 		if !firstAttempt || j.ReviewKind != "" {
 			return fail("unexpected partial file during mirror selection")
 		}
-		if _, err := q.pinHost(ctx, id, s, s, "", nil); err != nil {
+		// Existing partial data belongs to the original host only.
+		if err := q.changePartial(ctx, id, func(current *Job) error {
+			current.MirrorLookup = nil
+			return nil
+		}); err != nil {
 			return err
 		}
 	}
@@ -648,6 +673,9 @@ func (q *Queue) action(id, action string, deleteData bool, revision string) erro
 			if action == "approve" {
 				src, err := q.store.Source(j.SourceID)
 				if err != nil || !j.currentReview(revision) || !j.validReview(src) || !j.quoted(src) || q.active[id] != nil || !j.canQuote(q.limits) || j.RetryReason == "price_changed" {
+					return errReview
+				}
+				if q.mirrorSettings(*j) != nil || q.reviewLimit(*j, src) != nil {
 					return errReview
 				}
 				j.ReviewRevision++

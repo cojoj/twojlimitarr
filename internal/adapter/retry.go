@@ -67,9 +67,9 @@ func (j Job) hasCopyEvidence() bool {
 	return j.copyObserved() || len(j.ReviewCopies) > 0 || slices.Contains(j.TransferCosts, int64(0)) || slices.Contains(j.PreviousCosts, int64(0))
 }
 
-// A rejected conflict permits reuse but cannot authorize a purchase.
-// Also accept late evidence from a cancelled worker without reviving the job.
-func (s *Store) deleteWithCopyEvidence(j Job) error {
+// Save the free-copy evidence and the job transition atomically, including
+// late evidence from a cancelled worker without reviving the job.
+func (s *Store) saveWithCopyEvidence(j Job, previousCosts []int64) error {
 	src, err := s.Source(j.SourceID)
 	if err != nil {
 		return err
@@ -83,7 +83,7 @@ func (s *Store) deleteWithCopyEvidence(j Job) error {
 		pinned := i == j.Volume && j.copyObserved()
 		_, conflict := j.ReviewCopies[i]
 		free := i < len(j.TransferCosts) && j.TransferCosts[i] == 0
-		wasFree := i < len(j.PreviousCosts) && j.PreviousCosts[i] == 0
+		wasFree := i < len(previousCosts) && previousCosts[i] == 0
 		if pinned || conflict || free || wasFree {
 			if err := recordPurchase(tx, src.volume(i), j.ID, 0, 0); err != nil {
 				return err
@@ -185,13 +185,15 @@ func (j *Job) rememberCost(i int, cost int64) {
 }
 
 func (j Job) canQuote(limits TransferLimits) bool {
-	return j.ReviewKind == reviewRetry || limits.requiresQuote()
+	return j.costReview() || limits.requiresQuote()
 }
 
 func (j *Job) holdRetry(reason string, i int) {
 	if j.ReviewKind == "" {
 		j.ReviewKind = reviewRetry
 		j.ReviewRevision = 1
+	} else if j.ReviewKind == reviewThreshold {
+		j.ReviewKind = reviewRetry
 	}
 	j.RetryReason = reason
 	j.RetryVolume = i
@@ -209,7 +211,7 @@ func (j *Job) interruptedPurchase() {
 	if j.Volume >= 0 && j.Volume < len(j.TransferCosts) {
 		cost = j.TransferCosts[j.Volume]
 	}
-	if cost == 0 && (j.ReviewKind == "" || j.ReviewKind == reviewRetry) {
+	if cost == 0 && (j.ReviewKind == "" || j.costReview()) {
 		return
 	}
 	j.rememberCost(j.Volume, cost)
@@ -242,18 +244,31 @@ func (q *Queue) checkPrices(ctx context.Context, id string, start int, prices []
 				}
 			}
 		}
-		if hold == nil {
-			copy(j.TransferCosts[start:], prices[start:])
-		} else {
+		if hold != nil {
 			j.Status = "Failed"
 			j.Error = hold.Error()
+			return nil
 		}
+		copy(j.TransferCosts[start:], prices[start:])
+		hold = q.checkThreshold(*j)
+		if hold != errThreshold {
+			return hold
+		}
+		src, err := q.store.Source(j.SourceID)
+		if err != nil {
+			return err
+		}
+		if err := q.reviewLimit(*j, src); err != nil {
+			return err
+		}
+		j.ReviewKind, j.ReviewRevision = reviewThreshold, 1
+		j.Status, j.TitleReview, j.Error = "Paused", true, hold.Error()
 		return nil
 	})
 	if err != nil {
 		return err
 	}
-	if hold != nil {
+	if hold != nil && hold != errThreshold {
 		q.reportOutcome(id, "held for approval", hold.Error())
 	}
 	return hold
