@@ -180,7 +180,7 @@ func (a *App) refreshImport(w http.ResponseWriter, r *http.Request) {
 	const kind = "application/json"
 	fail := func(code int, msg string) { send(w, code, map[string]string{"error": msg}, kind) }
 	id, action, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, importsPath+"/"), "/")
-	if !jobIDPattern.MatchString(id) || action != "refresh" {
+	if !jobIDPattern.MatchString(id) || action != "refresh" && action != "preview" {
 		fail(404, "unknown import")
 		return
 	}
@@ -190,7 +190,7 @@ func (a *App) refreshImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.RawQuery != "" || r.ContentLength != 0 {
-		fail(400, "expected an empty refresh request")
+		fail(400, "expected an empty request")
 		return
 	}
 	j, err := a.Store.Job(id)
@@ -211,15 +211,19 @@ func (a *App) refreshImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	item := records[0]
-	if item.Scope != v.scope() {
-		send(w, 200, v.report(item, time.Now()), kind)
+	var rows []arrItem
+	if item.Scope == v.scope() {
+		rows, err = v.queue(r.Context(), item.Library)
+		v.check(r.Context(), &item, rows, err)
+		if a.Store.saveImport(r.Context(), item) != nil {
+			fail(503, "import record unavailable")
+			return
+		}
+	}
+	report := v.report(item, time.Now())
+	if action == "preview" {
+		send(w, 200, a.Queue.previewImport(r.Context(), report, rows), kind)
 		return
 	}
-	q, e := v.queue(r.Context(), item.Library)
-	v.check(r.Context(), &item, q, e)
-	if a.Store.saveImport(r.Context(), item) != nil {
-		fail(503, "import record unavailable")
-		return
-	}
-	send(w, 200, item.report(time.Now()), kind)
+	send(w, 200, report, kind)
 }

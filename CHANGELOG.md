@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.27.0
+
+### Preview blocked imports
+
+With import verification enabled, use `POST /api/v1/imports/<job-id>/preview` to identify missing episodes or movies for manual review in Sonarr or Radarr. This admin action reads Arr without starting an import or spending transfer.
+
+Back up state and update the image. No settings or schema changes are required. To roll back, restore the previous image.
+
 ## 0.26.0
 
 ### Optional approval for expensive downloads

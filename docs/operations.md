@@ -32,9 +32,10 @@ imports=http://127.0.0.1:8486/api/v1/imports
 twojlimitarr_api "$imports?limit=50&offset=0"
 twojlimitarr_api "$imports?job_id=<job-id>"
 twojlimitarr_api -X POST "$imports/<job-id>/refresh"
+twojlimitarr_api -X POST "$imports/<job-id>/preview"
 ```
 
-Use the admin key in `X-Api-Key`. The list returns the newest completions first, up to 100 per page. Advance `offset` by `limit` while `has_more` is true. Refresh takes an empty body. HTTP 429 means a check is running. The API returns 404 when both checks are disabled.
+Use the admin key in `X-Api-Key`. The list returns the newest completions first, up to 100 per page. Advance `offset` by `limit` while `has_more` is true. Both POST requests take an empty body. HTTP 429 means a check is running. The API returns 404 when both checks are disabled.
 
 | Status | What to check |
 | --- | --- |
@@ -44,6 +45,10 @@ Use the admin key in `X-Api-Key`. The list returns the newest completions first,
 | `partial` | Compare `confirmed` with `expected` and review `missing_episode_ids` in Sonarr. These are Sonarr episode IDs. Verify the files before a manual import. |
 | `unverified` | Check the client name, library targets and conflicting history. For `configuration_changed`, the counts belong to the previous configuration. Restore the original URL and client name to resume checks. |
 | `imported` | Arr recorded an import for every expected target. Later upgrades or deletions can change the files currently in the library. |
+
+For a blocked import, `preview` refreshes the report and asks Arr for Manual Import matches by download ID. If `recovery` is `manual_review`, check only the listed `candidate_target_ids` in Activity → Queue → Manual Import, then refresh. These are missing episode or movie IDs. Preview never submits an import or starts a download.
+
+Candidates require a tracked job, matching library IDs, an exact shared path and file size, and no rejection or existing library file. Upgrades and remapped paths are excluded. If `preview_unavailable` appears, retry the preview later. For other results without candidates, follow the report’s `action`.
 
 The adapter still reports SAB completion immediately. Verification tracks new completions with known library IDs, including one target per extracted release and one per season episode. It checks the exact download ID, client, library targets and imported file IDs. An empty queue or an existing library file alone cannot prove an import. Check `checked_at` and `check_error` before acting on old results. Raw Arr messages and paths stay out of the report.
 
