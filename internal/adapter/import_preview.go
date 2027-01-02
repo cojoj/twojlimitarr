@@ -16,8 +16,8 @@ type importPreview struct {
 	Candidates []int  `json:"candidate_target_ids,omitempty"`
 }
 
-// These fields are evidence for a manual review. Paths and rejection messages
-// stay inside the adapter and never become command arguments.
+// Arr may describe files outside this download. Only the local job and
+// original source can establish the expected path and target.
 type manualFile struct {
 	DownloadID, Path           string
 	Size                       int64
@@ -53,6 +53,11 @@ func (q *Queue) previewImport(ctx context.Context, r importReport, rows []arrIte
 		return out
 	}
 
+	expected := q.importTarget(j, src)
+	if expected == nil || !slices.Equal(expected.targets(), r.targets()) {
+		return out
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	var files []manualFile
@@ -75,7 +80,8 @@ func (q *Queue) previewImport(ctx context.Context, r importReport, rows []arrIte
 		if r.Library == "sonarr" && !slices.Contains(r.Missing, id) {
 			continue
 		}
-		if q.matchesManualFile(j, src, files, i, id) {
+		file, ok := q.importFile(j, &src, i, id)
+		if ok && file.matches(files, j.ID) {
 			out.Candidates = append(out.Candidates, id)
 		}
 	}
@@ -101,12 +107,19 @@ func (r importReport) blockedTargets(rows []arrItem, client string) map[int]bool
 	return blocked
 }
 
-func (q *Queue) matchesManualFile(j Job, src Source, files []manualFile, index, id int) bool {
+type importFile struct {
+	source         *Source
+	target, number int
+	path           string
+	size           int64
+}
+
+func (q *Queue) importFile(j Job, src *Source, index, id int) (importFile, bool) {
 	name, size, number := src.releaseName(), src.Size, src.Episode
 	switch {
 	case src.SeasonPack:
 		if index >= len(src.Parts) {
-			return false
+			return importFile{}, false
 		}
 		name, size, number = src.Parts[index].Filename, src.Parts[index].Size, index+1
 	case j.Extracted != "":
@@ -114,31 +127,35 @@ func (q *Queue) matchesManualFile(j Job, src Source, files []manualFile, index, 
 	}
 	folder, err := q.jobFolder(j)
 	if err != nil || !safeName(name) || size <= 0 {
-		return false
-	}
-	path := filepath.Join(folder, name)
-	matched := false
-	for _, f := range files {
-		if f.Path != path && !f.references(id, src.MovieID > 0) {
-			continue
-		}
-		if matched || f.Path != path || f.DownloadID != j.ID || f.Size != size || f.Rejections == nil || len(f.Rejections) != 0 ||
-			f.MovieFileID != 0 || f.EpisodeFileID != 0 || !f.missingTarget(src, number, id) {
-			return false
-		}
-		matched = true
-	}
-	if !matched {
-		return false
+		return importFile{}, false
 	}
 	for _, dir := range []string{j.DownloadCategory(), j.relativeFolder()} {
 		info, err := q.root.Lstat(dir)
 		if err != nil || !info.IsDir() {
-			return false
+			return importFile{}, false
 		}
 	}
 	info, err := q.root.Lstat(filepath.Join(j.relativeFolder(), name))
-	return err == nil && info.Mode().IsRegular() && info.Size() == size
+	if err != nil || !info.Mode().IsRegular() || info.Size() != size {
+		return importFile{}, false
+	}
+	return importFile{source: src, target: id, number: number, path: filepath.Join(folder, name), size: size}, true
+}
+
+func (want importFile) matches(files []manualFile, downloadID string) bool {
+	matched := false
+	for _, f := range files {
+		if f.Path != want.path && !f.references(want.target, want.source.MovieID > 0) {
+			continue
+		}
+		if matched || f.Path != want.path || f.DownloadID != downloadID || f.Size != want.size ||
+			f.Rejections == nil || len(f.Rejections) != 0 || f.MovieFileID != 0 || f.EpisodeFileID != 0 ||
+			!f.missingTarget(want.source, want.number, want.target) {
+			return false
+		}
+		matched = true
+	}
+	return matched
 }
 
 func (f manualFile) references(id int, film bool) bool {
@@ -148,7 +165,7 @@ func (f manualFile) references(id int, film bool) bool {
 	return slices.ContainsFunc(f.Episodes, func(ep episode) bool { return ep.ID == id })
 }
 
-func (f manualFile) missingTarget(src Source, number, id int) bool {
+func (f manualFile) missingTarget(src *Source, number, id int) bool {
 	if src.MovieID > 0 {
 		return f.Movie != nil && f.Series == nil && len(f.Episodes) == 0 && f.Movie.ID == id &&
 			id == src.MovieID && f.Movie.TMDB == src.TMDB && f.Movie.missing()
