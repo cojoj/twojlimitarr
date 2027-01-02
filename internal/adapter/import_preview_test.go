@@ -197,3 +197,17 @@ func TestImportPreviewMovie(t *testing.T) {
 		t.Fatal(p)
 	}
 }
+
+func TestImportPreviewRequiresOriginalEpisodeOrder(t *testing.T) {
+	f := newImportFixture(t)
+	j := job(t, f.App, f.id)
+	ids := j.Import.EpisodeIDs
+	ids[0], ids[1] = ids[1], ids[0]
+	if err := f.Store.saveImport(t.Context(), *j.Import); err != nil {
+		t.Fatal(err)
+	}
+	f.check(t, importReply{queue: f.queued(101, "Adapter", "importBlocked")})
+	if p := previewImport(t, f.App, f.id); p.Recovery != "unverified" || len(p.Candidates) != 0 {
+		t.Fatal(p)
+	}
+}
