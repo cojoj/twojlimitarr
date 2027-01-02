@@ -20,7 +20,7 @@ func TestRenamedReferencesPreserveLegacyValidation(t *testing.T) {
 	if len(v.Meta) != 1 || v.Meta[0].Type != "fetchbay" || len(v.Files) != 1 || v.Files[0].Poster != "fetchbay" {
 		t.Fatal("new references must advertise Fetchbay")
 	}
-	for _, label := range []string{"fetchbay", "twojlimitarr", "twojlimit-adapter"} {
+	for _, label := range []string{"fetchbay", previousReferenceType, "twojlimit-adapter"} {
 		t.Run(label, func(t *testing.T) {
 			v.Meta[0].Type = label
 			b, err := xml.Marshal(v)

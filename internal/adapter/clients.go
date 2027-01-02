@@ -239,7 +239,7 @@ func (p *TwojLimit) callWithReservation(ctx context.Context, endpoint string, v 
 		return nil, errors.New("TwojLimit authentication cooldown")
 	}
 	if p.token == "" || time.Now().After(p.expires) {
-		result, e := p.post(ctx, "login", url.Values{"login": {p.username}, "password": {p.password}, "device": {"twojlimitarr"}, "version": {"704"}})
+		result, e := p.post(ctx, "login", url.Values{"login": {p.username}, "password": {p.password}, "device": {"fetchbay"}, "version": {"704"}})
 		token, event := loginResult(result, e)
 		if event.Event != "" {
 			p.token = ""
@@ -255,7 +255,7 @@ func (p *TwojLimit) callWithReservation(ctx context.Context, endpoint string, v 
 		p.expires = time.Now().Add(20 * time.Minute)
 	}
 	v.Set("authtoken", p.token)
-	v.Set("device", "twojlimitarr")
+	v.Set("device", "fetchbay")
 	v.Set("version", "704")
 	if reserve != nil {
 		if err := reserve(); err != nil {

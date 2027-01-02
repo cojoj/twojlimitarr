@@ -17,7 +17,10 @@ import (
 const errReferenceURL clientError = "only local reference URLs are supported"
 
 // Allow the legacy label only with a current, expiring signature.
-const legacyReferenceType = "twojlimit-adapter"
+const (
+	previousReferenceType = "twojlimitarr"
+	legacyReferenceType   = "twojlimit-adapter"
+)
 
 const nzbNS = "http://www.newzbin.com/DTD/2003/nzb"
 const newznabNS = "http://www.newznab.com/DTD/2010/feeds/attributes/"
@@ -91,7 +94,7 @@ func (a *App) ReadTicket(b []byte) (string, error) {
 	var data signedReference
 	count := 0
 	for _, m := range v.Meta {
-		if m.Type == "fetchbay" || m.Type == "twojlimitarr" || m.Type == legacyReferenceType {
+		if m.Type == "fetchbay" || m.Type == previousReferenceType || m.Type == legacyReferenceType {
 			count++
 			if json.Unmarshal([]byte(m.Text), &data) != nil {
 				return "", bad
