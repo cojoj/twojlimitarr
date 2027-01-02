@@ -1,11 +1,9 @@
 # Search, Accounts and Queue
 
-This guide covers the development build. The pinned v0.29.2 image predates the browser workspace and XT7.
-
 ## Run locally
 
-1. Build with `docker build --build-arg VERSION=dev -t fetchbay:dev .` in the checkout. Copy [compose.yaml](../compose.yaml) into a clean directory, set its image to `fetchbay:dev` and set the service user to the owner of the state and download directories.
-2. Follow [Usage](../README.md#usage) for directories and [credentials](configuration.md#credentials). Supply the admin key and either or both account pairs at runtime. Start with `docker compose up --pull never -d --wait`. Leave downloads disabled until you have checked spending limits.
+1. Copy [compose.yaml](../compose.yaml) into a clean directory and set the service user to the owner of the state and download directories.
+2. Follow [Usage](../README.md#usage) for directories and [credentials](configuration.md#credentials). Supply the admin key and either or both account pairs at runtime. Start with `docker compose up -d --wait`. Leave downloads disabled until you have checked spending limits.
 3. Open [Fetchbay](http://127.0.0.1:8486/) locally. Use HTTPS for remote access. Unlock with the admin API key. The app keeps the key in memory for this tab and clears it on lock or reload. No browser session is created.
 
 | Account | Search | Delivery |

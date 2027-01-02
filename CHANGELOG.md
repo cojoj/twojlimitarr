@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.30.0
+
+### Search TwójLimit and XT7 together
+
+Open Fetchbay in a browser with your admin API key. Test each account, search one or both services and check the queue. For single TwójLimit files, preview the maximum transfer charge before submitting. Browser and SABnzbd submissions share the same queue, approvals and spending limits.
+
+XT7 supports manual search only. TwójLimit continues to handle Arr searches, RSS and downloads. Existing TwójLimit installations need no new settings. To add XT7, set both `XT7_USERNAME` and `XT7_PASSWORD` or their `_FILE` equivalents and recreate the container.
+
+Finish active transfers, stop Fetchbay and back up the state directory before updating to `ghcr.io/cojoj/fetchbay:0.30.0`. Schema 12 is unchanged. To roll back, stop Fetchbay and run `ghcr.io/cojoj/fetchbay:0.29.2` with the current state and original TwójLimit account. The older version requires TwójLimit and has no browser workspace.
+
 ## 0.29.2
 
 ### Fetchbay tickets only
