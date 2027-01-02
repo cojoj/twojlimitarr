@@ -17,8 +17,8 @@ Update [dependency notices](THIRD_PARTY_NOTICES.md) with dependency changes. Kee
 
 ## Releases
 
-1. Choose a new `MAJOR.MINOR.PATCH` above the latest release. Update the Compose image tag and [Release workflow](.github/workflows/release.yaml) default together. Add one `## MAJOR.MINOR.PATCH` changelog section with upgrade and rollback steps.
-2. Run **Release** with `publish=false`. Review the notes, installation assets and image. Test an isolated install.
-3. Publish from the default branch with `publish=true` and `audience` matching both repository and GHCR package visibility. Verify the release, versioned image and `latest` digest. If interrupted, inspect all three before proceeding. Never overwrite a version.
+Bump the image version in [compose.yaml](compose.yaml) and add a matching `## MAJOR.MINOR.PATCH` section with upgrade and rollback steps in the changelog. Merging the bump into `main` in the public upstream repository runs **Release** automatically. It checks the merge, builds both architectures, verifies the image and promotes it to `latest`. Ordinary merges leave releases alone.
+
+For a rehearsal, run **Release** on the branch with `publish=false` and inspect the notes, assets and image. If publishing is interrupted, check the tag, versioned image and `latest` digest before retrying. Never overwrite a version. Manual publishing requires the default branch and matching repository and package visibility.
 
 The private image workflow updates `main` on default-branch pushes. Private pulls require `read:packages`. Before public launch, review repository and package visibility separately, including history, artifacts, provenance, provider terms and branding.

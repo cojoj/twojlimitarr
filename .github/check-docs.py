@@ -17,6 +17,12 @@ errors = []
 if "](compose.yaml)" not in readme.read_text():
     errors.append("README.md must link to the tested compose.yaml")
 
+# The Compose pin is also the public release trigger.
+pins = re.findall(r"^    image: ghcr.io/cojoj/twojlimitarr:(.+)$", Path("compose.yaml").read_text(), re.M)
+versions = re.findall(r"^## (.+)$", Path("CHANGELOG.md").read_text(), re.M)
+if len(pins) != 1 or pins != versions[:1] or versions.count(pins[0]) != 1:
+    errors.append("The Compose pin must match a unique first release in CHANGELOG.md")
+
 for page in [readme, Path("CONTRIBUTING.md"), Path("SECURITY.md"), *sorted(Path("docs").rglob("*.md"))]:
     for link in re.findall(r"\]\(([^)]+)\)", page.read_text()):
         url = urlsplit(link)
