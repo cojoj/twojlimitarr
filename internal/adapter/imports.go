@@ -16,20 +16,21 @@ import (
 // The snapshot is part of the completion write. Arr may clear SAB history
 // before the first poll, and no library calls belong on the download path.
 type importRecord struct {
-	JobID      string                `json:"job_id"`
-	Library    string                `json:"library"`
-	Completed  time.Time             `json:"completed_at"`
-	SeriesID   int                   `json:"series_id,omitempty"`
-	EpisodeIDs []int                 `json:"episode_ids,omitempty"`
-	MovieID    int                   `json:"movie_id,omitempty"`
-	Matches    []importMatch         `json:"imports"`
-	Checked    time.Time             `json:"checked_at,omitzero"`
-	Next       time.Time             `json:"next_check_at,omitzero"`
-	Issue      string                `json:"issue,omitempty"`
-	Diagnostic string                `json:"diagnostic,omitempty"`
-	CheckError string                `json:"check_error,omitempty"`
-	Scope      string                `json:"scope,omitempty"`
-	Problems   map[int]importProblem `json:"problems,omitempty"`
+	JobID        string                `json:"job_id"`
+	Library      string                `json:"library"`
+	Completed    time.Time             `json:"completed_at"`
+	SeriesID     int                   `json:"series_id,omitempty"`
+	EpisodeIDs   []int                 `json:"episode_ids,omitempty"`
+	MovieID      int                   `json:"movie_id,omitempty"`
+	RetryTargets []int                 `json:"retry_requested_target_ids,omitempty"`
+	Matches      []importMatch         `json:"imports"`
+	Checked      time.Time             `json:"checked_at,omitzero"`
+	Next         time.Time             `json:"next_check_at,omitzero"`
+	Issue        string                `json:"issue,omitempty"`
+	Diagnostic   string                `json:"diagnostic,omitempty"`
+	CheckError   string                `json:"check_error,omitempty"`
+	Scope        string                `json:"scope,omitempty"`
+	Problems     map[int]importProblem `json:"problems,omitempty"`
 }
 
 type importMatch struct {

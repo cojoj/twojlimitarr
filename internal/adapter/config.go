@@ -34,7 +34,7 @@ type Config struct {
 	SonarrEpisodeCorrections                           bool
 	HostFallbackEnabled, SeasonPacksEnabled            bool
 	SeasonPackVariants                                 bool
-	FailureRecoveryEnabled                             bool
+	FailureRecoveryEnabled, ImportRetryEnabled         bool
 	SonarrUpgrades, RadarrUpgrades                     bool
 	RSSSince                                           time.Time
 	Limits                                             TransferLimits
@@ -227,11 +227,15 @@ func (c *Config) loadFeatures() error {
 		{"SEASON_PACKS_ENABLED", &c.SeasonPacksEnabled},
 		{"SERVER_DOWNLOADS_ENABLED", &c.ServerDownloadsEnabled},
 		{"ARR_FAILURE_RECOVERY_ENABLED", &c.FailureRecoveryEnabled},
+		{"ARR_IMPORT_RETRY_ENABLED", &c.ImportRetryEnabled},
 		{"RSS_ENABLED", &c.RSSEnabled},
 	} {
 		if err := readFlag(opt.name, opt.dst); err != nil {
 			return err
 		}
+	}
+	if c.ImportRetryEnabled && c.SonarrImportClient == "" && c.RadarrImportClient == "" {
+		return errors.New("ARR_IMPORT_RETRY_ENABLED requires import verification")
 	}
 	if c.SeasonPacksEnabled && c.SonarrURL == "" {
 		return errors.New("season packs require Sonarr configuration")

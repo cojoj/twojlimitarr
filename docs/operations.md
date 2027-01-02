@@ -60,6 +60,18 @@ If one Arr endpoint is unavailable, the other can still update the report. Check
 
 Polling starts within about 30 seconds, backs off for older jobs and ends on confirmation or after seven days. Manual refresh remains available while the job is retained. Removing a completed job from SAB history preserves the report until the archived job expires under `RETENTION_DAYS`. Verification cannot authorize spending or release a reservation.
 
+### Retry a blocked import
+
+With `ARR_IMPORT_RETRY_ENABLED=true`, repair the file or permissions and run the preview. Choose one movie or episode ID from `candidate_target_ids`. Send an empty admin request with the [helper](#paused-jobs).
+
+```sh
+twojlimitarr_api -X POST "$imports/<job-id>/retry/<target-id>"
+```
+
+The adapter rechecks the tracked job and requires Arr to match the same file independently. It requests a single scan in copy mode. No new download or transfer is requested. HTTP 202 returns the Arr command ID. Refresh to confirm the import in history.
+
+Each job allows one request per target. The report lists `retry_requested_target_ids` even if delivery was uncertain. For HTTP 409 or 502, inspect Arr Activity and refresh before considering Manual Import. Arr can lose tracking after submission, so check the library too if history stays incomplete.
+
 ## Approval queue
 
 Jobs above the optional [transfer threshold](configuration.md#spending-limits), possible repeat purchases, price increases, TVmaze reviews, numbering corrections and season variants require admin approval. Resume and retry cannot approve them. Use the helper above to list pending reviews.

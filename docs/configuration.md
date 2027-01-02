@@ -54,6 +54,8 @@ For each connected library, set `SONARR_URL` and `SONARR_API_KEY` or `RADARR_URL
 
 To enable [import verification](operations.md#import-verification) independently for either app, set `SONARR_IMPORT_CLIENT_NAME` or `RADARR_IMPORT_CLIENT_NAME` to the exact name of the adapter's SABnzbd client under **Settings → Download Clients** in that app. For example, use `SONARR_IMPORT_CLIENT_NAME: "TwojLimitarr"` if that is the client name. Leave the setting empty to disable checks for that app.
 
+Set `ARR_IMPORT_RETRY_ENABLED=true` to allow an admin to [retry a single blocked import](operations.md#retry-a-blocked-import). It defaults to off and requires import verification.
+
 Each job uses the library URL and client name configured at completion. Changing either pauses verification of older jobs until you restore their original settings. Rotating the API key does not interrupt verification.
 
 | Setting | Effect |

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.28.0
+
+### Targeted import retries
+
+Set `ARR_IMPORT_RETRY_ENABLED=true` with import verification to request one copy-mode scan per blocked movie or episode from the admin API. The adapter checks both the tracked download and the file alone. It records each request before submission to prevent duplicate retries.
+
+Back up state and update the image. Schema 12 is unchanged. For rollback, let active scans finish, remove the setting and restore the previous image. Check Arr history before re-enabling retries because older versions may discard retry records.
+
 ## 0.27.0
 
 ### Preview blocked imports
