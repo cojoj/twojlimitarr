@@ -199,7 +199,9 @@ func TestImportAccess(t *testing.T) {
 	a.Config.SearchKey, a.Config.DownloadKey = "search", "download"
 	id := "SABnzbd_nzo_" + strings.Repeat("0", 32)
 	for _, tc := range []struct{ method, path string }{
-		{"GET", importsPath}, {"POST", importsPath + "/" + id + "/refresh"},
+		{"GET", importsPath},
+		{"POST", importsPath + "/" + id + "/refresh"},
+		{"POST", importsPath + "/" + id + "/preview"},
 	} {
 		for _, key := range []string{"", "search", "download"} {
 			w := transferRequest(a, tc.method, tc.path, key)
