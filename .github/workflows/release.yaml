@@ -1,11 +1,13 @@
 name: Release
 on:
+  push:
+    branches: [main]
+    paths: [compose.yaml]
   workflow_dispatch:
     inputs:
       version:
         description: New version, without a v prefix
         required: true
-        default: 0.26.0
         type: string
       audience:
         description: Required repository and package visibility (never changes settings)
@@ -26,34 +28,46 @@ concurrency:
   cancel-in-progress: false
 jobs:
   prepare:
+    if: github.event_name == 'workflow_dispatch' || (github.repository == 'cojoj/twojlimitarr' && !github.event.repository.private)
     runs-on: ubuntu-latest
     outputs:
       image: ${{ steps.meta.outputs.image }}
+      version: ${{ steps.meta.outputs.version }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - id: meta
         env:
           VERSION: ${{ inputs.version }}
+          BEFORE: ${{ github.event.before }}
           REPOSITORY: ${{ github.repository }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          PUBLISH: ${{ inputs.publish }}
+          PUBLISH: ${{ github.event_name == 'push' || inputs.publish }}
         run: |
           set -euo pipefail
           if [[ "$PUBLISH" == true && "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
             echo "Publish releases from the default branch." >&2
             exit 1
           fi
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            pin='s|^    image: ghcr[.]io/cojoj/twojlimitarr:||p'
+            VERSION=$(sed -n "$pin" compose.yaml)
+            previous=$(git show "$BEFORE:compose.yaml" | sed -n "$pin")
+            if [[ -n "$VERSION" && "$VERSION" == "$previous" ]]; then exit 0; fi
+          fi
           pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
           [[ "$VERSION" =~ $pattern ]] || { echo "Version must be MAJOR.MINOR.PATCH." >&2; exit 1; }
-          echo "image=ghcr.io/${REPOSITORY,,}:$VERSION" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/$(printf %s "$REPOSITORY" | tr '[:upper:]' '[:lower:]'):$VERSION" >> "$GITHUB_OUTPUT"
       - name: Preview release notes
+        if: steps.meta.outputs.version != ''
         env:
-          VERSION: ${{ inputs.version }}
+          VERSION: ${{ steps.meta.outputs.version }}
           IMAGE: ${{ steps.meta.outputs.image }}
           GH_REPO: ${{ github.repository }}
-          PUBLISH: ${{ inputs.publish }}
+          PUBLISH: ${{ github.event_name == 'push' || inputs.publish }}
         run: |
           set -euo pipefail
           if [[ "$PUBLISH" != true ]] && ! grep -qxF "## $VERSION" CHANGELOG.md; then
@@ -63,14 +77,15 @@ jobs:
           bash .github/release-notes.sh --preview >> "$GITHUB_STEP_SUMMARY"
   checks:
     needs: prepare
+    if: needs.prepare.outputs.version != ''
     uses: ./.github/workflows/ci.yaml
     with:
-      version: ${{ inputs.version }}
+      version: ${{ needs.prepare.outputs.version }}
   package:
     needs: [prepare, checks]
     runs-on: ubuntu-latest
     env:
-      VERSION: ${{ inputs.version }}
+      VERSION: ${{ needs.prepare.outputs.version }}
       IMAGE: ${{ needs.prepare.outputs.image }}
       GH_REPO: ${{ github.repository }}
     steps:
@@ -114,13 +129,14 @@ jobs:
 
   publish:
     needs: [prepare, package]
-    if: inputs.publish && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    if: (github.event_name == 'push' || inputs.publish) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     permissions:
       contents: write
       packages: write
     env:
-      VERSION: ${{ inputs.version }}
+      AUDIENCE: ${{ github.event_name == 'push' && 'public' || inputs.audience }}
+      VERSION: ${{ needs.prepare.outputs.version }}
       IMAGE: ${{ needs.prepare.outputs.image }}
       GH_REPO: ${{ github.repository }}
     steps:
@@ -154,7 +170,7 @@ jobs:
       - name: Check release visibility
         uses: ./.github/actions/check-release-visibility
         with:
-          audience: ${{ inputs.audience }}
+          audience: ${{ env.AUDIENCE }}
           token: ${{ github.token }}
       - name: Require a new release version
         id: releases
@@ -221,7 +237,7 @@ jobs:
       - name: Confirm visibility before release
         uses: ./.github/actions/check-release-visibility
         with:
-          audience: ${{ inputs.audience }}
+          audience: ${{ env.AUDIENCE }}
           token: ${{ github.token }}
       - name: Create release and promote latest
         env:
@@ -240,5 +256,5 @@ jobs:
       - name: Confirm final visibility
         uses: ./.github/actions/check-release-visibility
         with:
-          audience: ${{ inputs.audience }}
+          audience: ${{ env.AUDIENCE }}
           token: ${{ github.token }}
