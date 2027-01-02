@@ -29,7 +29,7 @@ func TestTwojLimitAPIContract(t *testing.T) {
 				}
 				r.ParseForm()
 				w.Header().Set("Content-Type", "application/json")
-				if r.Form.Get("device") != "twojlimitarr" || r.Form.Get("version") != "704" {
+				if r.Form.Get("device") != "fetchbay" || r.Form.Get("version") != "704" {
 					t.Error("compatibility parameters missing")
 				}
 				if r.URL.Path == "/login" {

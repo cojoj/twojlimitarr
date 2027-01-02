@@ -1,7 +1,5 @@
 # Fetchbay
 
-Formerly TwojLimitarr. [Upgrade an existing installation](CHANGELOG.md#0290) without resetting the queue or changing your Arr configuration.
-
 Search and download from [TwojLimit](https://www.twojlimit.pl) through Prowlarr, Sonarr or Radarr. Linux AMD64 and ARM64. No web UI.
 
 **Unofficial integration.** Use your own account for authorized files and follow [TwojLimit’s terms](https://www.twojlimit.pl/terms). Never share accounts or direct links or use them for remote uploads. Downloads can consume transfer before they finish.
@@ -33,7 +31,7 @@ Downloads start disabled. Test a search and review [spending limits](docs/config
 
 ## Updating and backups
 
-Finish downloads, stop the adapter and back up the entire `state` directory. Read the [changelog](CHANGELOG.md) and [upgrade instructions](docs/operations.md#upgrades-and-rollback) before switching images.
+[Upgrade an existing installation](CHANGELOG.md#0290) without resetting the queue or changing your Arr configuration. Finish downloads, stop the adapter and back up the entire `state` directory. Read the [changelog](CHANGELOG.md) and [upgrade instructions](docs/operations.md#upgrades-and-rollback) before switching images.
 
 ### Reconciling the balance
 

@@ -2,9 +2,9 @@
 
 ## 0.29.0
 
-### TwojLimitarr is now Fetchbay
+### Fetchbay
 
-The repository, container image, executable and default Compose service are now named Fetchbay. The old image stays at its last release. Existing TwójLimit credentials, port, API keys, download paths and schema 12 are unchanged. Valid signed tickets issued by TwojLimitarr still work until their original expiry.
+The repository, container image, executable and default Compose service are now named Fetchbay. The old image stays at its last release. Existing TwójLimit credentials, port, API keys, download paths and schema 12 are unchanged. Previously issued signed tickets still work until their original expiry.
 
 For an existing installation, finish active downloads, stop the service and back up the entire state directory. In your existing Compose file change only the image to `ghcr.io/cojoj/fetchbay:0.29.0` and update any explicit binary path to `/usr/local/bin/fetchbay`. Keep your service name, mounts, public URL and Arr client labels. Run `docker compose up -d --wait` and check the indexer and download client. Run only one instance against the database.
 
@@ -68,7 +68,7 @@ Back up state before upgrading to schema 11. Unresolved purchases, free-copy cei
 
 ### Safer retries for single-file downloads
 
-After a restart, TwojLimitarr reuses a full-size `.part` file only if it recorded a clean end of transfer and synced the file to disk. If media validation failed after that point, retrying checks the file locally. **Check TwojLimit for charges before retrying.** An unverified file, including one from an older version, can require another paid download.
+After a restart, Fetchbay reuses a full-size `.part` file only if it recorded a clean end of transfer and synced the file to disk. If media validation failed after that point, retrying checks the file locally. **Check TwojLimit for charges before retrying.** An unverified file, including one from an older version, can require another paid download.
 
 Queue and history requests load fewer jobs from the database. The README now focuses on setup, with separate configuration and operations guides.
 
@@ -164,7 +164,7 @@ No new settings or database migration are required from 0.15.0.
 
 Sonarr and Radarr quality upgrades and automatic failure recovery can now use a minimum balance reserve on its own. To keep 50 GiB in reserve without a daily cap, set `MIN_TRANSFER_REMAINING_GIB=50`, remove any `DAILY_TRANSFER_LIMIT_GIB` and `DAILY_TRANSFER_BYTES` entries, and recreate the adapter. Automatic downloads can spend all transfer above the reserve in one day.
 
-Startup adds a settlement check to SQLite. With a reserve enabled, retained paid or unpriced reservations from older versions block new paid requests until you verify settlement and run `--reconcile-balance` with the current standard balance in GiB. The same command can recover a top-up obscured by a debit. See [Reconciling the balance](https://github.com/cojoj/twojlimitarr#reconciling-the-balance).
+Startup adds a settlement check to SQLite. With a reserve enabled, retained paid or unpriced reservations from older versions block new paid requests until you verify settlement and run `--reconcile-balance` with the current standard balance in GiB. The same command can recover a top-up obscured by a debit. See [Reconciling the balance](https://github.com/cojoj/fetchbay#reconciling-the-balance).
 
 Conflicting account responses now block paid requests that require a balance check. A single old reading can no longer make a refill spendable twice. Consecutive increases are confirmed in stages. Removing a daily cap rechecks jobs waiting for its reset.
 
@@ -247,9 +247,9 @@ If you see `0:00:00` while TwojLimit prepares a file or a transfer stalls, the e
 
 ### Webhook alerts for downloads and account issues
 
-TwojLimitarr can now send a JSON notification to a service such as n8n when a download needs attention or TwojLimit login fails.
+Fetchbay can now send a JSON notification to a service such as n8n when a download needs attention or TwojLimit login fails.
 
-- **Download alerts** include the queue job ID so you can find the affected file. On restart, TwojLimitarr also reports interrupted direct requests that may have consumed transfer.
+- **Download alerts** include the queue job ID so you can find the affected file. On restart, Fetchbay also reports interrupted direct requests that may have consumed transfer.
 - **Low balance alerts** let you choose when to get a warning. Set `WEBHOOK_LOW_BALANCE_GIB` to your preferred threshold.
 
 Notifications are off by default. Set `WEBHOOK_URL_FILE` or `WEBHOOK_URL` to enable them. Delivery is best effort, and downloads continue if the receiver is offline.
@@ -259,7 +259,7 @@ Notifications are off by default. Set `WEBHOOK_URL_FILE` or `WEBHOOK_URL` to ena
 ### Preferred file hosts and automatic fallback
 
 - **Choose which hosts appear first** with `PREFERRED_HOSTS`. Other hosts stay in the results.
-- **Try another mirror** with `HOST_FALLBACK_ENABLED=true`. If a host explicitly reports a file as unavailable, TwojLimitarr can check up to two alternatives before spending transfer. Once a host is selected, retries stay on that host.
+- **Try another mirror** with `HOST_FALLBACK_ENABLED=true`. If a host explicitly reports a file as unavailable, Fetchbay can check up to two alternatives before spending transfer. Once a host is selected, retries stay on that host.
 - **Keep RSS dates stable** when mirrors change. A new mirror for an existing result keeps the original discovery date.
 
 Both host settings are optional. Mirrors are matched by filename, size, category and library IDs. Their contents can still differ.
@@ -277,15 +277,15 @@ Sonarr and Radarr library searches and RSS now try several versions of a title. 
 - **Movies** use Radarr’s Polish and original titles automatically.
 - **Series** use Sonarr’s titles and season-specific aliases. An optional `TMDB_ACCESS_TOKEN_FILE` can fill in missing translations.
 
-TwojLimitarr combines up to four queries and removes duplicate files before showing results. Plain text searches outside your library still use exactly what you type.
+Fetchbay combines up to four queries and removes duplicate files before showing results. Plain text searches outside your library still use exactly what you type.
 
 ## 0.4.0
 
 ### Radarr library search and server downloads
 
-- **Search by IMDb or TMDB ID** when Radarr is connected. TwojLimitarr checks that a matched movie is still monitored and missing before spending transfer.
+- **Search by IMDb or TMDB ID** when Radarr is connected. Fetchbay checks that a matched movie is still monitored and missing before spending transfer.
 - **Discover missing movies through RSS** alongside Sonarr episodes. If RSS is already on, connecting Radarr starts movie discovery using your existing `RSS_SINCE` date.
-- **Download from hosts that require a server copy** with `SERVER_DOWNLOADS_ENABLED=true`. TwojLimitarr checks your account for a matching copy first. After a restart it picks up where it left off without submitting a second request.
+- **Download from hosts that require a server copy** with `SERVER_DOWNLOADS_ENABLED=true`. Fetchbay checks your account for a matching copy first. After a restart it picks up where it left off without submitting a second request.
 
 Radarr access and server downloads are optional. Existing title and year searches still work without a Radarr connection.
 
@@ -295,7 +295,7 @@ Radarr access and server downloads are optional. Existing title and year searche
 
 Fixed a startup failure (`disk I/O error (6410)`) when SQLite needs temporary files to migrate a populated database. The Compose and Docker CLI examples now mount a writable 64 MiB `/tmp` while keeping the root filesystem read-only.
 
-**Existing installations** need the writable mount too. Pulling the new image alone leaves the old mounts in place. See the [0.3.1 upgrade steps](https://github.com/cojoj/twojlimitarr/releases/tag/v0.3.1) before recreating the container.
+**Existing installations** need the writable mount too. Pulling the new image alone leaves the old mounts in place. See the [0.3.1 upgrade steps](https://github.com/cojoj/fetchbay/releases/tag/v0.3.1) before recreating the container.
 
 ## 0.3.0
 
@@ -304,7 +304,7 @@ Fixed a startup failure (`disk I/O error (6410)`) when SQLite needs temporary fi
 - Set `DAILY_TRANSFER_LIMIT_GIB` to cap quoted transfer costs per Warsaw calendar day. Jobs that fit a full day’s budget can wait until midnight while smaller downloads continue.
 - Set `MIN_TRANSFER_REMAINING_GIB` to keep a reserve in your standard transfer balance. Both settings are off by default.
 
-**Before upgrading**, back up the entire `state` directory. Startup migrates SQLite to schema 4 even with limits disabled. Review the [0.3.0 upgrade notes](https://github.com/cojoj/twojlimitarr/releases/tag/v0.3.0) if you use `DAILY_TRANSFER_BYTES` or a read-only container.
+**Before upgrading**, back up the entire `state` directory. Startup migrates SQLite to schema 4 even with limits disabled. Review the [0.3.0 upgrade notes](https://github.com/cojoj/fetchbay/releases/tag/v0.3.0) if you use `DAILY_TRANSFER_BYTES` or a read-only container.
 
 ## 0.2.0
 
@@ -314,13 +314,13 @@ Fixed a startup failure (`disk I/O error (6410)`) when SQLite needs temporary fi
 - Check free space before downloading and set optional file size, queue and daily transfer limits.
 - Keep filenames out of default logs and expose only status to anonymous health checks.
 
-**Upgrading from 0.1.1** requires a backup before the schema 3 migration. Rotate `ADAPTER_API_KEY`, update connected clients and repeat pending searches. Review the [0.2.0 upgrade notes](https://github.com/cojoj/twojlimitarr/releases/tag/v0.2.0) for changes to media probing and permissions.
+**Upgrading from 0.1.1** requires a backup before the schema 3 migration. Rotate `ADAPTER_API_KEY`, update connected clients and repeat pending searches. Review the [0.2.0 upgrade notes](https://github.com/cojoj/fetchbay/releases/tag/v0.2.0) for changes to media probing and permissions.
 
 ## 0.1.1
 
 ### Search and download from TwojLimit
 
-Connect Prowlarr, Sonarr or Radarr to your TwojLimit account. Add TwojLimitarr as a Newznab indexer for search and a SABnzbd client for downloads.
+Connect Prowlarr, Sonarr or Radarr to your TwojLimit account. Add Fetchbay as a Newznab indexer for search and a SABnzbd client for downloads.
 
 - Search for TV episodes by season and episode number, or for movies by title and year.
 - Connect your Sonarr library to look up TVDB IDs and discover missing episodes through RSS.
