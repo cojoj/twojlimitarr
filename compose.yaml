@@ -1,6 +1,6 @@
 services:
-  twojlimitarr:
-    image: ghcr.io/cojoj/twojlimitarr:0.28.0
+  fetchbay:
+    image: ghcr.io/cojoj/fetchbay:0.29.0
     user: "1000:1000"
     read_only: true
     tmpfs:

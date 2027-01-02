@@ -75,12 +75,12 @@ func (a *App) ticketUntil(id string, expires int64) ([]byte, error) {
 		return nil, e
 	}
 	b, _ := json.Marshal(signedReference{id, expires, a.signature("ticket", id, expires)})
-	v := ticket{Namespace: nzbNS, Meta: []meta{{"twojlimitarr", string(b)}}, Files: []ticketFile{{Poster: "twojlimitarr", Date: "0", Subject: "TwojLimitarr reference", Groups: []string{"alt.binaries.twojlimitarr"}, Segments: []segment{{1, 1, "reference@twojlimitarr.invalid"}}}}}
+	v := ticket{Namespace: nzbNS, Meta: []meta{{"fetchbay", string(b)}}, Files: []ticketFile{{Poster: "fetchbay", Date: "0", Subject: "Fetchbay reference", Groups: []string{"alt.binaries.fetchbay"}, Segments: []segment{{1, 1, "reference@fetchbay.invalid"}}}}}
 	b, e := xml.Marshal(v)
 	return append([]byte(xml.Header), b...), e
 }
 func (a *App) ReadTicket(b []byte) (string, error) {
-	bad := clientError("not a valid TwojLimitarr reference")
+	bad := clientError("not a valid Fetchbay reference")
 	if len(b) > 1024*1024 || bytes.Contains(bytes.ToUpper(b), []byte("<!DOCTYPE")) || bytes.Contains(bytes.ToUpper(b), []byte("<!ENTITY")) {
 		return "", bad
 	}
@@ -91,7 +91,7 @@ func (a *App) ReadTicket(b []byte) (string, error) {
 	var data signedReference
 	count := 0
 	for _, m := range v.Meta {
-		if m.Type == "twojlimitarr" || m.Type == legacyReferenceType {
+		if m.Type == "fetchbay" || m.Type == "twojlimitarr" || m.Type == legacyReferenceType {
 			count++
 			if json.Unmarshal([]byte(m.Text), &data) != nil {
 				return "", bad
@@ -199,9 +199,9 @@ func (a *App) searchFeed(ctx context.Context, p url.Values) ([]byte, error) {
 }
 
 func (a *App) Feed(rows []Source, offset, limit int, placeholder bool, testCategory int) ([]byte, error) {
-	r := rss{Version: "2.0", NS: newznabNS, Channel: channel{Title: "TwojLimitarr", Response: response{offset, len(rows)}}}
+	r := rss{Version: "2.0", NS: newznabNS, Channel: channel{Title: "Fetchbay", Response: response{offset, len(rows)}}}
 	if placeholder && offset == 0 {
-		rows = []Source{{Category: testCategory, ID: "test-not-downloadable", Filename: "TwojLimitarr connection test - no matching releases", Size: 1}}
+		rows = []Source{{Category: testCategory, ID: "test-not-downloadable", Filename: "Fetchbay connection test - no matching releases", Size: 1}}
 		r.Channel.Response.Total = 1
 	}
 	end := min(len(rows), offset+limit)

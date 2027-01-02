@@ -1,4 +1,4 @@
-module twojlimitarr
+module fetchbay
 
 go 1.26.0
 

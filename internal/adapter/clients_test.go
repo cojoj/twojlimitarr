@@ -21,7 +21,7 @@ func TestTwojLimitAPIContract(t *testing.T) {
 		t.Run(shape, func(t *testing.T) {
 			var logins, checks, downloads atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Header.Get("User-Agent") != "TwojLimitarr/"+Version {
+				if r.Header.Get("User-Agent") != "Fetchbay/"+Version {
 					t.Error("wrong client identity")
 				}
 				if r.Method != "POST" {

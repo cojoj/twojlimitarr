@@ -1,6 +1,6 @@
 # Third-party notices
 
-This file contains licence texts for the Go runtime and modules used by TwojLimitarr. The container image adds only the CA certificate bundle from Debian's `ca-certificates` package, which is Mozilla's certificate data under the [Mozilla Public License 2.0](https://www.mozilla.org/MPL/2.0/). The project's MIT licence does not replace those terms.
+This file contains licence texts for the Go runtime and modules used by Fetchbay. The container image adds only the CA certificate bundle from Debian's `ca-certificates` package, which is Mozilla's certificate data under the [Mozilla Public License 2.0](https://www.mozilla.org/MPL/2.0/). The project's MIT licence does not replace those terms.
 
 ## github.com/andybalholm/brotli v1.2.7
 

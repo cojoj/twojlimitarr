@@ -179,7 +179,7 @@ func (q *Queue) transfer(ctx context.Context, id string, source Source, raw, par
 		return fail("invalid download request")
 	}
 	req.Header.Set("Accept-Encoding", "identity")
-	req.Header.Set("User-Agent", "TwojLimitarr/"+Version)
+	req.Header.Set("User-Agent", "Fetchbay/"+Version)
 	if offset > 0 {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 		req.Header.Set("If-Range", j.Validator)

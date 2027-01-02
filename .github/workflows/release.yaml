@@ -28,7 +28,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   prepare:
-    if: github.event_name == 'workflow_dispatch' || (github.repository == 'cojoj/twojlimitarr' && !github.event.repository.private)
+    if: github.event_name == 'workflow_dispatch' || (github.repository == 'cojoj/fetchbay' && !github.event.repository.private)
     runs-on: ubuntu-latest
     outputs:
       image: ${{ steps.meta.outputs.image }}
@@ -52,7 +52,7 @@ jobs:
             exit 1
           fi
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            pin='s|^    image: ghcr[.]io/cojoj/twojlimitarr:||p'
+            pin='s|^    image: ghcr[.]io/cojoj/fetchbay:||p'
             VERSION=$(sed -n "$pin" compose.yaml)
             previous=$(git show "$BEFORE:compose.yaml" | sed -n "$pin")
             if [[ -n "$VERSION" && "$VERSION" == "$previous" ]]; then exit 0; fi
@@ -119,12 +119,12 @@ jobs:
             REVISION=${{ github.sha }}
             SOURCE=${{ github.server_url }}/${{ github.repository }}
           provenance: mode=min
-          outputs: type=oci,dest=/tmp/twojlimitarr.oci.tar
+          outputs: type=oci,dest=/tmp/fetchbay.oci.tar
       - name: Save tested image for publishing or inspection
         uses: actions/upload-artifact@v7
         with:
           name: image-oci
-          path: /tmp/twojlimitarr.oci.tar
+          path: /tmp/fetchbay.oci.tar
           retention-days: 7
 
   publish:
@@ -167,6 +167,21 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+      - name: Initialize the Fetchbay package for its first release
+        if: github.repository == 'cojoj/fetchbay' && env.VERSION == '0.29.0' && env.AUDIENCE == 'public' && !github.event.repository.private
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          status=$(curl --silent --show-error --max-time 30 --output "$RUNNER_TEMP/package.json" --write-out '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" "$GITHUB_API_URL/users/cojoj/packages/container/fetchbay")
+          case "$status" in
+            200) exit 0 ;;
+            404) jq -e '.message | type == "string"' "$RUNNER_TEMP/package.json" >/dev/null ;;
+            *) echo "Unexpected package response ($status)." >&2; exit 1 ;;
+          esac
+          skopeo copy --all --preserve-digests "oci-archive:/tmp/release/fetchbay.oci.tar" "docker://${IMAGE%:*}:bootstrap-$GITHUB_SHA"
+          echo "::notice::Make the new Fetchbay package public in GitHub Packages and rerun the publish job. The version and latest tags still require both visibility checks."
       - name: Check release visibility
         uses: ./.github/actions/check-release-visibility
         with:
@@ -206,7 +221,7 @@ jobs:
         id: image
         run: |
           set -euo pipefail
-          skopeo copy --all --preserve-digests --digestfile "$RUNNER_TEMP/digest" "oci-archive:/tmp/release/twojlimitarr.oci.tar" "docker://$IMAGE"
+          skopeo copy --all --preserve-digests --digestfile "$RUNNER_TEMP/digest" "oci-archive:/tmp/release/fetchbay.oci.tar" "docker://$IMAGE"
           echo "digest=$(cat "$RUNNER_TEMP/digest")" >> "$GITHUB_OUTPUT"
       - name: Verify the pushed image
         env:
@@ -226,10 +241,10 @@ jobs:
             -e ADAPTER_API_KEY="$API_KEY" \
             -e PUBLIC_URL=http://127.0.0.1:18486 -p 127.0.0.1:18486:8486 "$image"
           for _ in {1..30}; do
-            if docker exec release-smoke /usr/local/bin/twojlimitarr --healthcheck; then break; fi
+            if docker exec release-smoke /usr/local/bin/fetchbay --healthcheck; then break; fi
             sleep 2
           done
-          docker exec release-smoke /usr/local/bin/twojlimitarr --healthcheck
+          docker exec release-smoke /usr/local/bin/fetchbay --healthcheck
           curl --fail --silent http://127.0.0.1:18486/health | jq -e '. == {"status":"ok"}'
           curl --fail --silent -H "X-Api-Key: $API_KEY" http://127.0.0.1:18486/health | jq -e --arg version "$VERSION" '.status == "ok" and .version == $version and .downloads_enabled == false and .discovery.enabled == false'
           test "$(curl --silent -o /dev/null -w '%{http_code}' 'http://127.0.0.1:18486/api?mode=queue')" = 401
@@ -247,7 +262,7 @@ jobs:
         run: |
           set -euo pipefail
           bash .github/release-notes.sh > "$RUNNER_TEMP/notes.md"
-          gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" --latest --title "TwojLimitarr $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+          gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" --latest --title "Fetchbay $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
           image="${IMAGE%:*}"
           docker buildx imagetools create --tag "$image:latest" "$image@$DIGEST"
           tagged=$(docker buildx imagetools inspect "$image:latest" --format '{{json .Manifest}}' | jq -er .digest)

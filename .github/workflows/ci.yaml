@@ -25,13 +25,13 @@ jobs:
       - run: go vet ./...
       - run: go mod verify
       - run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
-      - run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/twojlimitarr-amd64 ./cmd/twojlimitarr
-      - run: bash .github/check-probe.sh /tmp/twojlimitarr-amd64
-      - run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /tmp/twojlimitarr-arm64 ./cmd/twojlimitarr
+      - run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/fetchbay-amd64 ./cmd/fetchbay
+      - run: bash .github/check-probe.sh /tmp/fetchbay-amd64
+      - run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /tmp/fetchbay-arm64 ./cmd/fetchbay
   compose:
     runs-on: ubuntu-latest
     env:
-      COMPOSE_PROJECT_NAME: twojlimitarr-install-test
+      COMPOSE_PROJECT_NAME: fetchbay-install-test
       VERSION: ${{ inputs.version || 'dev' }}
       TWOJLIMIT_USERNAME: fixture-user
       TWOJLIMIT_PASSWORD: fixture-password
@@ -45,18 +45,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          root="$RUNNER_TEMP/twojlimitarr-install-test"
+          root="$RUNNER_TEMP/fetchbay-install-test"
           mkdir -p "$root/state" "$root/downloads"
           cp compose.yaml "$root/"
           cat > "$root/compose.override.yaml" <<YAML
           services:
-            twojlimitarr:
-              image: twojlimitarr:install-test
+            fetchbay:
+              image: fetchbay:install-test
               user: "$(id -u):$(id -g)"
           YAML
           cd "$root"
           docker compose config --quiet
-      - run: docker build --build-arg VERSION="$VERSION" -t twojlimitarr:install-test .
+      - run: docker build --build-arg VERSION="$VERSION" -t fetchbay:install-test .
       - name: Install pinned Trivy
         uses: aquasecurity/setup-trivy@v0.3.1
         with:
@@ -65,28 +65,28 @@ jobs:
       - name: Scan tracked files and runtime image
         run: |
           trivy fs --scanners secret --exit-code 1 --skip-dirs .git .
-          trivy image --scanners vuln,secret --severity HIGH,CRITICAL --exit-code 1 twojlimitarr:install-test
+          trivy image --scanners vuln,secret --severity HIGH,CRITICAL --exit-code 1 fetchbay:install-test
       - name: Start and verify search-only defaults
-        working-directory: ${{ runner.temp }}/twojlimitarr-install-test
+        working-directory: ${{ runner.temp }}/fetchbay-install-test
         run: |
           docker compose up -d --wait --wait-timeout 120
-          docker compose exec -T twojlimitarr /usr/local/bin/twojlimitarr --healthcheck
-          docker compose exec -T twojlimitarr /usr/local/bin/twojlimitarr --version 2>&1 | grep -F "$VERSION"
+          docker compose exec -T fetchbay /usr/local/bin/fetchbay --healthcheck
+          docker compose exec -T fetchbay /usr/local/bin/fetchbay --version 2>&1 | grep -F "$VERSION"
           curl --fail --silent http://127.0.0.1:8486/health | jq -e '. == {"status":"ok"}'
           curl --fail --silent -H "X-Api-Key: $ADAPTER_API_KEY" http://127.0.0.1:8486/health | jq -e '.status == "ok" and .downloads_enabled == false and .discovery.enabled == false'
           test "$(curl --silent -o /dev/null -w '%{http_code}' 'http://127.0.0.1:8486/api?mode=queue')" = 401
           curl --fail --silent -H "X-Api-Key: $ADAPTER_API_KEY" 'http://127.0.0.1:8486/api?mode=queue&output=json' | jq -e '.queue.slots | length == 0'
-          test -s "$RUNNER_TEMP/twojlimitarr-install-test/state/adapter-go.db"
-          docker compose logs twojlimitarr | grep -F 'media-validation=off'
+          test -s "$RUNNER_TEMP/fetchbay-install-test/state/adapter-go.db"
+          docker compose logs fetchbay | grep -F 'media-validation=off'
       - name: Restart and restore an idle state backup
-        working-directory: ${{ runner.temp }}/twojlimitarr-install-test
+        working-directory: ${{ runner.temp }}/fetchbay-install-test
         run: |
           set -eu
-          root="$RUNNER_TEMP/twojlimitarr-install-test"
-          docker compose restart twojlimitarr
+          root="$RUNNER_TEMP/fetchbay-install-test"
+          docker compose restart fetchbay
           docker compose up -d --wait --wait-timeout 120
-          docker compose exec -T twojlimitarr /usr/local/bin/twojlimitarr --healthcheck
-          docker compose stop twojlimitarr
+          docker compose exec -T fetchbay /usr/local/bin/fetchbay --healthcheck
+          docker compose stop fetchbay
           tar -C "$root" -czf "$root/backup.tar.gz" state
           mv "$root/state" "$root/state-before-restore"
           tar -C "$root" -xzf "$root/backup.tar.gz"
@@ -94,15 +94,15 @@ jobs:
           test -s "$root/state/adapter-go.db"
           curl --fail --silent -H "X-Api-Key: $ADAPTER_API_KEY" 'http://127.0.0.1:8486/api?mode=queue&output=json' | jq -e '.queue.slots | length == 0'
       - name: Reach the service by name from another container
-        run: docker run --rm --network "${COMPOSE_PROJECT_NAME}_default" -e LISTEN_ADDR=twojlimitarr:8486 twojlimitarr:install-test --healthcheck
+        run: docker run --rm --network "${COMPOSE_PROJECT_NAME}_default" -e LISTEN_ADDR=fetchbay:8486 fetchbay:install-test --healthcheck
       - name: Upgrade populated 0.1.1 state on a read-only root filesystem
-        working-directory: ${{ runner.temp }}/twojlimitarr-install-test
+        working-directory: ${{ runner.temp }}/fetchbay-install-test
         run: |
           docker compose down
           mv state state-fresh
           python3 "$GITHUB_WORKSPACE/.github/check-migration.py"
       - name: Logs and cleanup
-        working-directory: ${{ runner.temp }}/twojlimitarr-install-test
+        working-directory: ${{ runner.temp }}/fetchbay-install-test
         if: always()
         run: |
           docker compose logs --tail=100

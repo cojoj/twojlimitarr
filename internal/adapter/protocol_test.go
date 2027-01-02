@@ -17,10 +17,10 @@ func TestRenamedReferencesPreserveLegacyValidation(t *testing.T) {
 	if err := xml.Unmarshal(b, &v); err != nil {
 		t.Fatal(err)
 	}
-	if len(v.Meta) != 1 || v.Meta[0].Type != "twojlimitarr" || len(v.Files) != 1 || v.Files[0].Poster != "twojlimitarr" {
-		t.Fatal("new references must advertise TwojLimitarr")
+	if len(v.Meta) != 1 || v.Meta[0].Type != "fetchbay" || len(v.Files) != 1 || v.Files[0].Poster != "fetchbay" {
+		t.Fatal("new references must advertise Fetchbay")
 	}
-	for _, label := range []string{"twojlimitarr", "twojlimit-adapter"} {
+	for _, label := range []string{"fetchbay", "twojlimitarr", "twojlimit-adapter"} {
 		t.Run(label, func(t *testing.T) {
 			v.Meta[0].Type = label
 			b, err := xml.Marshal(v)
@@ -36,7 +36,7 @@ func TestRenamedReferencesPreserveLegacyValidation(t *testing.T) {
 			}
 		})
 	}
-	v.Meta = append(v.Meta, meta{Type: "twojlimitarr", Text: v.Meta[0].Text})
+	v.Meta = append(v.Meta, meta{Type: "fetchbay", Text: v.Meta[0].Text})
 	b, err = xml.Marshal(v)
 	if err != nil {
 		t.Fatal(err)

@@ -1,6 +1,6 @@
 # Operations
 
-Start with `docker compose logs twojlimitarr`. Public `/health` reports service status. Send the admin key in `X-Api-Key` for version, download settings and RSS errors. After a rejected login, wait 15 minutes.
+Start with `docker compose logs fetchbay`. Public `/health` reports service status. Send the admin key in `X-Api-Key` for version, download settings and RSS errors. After a rejected login, wait 15 minutes.
 
 ## Paused jobs
 
@@ -11,16 +11,16 @@ Server preparation can show zero speed for up to two hours. Error 1001 requires 
 List jobs and use one `nzo_id` in place of `<job-id>`. These commands assume the [default installation](../README.md#usage) and an exported admin key.
 
 ```sh
-twojlimitarr_api() {
+fetchbay_api() {
   printf 'X-Api-Key: %s\n' "$ADAPTER_API_KEY" | curl -fsS -H @- "$@"
 }
-twojlimitarr_api 'http://127.0.0.1:8486/api?mode=queue&output=json'
+fetchbay_api 'http://127.0.0.1:8486/api?mode=queue&output=json'
 ```
 
 For an ordinary pause, fix the cause before resuming. Resume can continue polling a submitted server job or validate files already saved and synced. If another charge is possible, use the [approval queue](#approval-queue). Completed jobs can block another grab until removed. Verify import first.
 
 ```sh
-twojlimitarr_api 'http://127.0.0.1:8486/api?mode=queue&name=resume&value=<job-id>'
+fetchbay_api 'http://127.0.0.1:8486/api?mode=queue&name=resume&value=<job-id>'
 ```
 
 ## Import verification
@@ -29,10 +29,10 @@ After [enabling verification](configuration.md#sonarr-and-radarr), use the [admi
 
 ```sh
 imports=http://127.0.0.1:8486/api/v1/imports
-twojlimitarr_api "$imports?limit=50&offset=0"
-twojlimitarr_api "$imports?job_id=<job-id>"
-twojlimitarr_api -X POST "$imports/<job-id>/refresh"
-twojlimitarr_api -X POST "$imports/<job-id>/preview"
+fetchbay_api "$imports?limit=50&offset=0"
+fetchbay_api "$imports?job_id=<job-id>"
+fetchbay_api -X POST "$imports/<job-id>/refresh"
+fetchbay_api -X POST "$imports/<job-id>/preview"
 ```
 
 Use the admin key in `X-Api-Key`. The list returns the newest completions first, up to 100 per page. Advance `offset` by `limit` while `has_more` is true. Both POST requests take an empty body. HTTP 429 means a check is running. The API returns 404 when both checks are disabled.
@@ -65,7 +65,7 @@ Polling starts within about 30 seconds, backs off for older jobs and ends on con
 With `ARR_IMPORT_RETRY_ENABLED=true`, repair the file or permissions and run the preview. Choose one movie or episode ID from `candidate_target_ids`. Send an empty admin request with the [helper](#paused-jobs).
 
 ```sh
-twojlimitarr_api -X POST "$imports/<job-id>/retry/<target-id>"
+fetchbay_api -X POST "$imports/<job-id>/retry/<target-id>"
 ```
 
 The adapter rechecks the tracked job and requires Arr to match the same file independently. It requests a single scan in copy mode. No new download or transfer is requested. HTTP 202 returns the Arr command ID. Refresh to confirm the import in history.
@@ -90,7 +90,7 @@ A job that cannot fit a full day's cap fails before a threshold review. A season
 
 ```sh
 base=http://127.0.0.1:8486/api/v1/approvals
-twojlimitarr_api "$base?offset=0&limit=50"
+fetchbay_api "$base?offset=0&limit=50"
 ```
 
 Compare each `filename`, `import_filename` and episode ID with Sonarr. Check the maximum remaining cost (`max_transfer_bytes`). A missing quote (`null`) for a remaining purchase blocks approval. A completed part can have an unknown historical price without affecting the remaining total. If `prior_charge_possible` is true, verify charges in TwojLimit before risking a second payment.
@@ -108,7 +108,7 @@ Check the ordered Sonarr episode IDs for season packs. A changed mapping blocks 
 Use the same entry's `job_id` and numeric `review_revision`. Choose one action.
 
 ```sh
-twojlimitarr_api --json '{"review_revision":<revision>}' "$base/<job-id>/approve"
+fetchbay_api --json '{"review_revision":<revision>}' "$base/<job-id>/approve"
 ```
 
 - `approve` queues this revision within its per-file price limits. A new interruption can require another decision. The worker rechecks prices and budget before spending.
@@ -121,11 +121,11 @@ The adapter compares filename, byte size and source URL, including known grouped
 
 ## Transfer API
 
-Use the `twojlimitarr_api` helper above. Both endpoints require the admin header.
+Use the `fetchbay_api` helper above. Both endpoints require the admin header.
 
 ```sh
-twojlimitarr_api 'http://127.0.0.1:8486/api/v1/transfers?days=7'
-twojlimitarr_api 'http://127.0.0.1:8486/api/v1/balance'
+fetchbay_api 'http://127.0.0.1:8486/api/v1/transfers?days=7'
+fetchbay_api 'http://127.0.0.1:8486/api/v1/balance'
 ```
 
 - The transfers endpoint reports local reservations, completed downloads, failures and the current budget. Choose 1–90 Warsaw calendar days. Only TwojLimit can confirm billing.
@@ -137,9 +137,9 @@ Use the admin header with `GET /api/v1/transfers/attempts`. This reads local sta
 
 ```sh
 history_url=http://127.0.0.1:8486/api/v1/transfers/attempts
-twojlimitarr_api "$history_url?limit=20"
-twojlimitarr_api "$history_url?job_id=<job-id>&part=1"
-twojlimitarr_api "$history_url?file_job_id=<job-id>&part=1&before=<next_before>"
+fetchbay_api "$history_url?limit=20"
+fetchbay_api "$history_url?job_id=<job-id>&part=1"
+fetchbay_api "$history_url?file_job_id=<job-id>&part=1&before=<next_before>"
 ```
 
 - Omit filters for all jobs. Use `job_id` for one job, optionally narrowed to a `part`. Use `file_job_id` with `part` to include re-grabs and known grouped mirrors of that file. Matching uses the same URL, filename and byte-size rules as retry protection. The referenced job must still exist for this lookup.
@@ -160,9 +160,9 @@ History starts with v0.24.0. Deleting a job keeps its attempts until age-based c
 If `settlement_review_required` is true, stop all account activity. **Verify every previous charge has settled in TwojLimit. If unsure, leave the hold in place.** With the reserve enabled, replace `91` with the full standard balance in GiB.
 
 ```sh
-docker compose stop twojlimitarr
-docker compose run --rm --no-deps twojlimitarr --reconcile-balance 91 &&
-  docker compose up -d --wait twojlimitarr
+docker compose stop fetchbay
+docker compose run --rm --no-deps fetchbay --reconcile-balance 91 &&
+  docker compose up -d --wait fetchbay
 ```
 
 The command checks the amount against TwojLimit and resets the local estimate. Retry affected jobs manually.

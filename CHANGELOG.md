@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.29.0
+
+### TwojLimitarr is now Fetchbay
+
+The repository, container image, executable and default Compose service are now named Fetchbay. The old image stays at its last release. Existing TwójLimit credentials, port, API keys, download paths and schema 12 are unchanged. Valid signed tickets issued by TwojLimitarr still work until their original expiry.
+
+For an existing installation, finish active downloads, stop the service and back up the entire state directory. In your existing Compose file change only the image to `ghcr.io/cojoj/fetchbay:0.29.0` and update any explicit binary path to `/usr/local/bin/fetchbay`. Keep your service name, mounts, public URL and Arr client labels. Run `docker compose up -d --wait` and check the indexer and download client. Run only one instance against the database.
+
+To adopt the new service name too, remove the stopped old container without deleting volumes. Update the service name, network addresses and monitoring together or keep the old DNS alias. For rollback, stop Fetchbay and restore the previous image and command paths. Allow new signed tickets to expire or repeat the search after rollback. Preserve current state if any transfer has been submitted.
+
 ## 0.28.0
 
 ### Targeted import retries
