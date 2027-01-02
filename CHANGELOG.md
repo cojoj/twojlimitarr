@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.29.1
+
+### Consistent client identity
+
+Fetchbay now identifies itself by the same name in provider requests, the documentation and the container. Signed tickets from earlier versions remain valid until their original expiry.
+
+For an existing Fetchbay installation, back up state and update the image to `ghcr.io/cojoj/fetchbay:0.29.1`. No settings or schema changes are required. To roll back, stop the worker and restore the previous image with the same state.
+
 ## 0.29.0
 
 ### Fetchbay

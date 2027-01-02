@@ -167,21 +167,6 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - name: Initialize the Fetchbay package for its first release
-        if: github.repository == 'cojoj/fetchbay' && env.VERSION == '0.29.0' && env.AUDIENCE == 'public' && !github.event.repository.private
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          status=$(curl --silent --show-error --max-time 30 --output "$RUNNER_TEMP/package.json" --write-out '%{http_code}' \
-            -H "Authorization: Bearer $GH_TOKEN" "$GITHUB_API_URL/users/cojoj/packages/container/fetchbay")
-          case "$status" in
-            200) exit 0 ;;
-            404) jq -e '.message | type == "string"' "$RUNNER_TEMP/package.json" >/dev/null ;;
-            *) echo "Unexpected package response ($status)." >&2; exit 1 ;;
-          esac
-          skopeo copy --all --preserve-digests "oci-archive:/tmp/release/fetchbay.oci.tar" "docker://${IMAGE%:*}:bootstrap-$GITHUB_SHA"
-          echo "::notice::Make the new Fetchbay package public in GitHub Packages and rerun the publish job. The version and latest tags still require both visibility checks."
       - name: Check release visibility
         uses: ./.github/actions/check-release-visibility
         with:
