@@ -5,8 +5,8 @@ Edit `services.fetchbay.environment` in [compose.yaml](../compose.yaml), then ru
 ## Credentials
 
 - `ADAPTER_API_KEY` is required and grants full access, including file deletion and approvals.
-- `TWOJLIMIT_USERNAME` and `TWOJLIMIT_PASSWORD` connect TwójLimit for browser search, Arr and downloads. The pinned v0.29.2 release requires this pair and supports Arr only.
-- In a [development build](connectors.md), set `XT7_USERNAME` and `XT7_PASSWORD` for manual XT7 search. Supply one complete pair or both. Restart after changing credentials. Keep the original TwójLimit identity with its state directory. An XT7-only instance disables downloads and RSS.
+- `TWOJLIMIT_USERNAME` and `TWOJLIMIT_PASSWORD` connect TwójLimit for browser search, Arr and downloads.
+- `XT7_USERNAME` and `XT7_PASSWORD` enable [manual XT7 search](connectors.md). Supply one complete pair or both. Recreate the container after changing credentials. Keep the original TwójLimit identity with its state directory. An XT7-only instance disables downloads and RSS.
 - Use distinct `SEARCH_API_KEY` and `DOWNLOAD_API_KEY` values for clients. The download key can also search and remove jobs. Set `ALLOW_DOWNLOAD_DELETE=true` only if it should delete files. Adapter keys require at least 32 characters.
 - For any credential or webhook URL, replace the variable with its `_FILE` form, e.g. `TWOJLIMIT_PASSWORD_FILE: /run/secrets/password`. Mount `./secrets:/run/secrets:ro`. Restrict the directory to mode 0700 and files to 0600 for the adapter user. Keep secrets and state out of other containers.
 

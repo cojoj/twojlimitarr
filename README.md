@@ -2,14 +2,14 @@
 
 Fetchbay is a self-hosted search and download manager for multihosting accounts. It connects to Prowlarr, Sonarr and Radarr via Newznab and SABnzbd. Linux AMD64 and ARM64.
 
-**Development build** — [Search, Accounts and Queue](docs/connectors.md) let you search TwójLimit and XT7 together in a browser. TwójLimit handles downloads and Arr requests. XT7 supports manual search only. The Compose release pin still runs v0.29.2 with TwójLimit and the Arr APIs.
+[Search, Accounts and Queue](docs/connectors.md) let you search TwójLimit and XT7 together in a browser. TwójLimit handles downloads and Arr requests. XT7 supports manual search only.
 
 **Unofficial integration.** Use your own accounts for authorized files and follow each service’s terms, including [TwójLimit’s terms](https://www.twojlimit.pl/terms). Never share accounts or direct links or use them for remote uploads. Downloads can consume transfer before they finish.
 
 ## Usage
 
 1. Save [compose.yaml](compose.yaml) in an empty directory. Use the release image or [build locally](CONTRIBUTING.md#development). Set `user` to your UID and GID (`id -u` and `id -g`).
-2. Export `TWOJLIMIT_USERNAME`, `TWOJLIMIT_PASSWORD` and `ADAPTER_API_KEY` or use [secret files](docs/configuration.md#credentials). Run `openssl rand -hex 32` once per key, including optional `SEARCH_API_KEY` and `DOWNLOAD_API_KEY`.
+2. Export `ADAPTER_API_KEY` and at least one account pair (`TWOJLIMIT_USERNAME` and `TWOJLIMIT_PASSWORD`, `XT7_USERNAME` and `XT7_PASSWORD`, or both pairs) or use [secret files](docs/configuration.md#credentials). Run `openssl rand -hex 32` once per key, including optional `SEARCH_API_KEY` and `DOWNLOAD_API_KEY`.
 3. Keep port 8486 private. The defaults suit native apps on this host. For containers, [configure networking](docs/configuration.md#networking).
 
 ```sh
@@ -18,7 +18,9 @@ docker compose up -d --wait
 curl -fsS http://127.0.0.1:8486/health
 ```
 
-Pair these two clients. Only Fetchbay can download its signed results. If using one key, enter `ADAPTER_API_KEY` for both.
+Open [Fetchbay](http://127.0.0.1:8486/) with your admin key. Test your logins under **Accounts**, then try **Search**.
+
+For Arr with TwójLimit, pair these two clients. Only Fetchbay can download its signed results. If using one key, enter `ADAPTER_API_KEY` for both.
 
 | Add | Settings |
 | --- | --- |
