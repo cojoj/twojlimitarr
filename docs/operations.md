@@ -175,6 +175,8 @@ Set `WEBHOOK_URL_FILE` or `WEBHOOK_URL` to a trusted JSON POST receiver. Optiona
 
 After [backing up](../README.md#updating-and-backups), change the image tag in Compose and run `docker compose pull && docker compose up -d --wait`. Migrations run at startup.
 
+Starting with v0.29.2, Fetchbay accepts only signed NZB tickets with a single `fetchbay` metadata entry. If a client submits a ticket from before the rename, repeat the search to get a fresh ticket. Existing queue entries are unaffected.
+
 Version 0.25.0 keeps schema 12 and adds optional import evidence to completed job records. Previously completed jobs have no import snapshot. Older releases can discard this evidence when rewriting a job.
 
 Version 0.24.0 upgrades the database to schema 12. Earlier reservations and approvals stay in place. Older records lack the information needed to reconstruct a per-file history. When upgrading from before v0.23.0, check the [approval queue](#approval-queue) for unfinished purchases. Even a job waiting for a daily reset may require review. Preview and approve title reviews again if the upgrade discovers earlier attempts.

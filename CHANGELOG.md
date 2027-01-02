@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.29.2
+
+### Fetchbay tickets only
+
+Fetchbay now accepts signed NZB tickets with exactly one `fetchbay` metadata entry. Tickets from before the rename are rejected even if they have time left. Repeat the search to get a new ticket. Existing queued jobs and download history are unaffected.
+
+Back up state and update to `ghcr.io/cojoj/fetchbay:0.29.2`. No settings or schema changes are required. To roll back, stop the worker and run `ghcr.io/cojoj/fetchbay:0.29.1` with the same state.
+
 ## 0.29.1
 
 ### Consistent client identity

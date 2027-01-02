@@ -1,6 +1,6 @@
 services:
   fetchbay:
-    image: ghcr.io/cojoj/fetchbay:0.29.1
+    image: ghcr.io/cojoj/fetchbay:0.29.2
     user: "1000:1000"
     read_only: true
     tmpfs:

@@ -16,12 +16,6 @@ import (
 
 const errReferenceURL clientError = "only local reference URLs are supported"
 
-// Allow the legacy label only with a current, expiring signature.
-const (
-	previousReferenceType = "twojlimitarr"
-	legacyReferenceType   = "twojlimit-adapter"
-)
-
 const nzbNS = "http://www.newzbin.com/DTD/2003/nzb"
 const newznabNS = "http://www.newznab.com/DTD/2010/feeds/attributes/"
 
@@ -91,17 +85,14 @@ func (a *App) ReadTicket(b []byte) (string, error) {
 	if xml.Unmarshal(b, &v) != nil || v.XMLName.Space != nzbNS {
 		return "", bad
 	}
-	var data signedReference
-	count := 0
-	for _, m := range v.Meta {
-		if m.Type == "fetchbay" || m.Type == previousReferenceType || m.Type == legacyReferenceType {
-			count++
-			if json.Unmarshal([]byte(m.Text), &data) != nil {
-				return "", bad
-			}
-		}
+	if len(v.Meta) != 1 || v.Meta[0].Type != "fetchbay" {
+		return "", bad
 	}
-	if count != 1 || !sourceIDPattern.MatchString(data.ID) || data.Expires <= time.Now().Unix() || !hmac.Equal([]byte(a.signature("ticket", data.ID, data.Expires)), []byte(data.Signature)) {
+	var data signedReference
+	if json.Unmarshal([]byte(v.Meta[0].Text), &data) != nil || !sourceIDPattern.MatchString(data.ID) || data.Expires <= time.Now().Unix() {
+		return "", bad
+	}
+	if !hmac.Equal([]byte(a.signature("ticket", data.ID, data.Expires)), []byte(data.Signature)) {
 		return "", bad
 	}
 	if _, e := a.Store.Source(data.ID); e != nil {
