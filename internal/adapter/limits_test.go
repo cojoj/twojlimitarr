@@ -24,11 +24,11 @@ func TestDownloadBudgetAfterMidnightLogin(t *testing.T) {
 	q := a.Queue
 	q.now = func() time.Time { return now }
 	q.limits.Daily = gib
-	p := NewTwojLimit("fixture-user", "fixture-password")
-	p.token, p.expires = "session", time.Now().Add(time.Hour)
+	p := newTestAPI("fixture-user", "fixture-password")
+	p.firstLogin = true
 	q.provider = p
 	var downloads int
-	p.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+	p.transport = roundTrip(func(r *http.Request) (*http.Response, error) {
 		var body string
 		switch r.URL.Path {
 		case "/api/rest/files/check":
@@ -42,7 +42,7 @@ func TestDownloadBudgetAfterMidnightLogin(t *testing.T) {
 			}
 			// Force authentication between the quote and the first paid request.
 			if downloads == 0 {
-				p.expires = time.Time{}
+				p.advance += 21 * time.Minute
 			}
 		case "/api/rest/login":
 			now = now.Add(2 * time.Second)
@@ -246,11 +246,11 @@ func TestDirectRestartAfterFallback(t *testing.T) {
 				}
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				api := NewTwojLimit("fixture-user", "fixture-password")
-				api.token, api.expires = "session", time.Now().Add(time.Hour)
+				api := newTestAPI("fixture-user", "fixture-password")
+				api.firstLogin = true
 				q.provider = api
 				posts := 0
-				api.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+				api.transport = roundTrip(func(r *http.Request) (*http.Response, error) {
 					switch r.URL.Path {
 					case "/api/rest/files/check":
 						if stage == "preflight" && ctx.Err() == nil {
@@ -494,7 +494,7 @@ func TestTransferPreflight(t *testing.T) {
 				}
 			}))
 			defer server.Close()
-			p := NewTwojLimit("fixture-user", "fixture-password")
+			p := newTestAPI("fixture-user", "fixture-password")
 			p.base = server.URL + "/"
 			a.Queue.provider, a.Queue.limits = p, tc.limits
 			a.Queue.Process(t.Context(), id)

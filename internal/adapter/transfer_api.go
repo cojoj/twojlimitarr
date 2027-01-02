@@ -28,6 +28,9 @@ type balanceCache struct {
 // Only the reporting endpoint uses this cache. Preflight checks must
 // always read the provider and reconcile the spending estimate themselves.
 func (a *App) readBalance(ctx context.Context) (balanceReading, bool) {
+	if a.Queue.provider == nil {
+		return balanceReading{}, false
+	}
 	c := &a.balance
 	check, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -43,7 +46,7 @@ func (a *App) readBalance(ctx context.Context) (balanceReading, bool) {
 	if time.Now().Before(c.until) {
 		return c.reading, !c.reading.Checked.IsZero()
 	}
-	n, err := a.Provider.Balance(check)
+	n, err := a.Queue.provider.Balance(check)
 	now := time.Now()
 	if err != nil || n < 0 {
 		// Back off on upstream failures, never on a caller disconnect.
@@ -70,6 +73,10 @@ func (a *App) serveTransfers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == balancePath {
+		if a.Queue.provider == nil {
+			send(w, 409, map[string]string{"error": "balance unavailable without a transfer account"}, jsonType)
+			return
+		}
 		reading, ok := a.readBalance(r.Context())
 		if !ok {
 			w.Header().Set("Retry-After", "10")

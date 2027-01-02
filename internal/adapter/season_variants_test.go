@@ -58,7 +58,7 @@ func setupVariants(t *testing.T) *variantFixture {
 	cfg.SonarrKey = "test"
 	cfg.Limits.Reserve = 50 * gib
 	c.shows[0].ProfileID = 3
-	f := &variantFixture{App: NewApp(cfg, a.Store, p, c, a.Queue), p: p, c: c}
+	f := &variantFixture{App: newTestApp(cfg, a.Store, p, c, a.Queue), p: p, c: c}
 	for i := range p.rows {
 		p.rows[i].Filename = strings.Replace(p.rows[i].Filename, "WEB-DL.mkv", "WEB-DL.H.264-GRP.mkv", 1)
 	}

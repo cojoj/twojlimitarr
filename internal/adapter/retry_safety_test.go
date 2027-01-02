@@ -188,7 +188,7 @@ func TestRetryRejectedConflict(t *testing.T) {
 				t.Fatal(err)
 			}
 			reopenStore(t, a)
-			clear(a.cache)
+			expireResults(a.Config.Accounts)
 			if returns {
 				account.files = account.files[:1]
 			} else {

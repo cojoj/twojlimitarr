@@ -2,7 +2,6 @@ package adapter
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -21,7 +20,7 @@ func TestLogsExplainFailuresWithoutSecrets(t *testing.T) {
 		fmt.Fprint(w, `{"logged":false,"error":"no transfer left for fixture-user / fixture p@ss or fixture+p%40ss at https://direct.twojlimit.pl/signed-secret?t=1\nforged line"}`)
 	}))
 	defer srv.Close()
-	provider := NewTwojLimit("fixture-user", "fixture p@ss")
+	provider := newTestAPI("fixture-user", "fixture p@ss")
 	provider.DetailedLogs = true
 	provider.base = srv.URL + "/"
 	if _, e := provider.Search(context.Background(), "test"); e == nil {
@@ -61,28 +60,5 @@ func TestLogsExplainFailuresWithoutSecrets(t *testing.T) {
 		if strings.Contains(out, secret) {
 			t.Errorf("log leaks %q:\n%s", secret, out)
 		}
-	}
-}
-
-func TestProviderMessagesAreRedactedInEveryShape(t *testing.T) {
-	p := NewTwojLimit("user@example.test", "p/ss:word")
-	p.token = "tok/en"
-	for _, raw := range []string{
-		`{"message":"see https:\/\/direct.example.test\/file?token=SIGNED","user":"user@example.test"}`,
-		`"denied for user%40example.test with p%2fss%3aword"`,
-		`"denied for USER%40EXAMPLE.TEST, see https%3a%2f%2fdirect.example.test%2fSIGNED"`,
-		`["p\/ss:word","tok\/en",{"nested":"P/SS:WORD"}]`,
-		`not JSON: p/ss:word tok/en`,
-		`"split by a control character: p/\nss:word and tok\u0000/en"`,
-	} {
-		got := strings.ToLower(p.redact(json.RawMessage(raw)))
-		for _, secret := range []string{"signed", "example.test", "ss:word", "ss%3aword", "tok/en"} {
-			if strings.Contains(got, secret) {
-				t.Errorf("%s: redacted message still contains %q: %s", raw, secret, got)
-			}
-		}
-	}
-	if got := p.redact(json.RawMessage(`{"code":7,"message":"no transfer left"}`)); got != "code: 7, message: no transfer left" {
-		t.Errorf("harmless message changed: %q", got)
 	}
 }

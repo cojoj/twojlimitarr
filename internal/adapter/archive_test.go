@@ -312,13 +312,13 @@ func TestArchiveReuseServerVolumes(t *testing.T) {
 	q.serverDownloads = true
 	q.dailyBytes = int64(len(b))
 	q.limits.Daily = 1
-	provider := NewTwojLimit("fixture-user", "fixture-password")
+	provider := newTestAPI("fixture-user", "fixture-password")
 	q.provider = provider
 	var rows []string
 	for i, r := range p.rows {
 		rows = append(rows, fmt.Sprintf(`{"id":"%d","url":%q,"filename_full":%q,"filesize_bytes":"%d","status":"finish","download_url":"https://direct.twojlimit.pl/%d"}`, i+1, r.URL, r.Filename, r.Size, i))
 	}
-	provider.client.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+	provider.transport = roundTrip(func(req *http.Request) (*http.Response, error) {
 		var body string
 		switch req.URL.Path {
 		case "/api/rest/login":

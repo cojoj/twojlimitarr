@@ -410,15 +410,15 @@ func TestReserveAccountStatus(t *testing.T) {
 			c := f.Config
 			c.FailureRecoveryEnabled = true
 			c.Limits = TransferLimits{Reserve: 50 * gib}
-			f.App = NewApp(c, f.Store, f.p, f.Catalog, f.Queue)
+			f.App = newTestApp(c, f.Store, f.p, f.Catalog, f.Queue)
 			src := f.result(t)
 			if !src.isUpgrade() {
 				t.Fatal("expected an upgrade")
 			}
-			client := NewTwojLimit("fixture-user", "fixture-password")
-			client.token, client.expires = "fixture", time.Now().Add(time.Hour)
+			client := newTestAPI("fixture-user", "fixture-password")
+			client.firstLogin = true
 			posts := 0
-			client.client.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+			client.transport = roundTrip(func(req *http.Request) (*http.Response, error) {
 				var body string
 				switch req.URL.Path {
 				case "/api/rest/files/check":

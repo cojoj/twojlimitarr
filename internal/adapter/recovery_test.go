@@ -82,7 +82,7 @@ func TestFailureRecovery(t *testing.T) {
 			c := f.Config
 			c.DownloadKey = "fixture-download"
 			c.FailureRecoveryEnabled, c.HostFallbackEnabled, c.MaxQueue = true, true, 1
-			f.App = NewApp(c, f.Store, f.p, f.Catalog, f.Queue)
+			f.App = newTestApp(c, f.Store, f.p, f.Catalog, f.Queue)
 			f.p.rows = hostRows(f.p.rows[0].Filename)[1:]
 			offline := &offlineProvider{fakeProvider: f.p}
 			q := f.Queue
@@ -171,7 +171,7 @@ func TestFailureRecovery(t *testing.T) {
 			replacement.URL = "https://new.example.test/other"
 			replacement.Filename = strings.Replace(replacement.Filename, "WEB-DL", "BluRay", 1)
 			f.p.rows = append([]SearchRow{replacement}, f.p.rows...)
-			clear(f.cache)
+			expireResults(f.Config.Accounts)
 			next := f.result(t)
 			nextID, err := q.Add(ctx, next.ID, false, cat)
 			if err != nil || nextID == id || next.URL != replacement.URL {
@@ -198,7 +198,7 @@ func TestReserveOnlyUpgradeRecovery(t *testing.T) {
 			c.FailureRecoveryEnabled = true
 			c.Limits = TransferLimits{Reserve: 50 * gib}
 			q := tv.Queue
-			a := NewApp(c, tv.Store, tv.p, tv.Catalog, q)
+			a := newTestApp(c, tv.Store, tv.p, tv.Catalog, q)
 			now := time.Date(2026, 12, 28, 23, 59, 59, 0, warsaw)
 			q.now = func() time.Time { return now }
 			order := []string{"tv", "movies"}
@@ -212,7 +212,7 @@ func TestReserveOnlyUpgradeRecovery(t *testing.T) {
 				}
 				f.App = a
 				f.p.rows[0].URL = "https://offline.test/" + cat
-				a.Provider = f.p
+				a.Config.Accounts = testRegistry(f.p)
 				src := f.result(t)
 				if !src.isUpgrade() {
 					t.Fatal("expected an upgrade")
@@ -381,7 +381,7 @@ func TestFailureRecoveryCooldownAndBudget(t *testing.T) {
 	c.FailureRecoveryEnabled = true
 	c.Limits.Daily = int64(len(testData)) - 1
 	q := a.Queue
-	a = NewApp(c, a.Store, p, a.Catalog, q)
+	a = newTestApp(c, a.Store, p, a.Catalog, q)
 	src := source(t, a)
 	id, err := q.Add(ctx, src.ID, false, "tv")
 	if err != nil {

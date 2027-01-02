@@ -14,7 +14,7 @@ ARG VERSION=dev
 ARG REVISION=unknown
 ARG SOURCE
 LABEL org.opencontainers.image.title="Fetchbay" \
-      org.opencontainers.image.description="TwojLimit connector for Newznab and SABnzbd clients" \
+      org.opencontainers.image.description="Self-hosted multihosting search and downloads with Newznab and SABnzbd integration" \
       org.opencontainers.image.version=$VERSION \
       org.opencontainers.image.revision=$REVISION \
       org.opencontainers.image.source=$SOURCE \

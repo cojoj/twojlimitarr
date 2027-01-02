@@ -171,7 +171,7 @@ func TestAuditRegrabPriorPurchase(t *testing.T) {
 				if err := a.Store.prune(time.Now().Add(24 * time.Hour)); err != nil {
 					t.Fatal(err)
 				}
-				clear(a.cache)
+				expireResults(a.Config.Accounts)
 				expected = "uncertain"
 			}
 			reopenStore(t, a)

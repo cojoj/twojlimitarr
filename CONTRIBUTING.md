@@ -13,6 +13,8 @@ docker build --build-arg VERSION=dev -t fetchbay:dev .
 
 For local builds set `image: fetchbay:dev` in [compose.yaml](compose.yaml) and skip pulling. Document settings in [configuration](docs/configuration.md), operator actions in [operations](docs/operations.md) and migrations in the [changelog](CHANGELOG.md).
 
+For a new provider, follow the [connector guide](docs/connectors.md#adding-a-connector).
+
 Update [dependency notices](THIRD_PARTY_NOTICES.md) with dependency changes. Keep `modernc.org/libc` at the [SQLite driver’s required version](https://pkg.go.dev/modernc.org/sqlite#hdr-Fragile_modernc_org_libc_dependency).
 
 ## Releases

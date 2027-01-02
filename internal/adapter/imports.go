@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"fetchbay/internal/upstream"
 )
 
 // The snapshot is part of the completion write. Arr may clear SAB history
@@ -95,7 +97,7 @@ func importVerifiers(c Config) map[string]*importVerifier {
 		{"radarr", c.RadarrURL, c.RadarrKey, c.RadarrImportClient},
 	} {
 		if v.name != "" && v.base != "" {
-			out[v.app] = &importVerifier{base: strings.TrimRight(v.base, "/") + "/api/v3/", key: v.key, name: v.name, client: apiClient()}
+			out[v.app] = &importVerifier{base: strings.TrimRight(v.base, "/") + "/api/v3/", key: v.key, name: v.name, client: upstream.NewClient()}
 		}
 	}
 	return out

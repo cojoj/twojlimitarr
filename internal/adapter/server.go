@@ -3,13 +3,10 @@ package adapter
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"net/url"
 	"strconv"
 	"time"
 )
 
-var errServerRequired = errors.New("TwojLimit requires a server download for this file")
 var errServerMissing = fail("server file not found; check TwojLimit before starting another download")
 
 // The submission response has no ID. Save intent before sending, then bind
@@ -23,47 +20,9 @@ func (s ServerTransfer) missingTooLong(now time.Time) bool {
 	return !s.Submitted.IsZero() && now.Sub(s.Submitted) >= time.Minute
 }
 
-type serverFile struct {
-	ID       json.Number     `json:"id"`
-	Original string          `json:"url"`
-	Name     string          `json:"filename_full"`
-	Size     json.Number     `json:"filesize_bytes"`
-	Status   json.RawMessage `json:"status"`
-	URL      string          `json:"download_url"`
-}
-
 type serverProvider interface {
 	startServer(context.Context, string, func() error) error
 	serverFiles(context.Context) ([]serverFile, error)
-}
-
-func (p *TwojLimit) startServer(ctx context.Context, hash string, reserve func() error) error {
-	result, err := p.callWithReservation(ctx, "files/download", url.Values{"mode": {"server"}, "hash": {hash}}, reserve)
-	if err != nil {
-		return err
-	}
-	var response struct {
-		Message string          `json:"message"`
-		Error   json.RawMessage `json:"error"`
-		Logged  json.RawMessage `json:"logged"`
-	}
-	if !validAccountStatus(result) || json.Unmarshal(result["file"], &response) != nil ||
-		truth(response.Error) || response.Message != "success" || len(response.Logged) > 0 && !loggedIn(response.Logged) {
-		return errors.New("TwojLimit did not confirm the server download")
-	}
-	return nil
-}
-
-func (p *TwojLimit) serverFiles(ctx context.Context) ([]serverFile, error) {
-	result, err := p.call(ctx, "files/get", url.Values{})
-	if err != nil {
-		return nil, err
-	}
-	var files []serverFile
-	if !validAccountStatus(result) || json.Unmarshal(result["files"], &files) != nil || files == nil {
-		return nil, errors.New("invalid TwojLimit server file list")
-	}
-	return files, nil
 }
 
 // TwojLimit can quote the full cost even for a finished server copy.
@@ -337,7 +296,7 @@ func (f serverFile) ready() (bool, error) {
 		if f.URL == "" {
 			return false, fail("TwojLimit did not return a finished file link")
 		}
-		if ValidateDownloadURL(f.URL) != nil {
+		if f.validateURL() != nil {
 			return false, fail("unsafe download URL")
 		}
 		return true, nil

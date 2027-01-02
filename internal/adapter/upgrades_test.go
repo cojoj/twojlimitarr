@@ -214,7 +214,7 @@ func setupUpgrade(t *testing.T, tv bool) *upgradeFixture {
 		f.query = url.Values{"t": {"movie"}, "tmdbid": {"123"}}
 	}
 	a.Queue.catalog = cat
-	f.App = NewApp(c, a.Store, p, cat, a.Queue)
+	f.App = newTestApp(c, a.Store, p, cat, a.Queue)
 	return f
 }
 

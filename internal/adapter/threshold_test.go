@@ -28,7 +28,7 @@ func TestTransferApprovalThreshold(t *testing.T) {
 			a, p, _ := fixture(t)
 			c := a.Config
 			c.ApprovalThreshold = tc.limit
-			a = NewApp(c, a.Store, p, a.Catalog, a.Queue)
+			a = newTestApp(c, a.Store, p, a.Catalog, a.Queue)
 			a.Queue.provider = seasonProvider{p, func(Source) (FileQuote, error) {
 				quote := FileQuote{Hash: "fixture"}
 				if tc.price >= 0 {

@@ -131,17 +131,17 @@ func TestWebhookFailedSABDownload(t *testing.T) {
 }
 
 func TestWebhookAuthenticationCooldown(t *testing.T) {
-	p := NewTwojLimit("fixture-user", "fixture-password")
+	p := newTestAPI("fixture-user", "fixture-password")
 	h := NewWebhooks(Config{WebhookURL: "https://receiver.test"})
 	p.Webhooks = h
 	status := 503
-	p.client.Transport = roundTrip(func(*http.Request) (*http.Response, error) {
+	p.transport = roundTrip(func(*http.Request) (*http.Response, error) {
 		return responseFor([]byte(`{"logged":false,"error":"fixture-private"}`), status, nil), nil
 	})
 	for i, code := range []int{503, 401, 401, 200} {
 		status = code
 		if i == 3 {
-			p.blocked = time.Time{}
+			p.advance += 16 * time.Minute
 		}
 		_, _ = p.Search(t.Context(), "private")
 		want := []int{0, 1, 1, 2}[i]
@@ -174,11 +174,11 @@ func TestWebhookLoginReasons(t *testing.T) {
 		{"broken JSON", 200, `{`, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p := NewTwojLimit("private-user", "private-password")
-			p.token = "private-expired-token"
+			p := newTestAPI("private-user", "private-password")
+			p.expiredLogin(t)
 			p.Webhooks = NewWebhooks(Config{WebhookURL: "https://receiver.test"})
 			logins := 0
-			p.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+			p.transport = roundTrip(func(r *http.Request) (*http.Response, error) {
 				if !strings.HasSuffix(r.URL.Path, "/login") {
 					t.Fatal("invalid login allowed a provider request")
 				}
@@ -211,11 +211,14 @@ func TestWebhookBalance(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		p := NewTwojLimit("fixture-user", "fixture-password")
-		p.token, p.expires = "fixture-session", time.Now().Add(24*time.Hour)
+		p := newTestAPI("fixture-user", "fixture-password")
+		p.firstLogin = true
 		balances := []string{"invalid", "1", "0", "invalid", "0.5", "1.01", "0.5"}
 		checks := 0
-		p.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		p.transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/api/rest/login" {
+				return responseFor([]byte(`{"logged":true,"authtoken":"session"}`), 200, nil), nil
+			}
 			if r.URL.Path != "/api/rest/account" || checks >= len(balances) {
 				t.Error("unexpected provider request")
 				return nil, errors.New("unexpected request")
@@ -369,10 +372,10 @@ func TestWebhookTopUpDuringDelivery(t *testing.T) {
 
 func TestWebhookBusyProvider(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		p := NewTwojLimit("fixture-user", "fixture-password")
-		p.token, p.expires = "session", time.Now().Add(time.Hour)
+		p := newTestAPI("fixture-user", "fixture-password")
+		p.firstLogin = true
 		release := make(chan struct{})
-		p.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		p.transport = roundTrip(func(r *http.Request) (*http.Response, error) {
 			if !strings.HasSuffix(r.URL.Path, "/search") {
 				t.Error("expired poll reached the provider")
 				return nil, context.Canceled

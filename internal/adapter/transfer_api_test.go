@@ -53,7 +53,7 @@ func (p *accountFixture) Balance(context.Context) (int64, error) {
 func TestTransferAPIAccess(t *testing.T) {
 	a, p, _ := fixture(t)
 	provider := &accountFixture{fakeProvider: p}
-	a.Provider = provider
+	a.Queue.provider = provider
 	a.Config.SearchKey, a.Config.DownloadKey = "search", "download"
 	for _, path := range []string{"/api/v1/balance", "/api/v1/transfers", attemptsPath} {
 		for _, test := range []struct {
@@ -96,7 +96,7 @@ func TestTransferAPIBalance(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a, p, _ := fixture(t)
 		provider := &accountFixture{fakeProvider: p, balance: 23 * gib}
-		a.Provider, a.Queue.provider = provider, provider
+		a.Queue.provider = provider
 		a.Queue.limits.Reserve = gib
 		get := func() *httptest.ResponseRecorder {
 			return transferRequest(a, "GET", "/api/v1/balance", a.Config.APIKey)
@@ -157,9 +157,9 @@ func TestTransferAPIStandardBalanceOnly(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	p := NewTwojLimit("fixture", "fixture")
+	p := newTestAPI("fixture", "fixture")
 	p.base = server.URL + "/"
-	a.Provider = p
+	a.Queue.provider = p
 	w := transferRequest(a, "GET", "/api/v1/balance", a.Config.APIKey)
 	var got map[string]any
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || len(got) != 2 || got["balance_bytes"] != float64(5*gib/4) || got["checked_at"] == nil {
@@ -188,7 +188,7 @@ func (p *slowAccount) Balance(ctx context.Context) (int64, error) {
 func TestBalanceBurstLeavesQueueAvailable(t *testing.T) {
 	a, p, _ := fixture(t)
 	provider := &slowAccount{fakeProvider: p, started: make(chan struct{}), release: make(chan struct{})}
-	a.Provider = provider
+	a.Queue.provider = provider
 	const slots = 32
 	done := make(chan int, slots+1)
 	for range slots + 1 {
@@ -218,7 +218,7 @@ func TestBalanceBurstLeavesQueueAvailable(t *testing.T) {
 func TestBalanceCancelledRefresh(t *testing.T) {
 	a, p, _ := fixture(t)
 	provider := &slowAccount{fakeProvider: p, started: make(chan struct{}), release: make(chan struct{})}
-	a.Provider = provider
+	a.Queue.provider = provider
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	req := httptest.NewRequestWithContext(ctx, "GET", "/api/v1/balance", nil)
@@ -243,7 +243,7 @@ func TestBalanceCancelledWaiter(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a, p, _ := fixture(t)
 		provider := &slowAccount{fakeProvider: p, started: make(chan struct{}), release: make(chan struct{})}
-		a.Provider = provider
+		a.Queue.provider = provider
 		first := make(chan int, 1)
 		go func() { first <- transferRequest(a, "GET", balancePath, a.Config.APIKey).Code }()
 		<-provider.started

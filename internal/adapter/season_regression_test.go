@@ -521,7 +521,7 @@ func TestSeasonDifferentPackConflicts(t *testing.T) {
 					t.Fatal("obsolete pack still eligible")
 				}
 			}
-			clear(a.cache)
+			expireResults(a.Config.Accounts)
 			desired := seasonResults(t, a)[0]
 			if !desired.SeasonPack || desired.ID == old.SourceID {
 				t.Fatal("missing replacement")

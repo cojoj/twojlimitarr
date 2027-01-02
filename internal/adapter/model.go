@@ -12,6 +12,8 @@ import (
 	"unicode"
 
 	"golang.org/x/text/unicode/norm"
+
+	"fetchbay/internal/connector"
 )
 
 var Version = "dev"
@@ -244,21 +246,24 @@ type Candidate struct {
 	show  Series
 	movie *movie
 }
+
+// SearchRow is the schema-12 representation of a stored source part.
 type SearchRow struct {
 	Filename string
 	Size     int64
 	URL      string
 	Host     string
 }
-type FileQuote struct {
-	Hash   string
-	Charge *int64
-	Server bool
+
+func searchRow(h connector.Hit) SearchRow {
+	return SearchRow{Filename: h.Name, Size: h.Bytes, URL: h.Ref, Host: h.Host}
 }
+
+type FileQuote = connector.Quote
 type Provider interface {
-	Search(context.Context, string) ([]SearchRow, error)
+	AllowedHosts() []string
 	Check(context.Context, Source) (FileQuote, error)
-	Balance(context.Context) (int64, error)
+	connector.BalanceReader
 	// Download must call reserve after authentication, immediately before sending.
 	Download(ctx context.Context, hash string, reserve func() error) (string, error)
 }

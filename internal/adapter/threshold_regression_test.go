@@ -64,7 +64,7 @@ func TestThresholdPreviewPreservesFreeCopy(t *testing.T) {
 			if err := a.Store.prune(time.Now().Add(48 * time.Hour)); err != nil {
 				t.Fatal(err)
 			}
-			clear(a.cache)
+			expireResults(a.Config.Accounts)
 			reopenStore(t, a)
 			next := addJob(t, a)
 			q.Process(t.Context(), next)

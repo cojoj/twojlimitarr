@@ -244,7 +244,7 @@ func TestAuditFiltersAndRetention(t *testing.T) {
 		t.Fatal("orphaned history", n, err)
 	}
 	p.err = nil
-	clear(a.cache) // The simulated day also expired the search result.
+	expireResults(a.Config.Accounts) // The simulated day also expired the search result.
 	next := addJob(t, a)
 	a.Queue.Process(t.Context(), next)
 	if !pendingReviews(t, a, 1)[0].ChargePossible || p.resolves.Load() != 1 {

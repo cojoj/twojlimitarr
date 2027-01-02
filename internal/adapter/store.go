@@ -175,10 +175,6 @@ func (s *Store) Close() error {
 	return s.closeError
 }
 func (s *Store) SaveSource(v Source) (Source, error) {
-	return s.saveSource(v, "")
-}
-
-func (s *Store) saveSource(v Source, cachedID string) (Source, error) {
 	v.ID = ""
 	v.Published = time.Time{}
 	b, e := json.Marshal(v)
@@ -187,11 +183,8 @@ func (s *Store) saveSource(v Source, cachedID string) (Source, error) {
 	}
 	h := sha256.Sum256(b)
 	v.ID = hex.EncodeToString(h[:])
-	if v.ID == cachedID {
-		return v, nil
-	}
 	b, _ = json.Marshal(v)
-	_, e = s.db.Exec("INSERT INTO sources(id,data,seen) VALUES(?,?,unixepoch()) ON CONFLICT(id) DO UPDATE SET seen=unixepoch()", v.ID, b)
+	_, e = s.db.Exec("INSERT INTO sources(id,data,seen) VALUES(?,?,unixepoch()) ON CONFLICT(id) DO UPDATE SET seen=unixepoch() WHERE seen<unixepoch()-59", v.ID, b)
 	return v, e
 }
 func (s *Store) Source(id string) (Source, error) {
@@ -360,6 +353,10 @@ func (s *Store) add(v Source, paused bool, category string, limit int64, index t
 		status = "Paused"
 	}
 	j := Job{Category: cat, ID: id, SourceID: v.ID, EpisodeKey: key, Name: v.jobName(), Size: v.Size, Status: status, Created: time.Now()}
+	// A manual single-file preview caps the worker's existing price check.
+	if !review && len(v.Parts) == 0 && len(v.transferCosts) == 1 {
+		j.lowerCeiling(0, 1, v.transferCosts[0])
+	}
 	j.TitleReview = review
 	j.ReviewEpisodes = v.reviewEpisodes
 	if v.correctedEpisode() {

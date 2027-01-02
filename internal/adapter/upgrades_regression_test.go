@@ -113,7 +113,7 @@ func TestUpgradeFilteringBeforeTitleLimit(t *testing.T) {
 			for i := range 100 {
 				p.results[first] = append(p.results[first], fmt.Sprintf(excluded, i))
 			}
-			f.Provider = p
+			f.Config.Accounts = testRegistry(p)
 			for _, fallback := range []bool{false, true, false} {
 				f.Config.HostFallbackEnabled = fallback
 				if src := f.result(t); src.Filename != want {
@@ -281,7 +281,7 @@ func TestGenericEpisodeOptOutAfterRestart(t *testing.T) {
 			reopenStore(t, f.App)
 			c := f.Config
 			c.SonarrUpgrades = false
-			f.App = NewApp(c, f.Store, f.p, f.Catalog, f.Queue)
+			f.App = newTestApp(c, f.Store, f.p, f.Catalog, f.Queue)
 			f.mode.Store(tc.mode)
 			if original, err := f.Store.Source(src.ID); err != nil || original.SeriesID != 0 || original.Filename != src.Filename {
 				t.Fatal("signed ticket changed", err)

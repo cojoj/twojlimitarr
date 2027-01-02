@@ -14,6 +14,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"fetchbay/internal/upstream"
 )
 
 var errTransport = errors.New("download transport failed")
@@ -53,7 +55,7 @@ func (q *Queue) download(ctx context.Context, j Job, s *Source, part string, fre
 		return ctx.Err()
 	}
 	if q.detailedLogs {
-		log.Printf("job %s downloading: %s", id, printable(file.Filename, 240))
+		log.Printf("job %s downloading: %s", id, upstream.Printable(file.Filename, 240))
 	} else {
 		log.Printf("job %s downloading", id)
 	}
@@ -67,7 +69,7 @@ func (q *Queue) download(ctx context.Context, j Job, s *Source, part string, fre
 	if e != nil {
 		return e
 	}
-	if e = ValidateDownloadURL(raw); e != nil {
+	if e = q.hosts.validate(raw); e != nil {
 		return fail("unsafe download URL")
 	}
 	for attempt := 0; attempt < 3; attempt++ {
