@@ -89,21 +89,21 @@ def check_database(db, sources):
 
 
 def main():
-    if Path.cwd() != (Path(os.environ["RUNNER_TEMP"]) / "twojlimitarr-install-test").resolve():
+    if Path.cwd() != (Path(os.environ["RUNNER_TEMP"]) / "fetchbay-install-test").resolve():
         raise SystemExit("Run in the disposable Compose installation")
     DATABASE.parent.mkdir()
     with closing(sqlite3.connect(DATABASE)) as db:
         sources = seed(db)
     subprocess.run(["docker", "compose", "up", "-d", "--wait", "--wait-timeout", "60"], check=True)
     container = subprocess.check_output(
-        ["docker", "compose", "ps", "-q", "twojlimitarr"], text=True
+        ["docker", "compose", "ps", "-q", "fetchbay"], text=True
     ).strip()
     readonly = subprocess.check_output(
         ["docker", "inspect", "-f", "{{.HostConfig.ReadonlyRootfs}}", container]
     )
     assert readonly.strip() == b"true", "The root filesystem must remain read-only"
     check_queue()
-    subprocess.run(["docker", "compose", "stop", "twojlimitarr"], check=True)
+    subprocess.run(["docker", "compose", "stop", "fetchbay"], check=True)
     with closing(sqlite3.connect(f"file:{DATABASE}?mode=ro", uri=True)) as db:
         check_database(db, sources)
 

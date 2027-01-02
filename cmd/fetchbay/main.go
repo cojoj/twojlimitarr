@@ -14,7 +14,7 @@ import (
 	"syscall"
 	"time"
 
-	"twojlimitarr/internal/adapter"
+	"fetchbay/internal/adapter"
 )
 
 func main() {
@@ -134,7 +134,7 @@ func run() error {
 		defer cancel()
 		_ = server.Shutdown(shutdown)
 	}()
-	log.Printf("TwojLimitarr %s listening on %s; downloads=%t server-downloads=%t media-validation=%s sonarr=%t radarr=%t RSS=%t", adapter.Version, c.Listen, c.DownloadsEnabled, c.ServerDownloadsEnabled, validation, c.SonarrURL != "", c.RadarrURL != "", c.RSSEnabled)
+	log.Printf("Fetchbay %s listening on %s; downloads=%t server-downloads=%t media-validation=%s sonarr=%t radarr=%t RSS=%t", adapter.Version, c.Listen, c.DownloadsEnabled, c.ServerDownloadsEnabled, validation, c.SonarrURL != "", c.RadarrURL != "", c.RSSEnabled)
 	e = server.Serve(listener)
 	stop()
 	<-done

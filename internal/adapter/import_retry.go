@@ -126,7 +126,7 @@ func (v *importVerifier) scanFile(ctx context.Context, r importRecord, path stri
 	}
 	req.Header.Set("X-Api-Key", v.key)
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "TwojLimitarr/"+Version)
+	req.Header.Set("User-Agent", "Fetchbay/"+Version)
 	var cmd struct {
 		ID   int64
 		Name string

@@ -1,4 +1,6 @@
-# TwojLimitarr
+# Fetchbay
+
+Formerly TwojLimitarr. [Upgrade an existing installation](CHANGELOG.md#0290) without resetting the queue or changing your Arr configuration.
 
 Search and download from [TwojLimit](https://www.twojlimit.pl) through Prowlarr, Sonarr or Radarr. Linux AMD64 and ARM64. No web UI.
 
@@ -16,12 +18,12 @@ docker compose up -d --wait
 curl -fsS http://127.0.0.1:8486/health
 ```
 
-Pair these two clients. Only TwojLimitarr can download its signed results. If using one key, enter `ADAPTER_API_KEY` for both.
+Pair these two clients. Only Fetchbay can download its signed results. If using one key, enter `ADAPTER_API_KEY` for both.
 
 | Add | Settings |
 | --- | --- |
 | Generic Newznab indexer | URL `<PUBLIC_URL>/newznab`, API path `/api`, search key |
-| SABnzbd download client | TwojLimitarr host, port `8486`, download key. Category `*` in Prowlarr, `tv` in Sonarr or `movies` in Radarr |
+| SABnzbd download client | Fetchbay host, port `8486`, download key. Category `*` in Prowlarr, `tv` in Sonarr or `movies` in Radarr |
 
 For imports, run Sonarr or Radarr as the same user, enable Completed Download Handling and share `/downloads` or configure a Remote Path Mapping. Optional [import verification](docs/operations.md#import-verification) shows which movies and episodes Arr imported and which need attention.
 

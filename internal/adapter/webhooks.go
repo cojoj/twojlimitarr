@@ -160,7 +160,7 @@ func (h *Webhooks) deliver(ctx context.Context, event webhookEvent) bool {
 		return false
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "TwojLimitarr/"+Version)
+	req.Header.Set("User-Agent", "Fetchbay/"+Version)
 	if h.token != "" {
 		req.Header.Set("Authorization", "Bearer "+h.token)
 	}

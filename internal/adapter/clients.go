@@ -46,7 +46,7 @@ func requestJSONLimit(ctx context.Context, client *http.Client, method, target s
 	if e != nil {
 		return errors.New("invalid upstream request")
 	}
-	req.Header.Set("User-Agent", "TwojLimitarr/"+Version)
+	req.Header.Set("User-Agent", "Fetchbay/"+Version)
 	if form != nil {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}

@@ -131,7 +131,7 @@ func TestOptionalArrSearchCapabilities(t *testing.T) {
 			ID int `xml:"id,attr"`
 		} `xml:"categories>category"`
 	}
-	if err = xml.Unmarshal(b, &caps); err != nil || caps.Server.Title != "TwojLimitarr" || len(caps.Categories) != 8 || strings.Contains(caps.TV.Params, "tvdbid") || caps.Movie.Available != "yes" || caps.Movie.Params != "q" {
+	if err = xml.Unmarshal(b, &caps); err != nil || caps.Server.Title != "Fetchbay" || len(caps.Categories) != 8 || strings.Contains(caps.TV.Params, "tvdbid") || caps.Movie.Available != "yes" || caps.Movie.Params != "q" {
 		t.Fatalf("invalid capabilities: %s %v", b, err)
 	}
 	for _, key := range []string{"tvdbid", "imdbid", "tmdbid"} {
@@ -385,7 +385,7 @@ func TestSABEmptyPostUsesQueryParameters(t *testing.T) {
 		t.Fatal("untyped non-empty body accepted")
 	}
 	params.Set("mode", "addfile")
-	if w := request(nil); !strings.Contains(w.Body.String(), "not a valid TwojLimitarr reference") {
+	if w := request(nil); !strings.Contains(w.Body.String(), "not a valid Fetchbay reference") {
 		t.Fatal("empty reference upload accepted")
 	}
 	params.Del("apikey")

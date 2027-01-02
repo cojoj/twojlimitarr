@@ -1,6 +1,6 @@
 # Configuration
 
-Edit `services.twojlimitarr.environment` in [compose.yaml](../compose.yaml), then run `docker compose up -d`. Feature flags default to `false`. Keep one instance per local `./state` directory and use a dedicated `./downloads` folder outside your library.
+Edit `services.fetchbay.environment` in [compose.yaml](../compose.yaml), then run `docker compose up -d`. Feature flags default to `false`. Keep one instance per local `./state` directory and use a dedicated `./downloads` folder outside your library.
 
 ## Credentials
 
@@ -12,7 +12,7 @@ See [webhook settings](operations.md#webhooks) for approval, failure and low-bal
 
 ## Networking
 
-Set `PUBLIC_URL` to the address reachable from the apps. On a shared private Docker network use `http://twojlimitarr:8486` and SABnzbd host `twojlimitarr`. For a LAN, replace `127.0.0.1` in both `ports` and `PUBLIC_URL`. Restrict access to trusted clients.
+Set `PUBLIC_URL` to the address reachable from the apps. On a shared private Docker network use `http://fetchbay:8486` and SABnzbd host `fetchbay`. For a LAN, replace `127.0.0.1` in both `ports` and `PUBLIC_URL`. Restrict access to trusted clients.
 
 Container defaults are `LISTEN_ADDR=0.0.0.0:8486`, `STATE_PATH=/state/adapter-go.db` and `DOWNLOAD_DIR=/downloads`. Keep mounts and port mappings consistent.
 
@@ -52,7 +52,7 @@ The threshold works on its own or alongside a daily cap and reserve. Separate jo
 
 For each connected library, set `SONARR_URL` and `SONARR_API_KEY` or `RADARR_URL` and `RADARR_API_KEY`. Omit `/api/v3`. Library matches must be monitored and missing unless upgrades are enabled.
 
-To enable [import verification](operations.md#import-verification) independently for either app, set `SONARR_IMPORT_CLIENT_NAME` or `RADARR_IMPORT_CLIENT_NAME` to the exact name of the adapter's SABnzbd client under **Settings → Download Clients** in that app. For example, use `SONARR_IMPORT_CLIENT_NAME: "TwojLimitarr"` if that is the client name. Leave the setting empty to disable checks for that app.
+To enable [import verification](operations.md#import-verification) independently for either app, set `SONARR_IMPORT_CLIENT_NAME` or `RADARR_IMPORT_CLIENT_NAME` to the exact name of the adapter's SABnzbd client under **Settings → Download Clients** in that app. For example, use `SONARR_IMPORT_CLIENT_NAME: "Fetchbay"` if that is the client name. Leave the setting empty to disable checks for that app.
 
 Set `ARR_IMPORT_RETRY_ENABLED=true` to allow an admin to [retry a single blocked import](operations.md#retry-a-blocked-import). It defaults to off and requires import verification.
 

@@ -29,7 +29,7 @@ func (a *App) capabilities() ([]byte, error) {
 		Movie      search        `xml:"searching>movie-search"`
 		Categories []capCategory `xml:"categories>category"`
 	}{Search: search{"yes", "q", "raw"}, TV: search{"yes", "q,season,ep", "raw"}, Movie: search{"yes", "q", "raw"}}
-	v.Server.Title = "TwojLimitarr"
+	v.Server.Title = "Fetchbay"
 	v.Limits.Max, v.Limits.Default = 100, 100
 	if a.Catalog != nil {
 		v.TV.Params = "q,tvdbid,season,ep"
