@@ -21,14 +21,16 @@ var (
 	errRedirects       = errors.New("too many download redirects")
 )
 
-func ValidateDownloadURL(raw string) error {
+type downloadHosts []string
+
+func (hosts downloadHosts) validate(raw string) error {
 	u, e := url.Parse(raw)
 	if e != nil {
 		return errUnsafeURL
 	}
 	host := strings.ToLower(u.Hostname())
 	allowed := false
-	for _, domain := range []string{"twojlimit.pl", "twojlimit.eu"} {
+	for _, domain := range hosts {
 		if host == domain || strings.HasSuffix(host, "."+domain) {
 			allowed = true
 		}
@@ -59,14 +61,14 @@ func (c idleConn) Read(b []byte) (int, error) {
 	}
 	return c.Conn.Read(b)
 }
-func downloadClient() *http.Client {
+func (hosts downloadHosts) client() *http.Client {
 	tr := &http.Transport{Proxy: nil, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}, TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 30 * time.Second, IdleConnTimeout: 60 * time.Second, DisableCompression: true}
 	tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
 		host, port, e := net.SplitHostPort(address)
 		if e != nil {
 			return nil, errDownloadAddress
 		}
-		if e = ValidateDownloadURL("https://" + host + ":" + port); e != nil {
+		if e = hosts.validate("https://" + host + ":" + port); e != nil {
 			return nil, e
 		}
 		ips, e := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
@@ -90,6 +92,6 @@ func downloadClient() *http.Client {
 		if len(via) >= 10 {
 			return errRedirects
 		}
-		return ValidateDownloadURL(req.URL.String())
+		return hosts.validate(req.URL.String())
 	}}
 }

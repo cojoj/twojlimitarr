@@ -212,13 +212,13 @@ func TestConcurrentHTTPBalance(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	p := NewTwojLimit("fixture-user", "fixture-password")
+	p := newTestAPI("fixture-user", "fixture-password")
 	p.base = srv.URL + "/"
 	q := a.Queue
 	q.provider = p
 	a.Config.MaxConcurrentDownloads = 2
 	a.Config.Limits.Reserve = 50 * gib
-	a = NewApp(a.Config, a.Store, p, nil, q)
+	a = newTestApp(a.Config, a.Store, p, nil, q)
 	q.client.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
 		local := req.Clone(req.Context())
 		local.URL.Scheme, local.URL.Host = "http", srv.Listener.Addr().String()

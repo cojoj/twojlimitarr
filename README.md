@@ -1,8 +1,10 @@
 # Fetchbay
 
-Search and download from [TwojLimit](https://www.twojlimit.pl) through Prowlarr, Sonarr or Radarr. Linux AMD64 and ARM64. No web UI.
+Fetchbay is a self-hosted search and download manager for multihosting accounts. It connects to Prowlarr, Sonarr and Radarr via Newznab and SABnzbd. Linux AMD64 and ARM64.
 
-**Unofficial integration.** Use your own account for authorized files and follow [TwojLimit’s terms](https://www.twojlimit.pl/terms). Never share accounts or direct links or use them for remote uploads. Downloads can consume transfer before they finish.
+**Development build** — [Search, Accounts and Queue](docs/connectors.md) let you search TwójLimit and XT7 together in a browser. TwójLimit handles downloads and Arr requests. XT7 supports manual search only. The Compose release pin still runs v0.29.2 with TwójLimit and the Arr APIs.
+
+**Unofficial integration.** Use your own accounts for authorized files and follow each service’s terms, including [TwójLimit’s terms](https://www.twojlimit.pl/terms). Never share accounts or direct links or use them for remote uploads. Downloads can consume transfer before they finish.
 
 ## Usage
 

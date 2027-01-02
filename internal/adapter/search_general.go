@@ -21,6 +21,9 @@ type searchQuery struct {
 }
 
 func (a *App) Search(ctx context.Context, values url.Values) ([]Source, error) {
+	if deliveryAccount(a.Config.Accounts) == nil {
+		return []Source{}, nil
+	}
 	p := searchQuery{Values: values, kind: values.Get("t"), title: strings.TrimSpace(values.Get("q"))}
 	requested, err := parseCategories(p.Get("cat"))
 	if err != nil {
@@ -87,8 +90,7 @@ func (a *App) searchGeneral(ctx context.Context, p searchQuery) ([]Source, error
 	if p.kind == "movie" && p.Get("year") != "" {
 		query += " " + p.Get("year")
 	}
-	key := "general:" + p.kind + ":" + p.Get("season") + ":" + p.Get("ep") + ":" + query
-	rows, err := a.search(ctx, key, query, func(src *Source) bool {
+	rows, err := a.search(ctx, "", query, func(src *Source) bool {
 		if !filterSeason && !filterEpisode {
 			return true
 		}

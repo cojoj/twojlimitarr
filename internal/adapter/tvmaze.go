@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"fetchbay/internal/upstream"
 )
 
 // A saved grab must still resolve to the same show, title and review requirement.
@@ -57,7 +59,7 @@ type tvMaze struct {
 }
 
 func newTVMaze(s *Sonarr) *tvMaze {
-	return &tvMaze{client: apiClient(), sonarr: s, gate: make(chan struct{}, 1), cache: make(map[int]mazeEntry)}
+	return &tvMaze{client: upstream.NewClient(), sonarr: s, gate: make(chan struct{}, 1), cache: make(map[int]mazeEntry)}
 }
 
 func (m *tvMaze) cached(id int) (*mazeShow, bool) {
@@ -102,7 +104,7 @@ func (m *tvMaze) fetch(ctx context.Context, id int) *mazeShow {
 			return nil
 		}
 		var status *upstreamHTTPError
-		if errors.As(err, &status) && status.status == http.StatusTooManyRequests {
+		if errors.As(err, &status) && status.Status == http.StatusTooManyRequests {
 			m.next = time.Now().Add(time.Minute)
 		}
 		show, ttl = nil, time.Minute

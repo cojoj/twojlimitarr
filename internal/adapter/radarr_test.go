@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"fetchbay/internal/connector"
 )
 
 const missingMovie = `{"id":42,"tmdbId":123,"imdbId":"tt0012345","title":"Fixture Movie","originalTitle":"Original","alternateTitles":[{"title":"Przykładowy Film"}],"year":2026,"secondaryYear":2025,"monitored":true,"movieFileId":0,"isAvailable":true,"added":"2026-02-01T00:00:00Z","releaseDate":"2026-01-01T00:00:00Z"}`
@@ -49,7 +51,7 @@ func withRadarr(t *testing.T, a *App) (*App, func(...string)) {
 	t.Cleanup(server.Close)
 	c := a.Config
 	c.RadarrURL, c.RadarrKey = server.URL+"/radarr/", "fixture-radarr"
-	return NewApp(c, a.Store, a.Provider, a.Catalog, a.Queue), set
+	return NewApp(c, a.Store, a.Catalog, a.Queue), set
 }
 
 func TestRadarrConfiguration(t *testing.T) {
@@ -100,7 +102,7 @@ type movieProvider struct {
 	onCheck func()
 }
 
-func (p *movieProvider) Search(ctx context.Context, query string) ([]SearchRow, error) {
+func (p *movieProvider) Search(ctx context.Context, query string) ([]connector.Hit, error) {
 	p.queries = append(p.queries, query)
 	return p.fakeProvider.Search(ctx, query)
 }
@@ -114,7 +116,7 @@ func (p *movieProvider) Check(ctx context.Context, s Source) (FileQuote, error) 
 func TestRadarrNewznab(t *testing.T) {
 	a, p := standalone(t)
 	provider := &movieProvider{fakeProvider: p}
-	a.Provider = provider
+	a.Config.Accounts = testRegistry(provider)
 	a, set := withRadarr(t, a)
 	for _, name := range []string{"Original.2025.720p.mp4", "Przykladowy_Film_2026.mkv", "Fixture.Movie.1990.mkv", "Fixture.Movie.2.2026.mp4", "Fixture.Movie.S01E02.2026.mkv", "Fixture.Movie.2026.zip"} {
 		p.rows = append(p.rows, SearchRow{Filename: name, URL: "https://files.example.test/" + name, Size: 123})

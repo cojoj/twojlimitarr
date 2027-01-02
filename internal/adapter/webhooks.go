@@ -9,6 +9,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"fetchbay/internal/connector"
+	"fetchbay/internal/upstream"
 )
 
 type webhookEvent struct {
@@ -34,7 +37,7 @@ func NewWebhooks(c Config) *Webhooks {
 	if c.WebhookURL == "" {
 		return nil
 	}
-	client := apiClient()
+	client := upstream.NewClient()
 	client.Timeout = 5 * time.Second
 	h := &Webhooks{
 		url: c.WebhookURL, token: c.WebhookToken, client: client,
@@ -78,8 +81,8 @@ func (h *Webhooks) refreshBalance() {
 	}
 }
 
-func (h *Webhooks) Run(ctx context.Context, provider Provider) {
-	if h.threshold > 0 {
+func (h *Webhooks) Run(ctx context.Context, provider connector.BalanceReader) {
+	if provider != nil && h.threshold > 0 {
 		var poller sync.WaitGroup
 		poller.Go(func() { h.pollBalance(ctx, provider) })
 		defer poller.Wait()
@@ -97,7 +100,7 @@ func (h *Webhooks) Run(ctx context.Context, provider Provider) {
 	}
 }
 
-func (h *Webhooks) pollBalance(ctx context.Context, provider Provider) {
+func (h *Webhooks) pollBalance(ctx context.Context, provider connector.BalanceReader) {
 	ticker := time.NewTicker(30 * time.Minute)
 	defer ticker.Stop()
 	h.refreshBalance()
@@ -117,7 +120,7 @@ func (h *Webhooks) pollBalance(ctx context.Context, provider Provider) {
 	}
 }
 
-func (h *Webhooks) readBalance(ctx context.Context, provider Provider) (int64, error) {
+func (h *Webhooks) readBalance(ctx context.Context, provider connector.BalanceReader) (int64, error) {
 	if h == nil || h.threshold == 0 {
 		return provider.Balance(ctx)
 	}

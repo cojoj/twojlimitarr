@@ -32,7 +32,7 @@ func setupEpisodeTitles(t *testing.T) *episodeTitleFixture {
 	cfg.SonarrEpisodeTitles = true
 	cfg.SonarrURL, cfg.SonarrKey = "https://sonarr.test", "sonarr-fixture"
 	cfg.Limits.Reserve = 50 * gib
-	f.App = NewApp(cfg, a.Store, p, c, a.Queue)
+	f.App = newTestApp(cfg, a.Store, p, c, a.Queue)
 	f.Queue.episodeTitles.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
 		if r.Method != "GET" || r.URL.String() != "https://sonarr.test/api/v3/episode?seriesId=1&seasonNumber=1" || r.Header.Get("X-Api-Key") != cfg.SonarrKey {
 			t.Error("wrong Sonarr request")

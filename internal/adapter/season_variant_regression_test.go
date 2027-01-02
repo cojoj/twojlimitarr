@@ -400,7 +400,7 @@ func TestSeasonVariantIncompleteMedia(t *testing.T) {
 				r := &f.p.rows[i]
 				r.Filename = strings.NewReplacer(".Finał.", ".", ".mp4", ".mkv").Replace(r.Filename)
 			}
-			clear(f.cache)
+			expireResults(f.Config.Accounts)
 			if got := seasonResults(t, f.App); len(got) != len(f.p.rows) || got[0].SeasonPack {
 				t.Fatal("incomplete media offered as an automatic pack")
 			}

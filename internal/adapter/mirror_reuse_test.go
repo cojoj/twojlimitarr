@@ -133,7 +133,7 @@ func TestCrossMirrorInterruptedSelection(t *testing.T) {
 				next.client, next.validate, next.freeSpace = q.client, q.validate, q.freeSpace
 				cfg := a.Config
 				cfg.Limits, cfg.ServerDownloadsEnabled, cfg.MaxConcurrentDownloads = q.limits, true, 2
-				a = NewApp(cfg, a.Store, p, c, next)
+				a = newTestApp(cfg, a.Store, p, c, next)
 				if at == "pause" {
 					if err := next.Action(id, "resume", false); err != nil {
 						t.Fatal(err)

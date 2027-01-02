@@ -9,21 +9,15 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
-	"time"
 
 	"golang.org/x/text/unicode/norm"
+
+	"fetchbay/internal/connector"
 )
 
-type cachedSearch struct {
-	Until    time.Time
-	Rows     []Source
-	SavedIDs []string
-}
 type App struct {
 	Config    Config
 	Store     *Store
-	Provider  Provider
 	Catalog   Catalog
 	radarr    *Radarr
 	tvTitles  *tvTranslations
@@ -32,12 +26,9 @@ type App struct {
 	requests  chan struct{}
 	failures  failureLimiter
 	balance   balanceCache
-	searches  minuteLimit
-	searchMu  sync.Mutex
-	cache     map[string]cachedSearch
 }
 
-func NewApp(c Config, s *Store, p Provider, cat Catalog, q *Queue) *App {
+func NewApp(c Config, s *Store, cat Catalog, q *Queue) *App {
 	q.maxFileBytes, q.dailyBytes, q.maxQueue = c.MaxFileBytes, c.DailyBytes, c.MaxQueue
 	q.workers = max(1, c.MaxConcurrentDownloads)
 	q.detailedLogs = c.DetailedLogs
@@ -56,7 +47,7 @@ func NewApp(c Config, s *Store, p Provider, cat Catalog, q *Queue) *App {
 	q.failureRecovery = c.FailureRecoveryEnabled
 	q.imports = importVerifiers(c)
 	a := &App{
-		Config: c, Store: s, Provider: p, Catalog: cat, Queue: q, cache: map[string]cachedSearch{},
+		Config: c, Store: s, Catalog: cat, Queue: q,
 		requests: make(chan struct{}, 32),
 		balance:  balanceCache{slots: make(chan struct{}, 32), gate: make(chan struct{}, 1)},
 	}
@@ -319,7 +310,7 @@ func (a *App) collectQueries(ctx context.Context, prefix string, queries []strin
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		batch, err := a.search(ctx, prefix+query, query, func(src *Source) bool { return accept(query, src) })
+		batch, err := a.search(ctx, prefix, query, func(src *Source) bool { return accept(query, src) })
 		if err != nil {
 			// Stop on provider failure without discarding earlier matches.
 			if len(rows) == 0 || errors.Is(err, errSaveResults) {
@@ -354,8 +345,8 @@ func validSourceURL(raw string) bool {
 	return err == nil && u.Hostname() != "" && u.User == nil && (u.Scheme == "http" || u.Scheme == "https")
 }
 
-func (a *App) search(ctx context.Context, key, query string, accept func(*Source) bool) ([]Source, error) {
-	rows, err := a.providerSearch(ctx, key, query, accept)
+func (a *App) search(ctx context.Context, scope, query string, accept func(*Source) bool) ([]Source, error) {
+	rows, err := a.providerSearch(ctx, scope, query, accept)
 	if err != nil || len(rows) == 0 || !a.Config.FailureRecoveryEnabled {
 		return rows, err
 	}
@@ -366,26 +357,32 @@ func (a *App) search(ctx context.Context, key, query string, accept func(*Source
 	return slices.DeleteFunc(rows, unavailable.contains), nil
 }
 
-func (a *App) providerSearch(ctx context.Context, key, query string, accept func(*Source) bool) ([]Source, error) {
-	a.searchMu.Lock()
-	defer a.searchMu.Unlock()
-	cached, err := a.providerCandidates(ctx, key, query)
+func (a *App) providerSearch(ctx context.Context, scope, query string, accept func(*Source) bool) ([]Source, error) {
+	hits, err := a.Config.Accounts.Search(ctx, ownerID, scope, query)
+	if errors.Is(err, connector.ErrLimited) {
+		return nil, clientError("search rate limit reached")
+	}
 	if err != nil {
 		return nil, err
 	}
-	// Always bind a copy of the original candidate to the current library.
-	// A previous search may have rejected it or issued a different ticket.
+	results := make([]SearchRow, 0, len(hits))
+	for _, h := range hits {
+		if !h.Approximate && h.Ref != "" {
+			results = append(results, searchRow(h))
+		}
+	}
+	// Rebuild candidates from immutable raw hits. Each request owns its
+	// library matches, multipart slices and ticket identities.
 	rows := []Source{}
 	seen := map[string]bool{}
-	for i, src := range cached.Rows {
+	for _, src := range searchSources(results, a.Config.ArchiveExtractionEnabled) {
 		if src.joinedSize() > maxExtractedBytes || !accept(&src) {
 			continue
 		}
-		src, err = a.Store.saveSource(src, cached.SavedIDs[i])
+		src, err = a.Store.SaveSource(src)
 		if err != nil {
 			return nil, errSaveResults
 		}
-		cached.SavedIDs[i] = src.ID
 		if !seen[src.ID] {
 			rows = append(rows, src)
 			seen[src.ID] = true
@@ -393,32 +390,6 @@ func (a *App) providerSearch(ctx context.Context, key, query string, accept func
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].ID < rows[j].ID })
 	return rows, nil
-}
-
-func (a *App) providerCandidates(ctx context.Context, key, query string) (cachedSearch, error) {
-	now := time.Now()
-	if cached, ok := a.cache[key]; ok && now.Before(cached.Until) {
-		return cached, nil
-	}
-	if !a.searches.allow(now, 60) {
-		return cachedSearch{}, clientError("search rate limit reached")
-	}
-	results, err := a.Provider.Search(ctx, query)
-	if err != nil {
-		return cachedSearch{}, err
-	}
-	for key, cached := range a.cache {
-		if now.After(cached.Until) {
-			delete(a.cache, key)
-		}
-	}
-	if len(a.cache) >= 256 {
-		a.cache = map[string]cachedSearch{}
-	}
-	rows := searchSources(results[:min(len(results), 100)], a.Config.ArchiveExtractionEnabled)
-	cached := cachedSearch{Until: now.Add(time.Minute), Rows: rows, SavedIDs: make([]string, len(rows))}
-	a.cache[key] = cached
-	return cached, nil
 }
 
 func pad(n int) string { return fmt.Sprintf("%02d", n) }

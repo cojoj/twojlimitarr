@@ -373,13 +373,13 @@ func TestSeasonReuseServer(t *testing.T) {
 	q := a.Queue
 	q.serverDownloads = true
 	q.limits.Daily = 1
-	provider := NewTwojLimit("user", "password")
+	provider := newTestAPI("user", "password")
 	q.provider = provider
 	var files []string
 	for i, r := range p.rows {
 		files = append(files, fmt.Sprintf(`{"id":"%d","url":%q,"filename_full":%q,"filesize_bytes":"%d","status":"finish","download_url":"https://direct.twojlimit.pl/%d"}`, i+1, r.URL, r.Filename, r.Size, i))
 	}
-	provider.client.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+	provider.transport = roundTrip(func(req *http.Request) (*http.Response, error) {
 		var body string
 		switch req.URL.Path {
 		case "/api/rest/login":

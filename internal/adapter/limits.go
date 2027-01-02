@@ -5,10 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"strconv"
-	"strings"
 	"time"
 	_ "time/tzdata" // The scratch image has no system zoneinfo.
+
+	"fetchbay/internal/connector"
 )
 
 type TransferLimits struct {
@@ -20,34 +20,15 @@ func (l TransferLimits) requiresQuote() bool {
 	return l.Daily > 0 || l.Reserve > 0
 }
 
-const gib = 1 << 30
+const gib = connector.GiB
 const reserveMargin = (gib + 99) / 100
-
-// Keep the decimal conversion exact to the byte, rounding down.
-func gibBytes(value string) (int64, error) {
-	bad := errors.New("invalid GiB amount")
-	whole, frac, dotted := strings.Cut(value, ".")
-	n, err := strconv.ParseUint(whole, 10, 33)
-	if err != nil || len(frac) > 9 || (dotted && frac == "") {
-		return 0, bad
-	}
-	var part, scale int64 = 0, 1
-	for _, digit := range frac {
-		if digit < '0' || digit > '9' {
-			return 0, bad
-		}
-		part = part*10 + int64(digit-'0')
-		scale *= 10
-	}
-	return int64(n)*gib + part*gib/scale, nil
-}
 
 func transferSetting(key string) (int64, error) {
 	value, set := os.LookupEnv(key)
 	if !set {
 		return 0, nil
 	}
-	n, err := gibBytes(value)
+	n, err := connector.ParseGiB(value)
 	if err != nil || n == 0 {
 		return 0, fmt.Errorf("%s must be a positive GiB amount with up to 9 decimal places", key)
 	}
@@ -146,8 +127,8 @@ func (q *Queue) reviewLimit(j Job, s Source) error {
 
 // ReconcileBalance holds the same exclusive lock as the service. Only the
 // operator can distinguish a settled top-up from a delayed debit.
-func ReconcileBalance(ctx context.Context, path string, provider Provider, settledGiB string) error {
-	expected, err := gibBytes(settledGiB)
+func ReconcileBalance(ctx context.Context, path string, provider connector.BalanceReader, settledGiB string) error {
+	expected, err := connector.ParseGiB(settledGiB)
 	if err != nil {
 		return errors.New("expected the settled standard balance in GiB")
 	}

@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"fetchbay/internal/upstream"
 )
 
 const errRadarrCheck clientError = "Radarr eligibility check failed"
@@ -19,7 +21,7 @@ type Radarr struct {
 }
 
 func NewRadarr(base, key string) *Radarr {
-	return &Radarr{base: strings.TrimRight(base, "/") + "/api/v3/movie", key: key, client: apiClient(), listing: make(chan struct{}, 1)}
+	return &Radarr{base: strings.TrimRight(base, "/") + "/api/v3/movie", key: key, client: upstream.NewClient(), listing: make(chan struct{}, 1)}
 }
 
 func (r *Radarr) get(ctx context.Context, path string, out any) error {

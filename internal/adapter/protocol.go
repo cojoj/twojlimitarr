@@ -146,6 +146,9 @@ func (a *App) newznab(ctx context.Context, p url.Values, signed bool) ([]byte, s
 	case "caps":
 		body, err = a.capabilities()
 	case "get":
+		if deliveryAccount(a.Config.Accounts) == nil {
+			return nil, kind, ErrDisabled
+		}
 		kind = "application/x-nzb"
 		if signed {
 			expires, _ := strconv.ParseInt(p.Get("expires"), 10, 64)

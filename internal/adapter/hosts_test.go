@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"fetchbay/internal/connector"
 )
 
 func hostRows(name string) []SearchRow {
@@ -26,7 +28,7 @@ func hostApp(a *App) *App {
 	c := a.Config
 	c.PreferredHosts = []string{"one", "second.test", "third.test"}
 	c.HostFallbackEnabled = true
-	return NewApp(c, a.Store, a.Provider, a.Catalog, a.Queue)
+	return NewApp(c, a.Store, a.Catalog, a.Queue)
 }
 
 func TestPreferredHosts(t *testing.T) {
@@ -163,23 +165,23 @@ func TestExplicitWWWHost(t *testing.T) {
 
 type aliasHostProvider struct{ *fakeProvider }
 
-func (p aliasHostProvider) Search(_ context.Context, query string) ([]SearchRow, error) {
+func (p aliasHostProvider) Search(_ context.Context, query string) ([]connector.Hit, error) {
 	p.searches.Add(1)
 	if query == "Alias" {
-		return []SearchRow{{Filename: "Alias.S01E02.mkv", Size: 100, URL: "https://other.test/good"}}, nil
+		return testHits([]SearchRow{{Filename: "Alias.S01E02.mkv", Size: 100, URL: "https://other.test/good"}}), nil
 	}
 	var rows []SearchRow
 	for i := 1; i <= 100; i++ {
 		rows = append(rows, SearchRow{Filename: fmt.Sprintf("Show.S02E%02d.mkv", i), Size: 100, URL: fmt.Sprintf("https://first.test/%d", i)})
 	}
-	return rows, nil
+	return testHits(rows), nil
 }
 
 func TestHostRankingAfterAliasFilter(t *testing.T) {
 	a, p, c := fixture(t)
 	c.shows[0].Title = "Show"
 	c.shows[0].AlternateTitles = []seriesTitle{{Title: "Alias", Season: 1}}
-	a.Provider = aliasHostProvider{p}
+	a.Config.Accounts = testRegistry(aliasHostProvider{p})
 	a.Config.PreferredHosts = []string{"first.test"}
 	for _, title := range []string{"Alias", "Show", "Alias"} {
 		rows, err := a.Search(t.Context(), url.Values{"t": {"tvsearch"}, "q": {title}})
@@ -200,21 +202,21 @@ func TestHostRankingAfterAliasFilter(t *testing.T) {
 
 type movieHostProvider struct{ *fakeProvider }
 
-func (p movieHostProvider) Search(_ context.Context, query string) ([]SearchRow, error) {
+func (p movieHostProvider) Search(_ context.Context, query string) ([]connector.Hit, error) {
 	rows := hostRows("Fixture.Movie.2026.1080p.mkv")
 	if query == "Original 2026" {
-		return rows[3:], nil
+		return testHits(rows[3:]), nil
 	}
 	batch := rows[2:3:3]
 	for i := 1; i < 100; i++ {
 		batch = append(batch, SearchRow{Filename: fmt.Sprintf("Fixture.Movie.2026.1080p.release%d.mkv", i), Size: 100, URL: fmt.Sprintf("https://unlisted.test/%d", i)})
 	}
-	return batch, nil
+	return testHits(batch), nil
 }
 
 func TestRadarrHostsAcrossTitleQueries(t *testing.T) {
 	a, p := standalone(t)
-	a.Provider = movieHostProvider{p}
+	a.Config.Accounts = testRegistry(movieHostProvider{p})
 	a, _ = withRadarr(t, hostApp(a))
 	rows, err := a.Search(t.Context(), url.Values{"tmdbid": {"123"}})
 	if err != nil || len(rows) != 100 {
@@ -267,7 +269,7 @@ func TestHostDiscoveryLatestSnapshot(t *testing.T) {
 			}
 		}
 		reopenStore(t, a)
-		a = NewApp(a.Config, a.Store, p, c, a.Queue)
+		a = newTestApp(a.Config, a.Store, p, c, a.Queue)
 		a.Discovery = NewDiscovery(a, now.Add(-time.Hour))
 		if err := a.Discovery.Refresh(t.Context(), at.Add(time.Minute)); err != nil {
 			t.Fatal(err)
@@ -296,7 +298,7 @@ func TestHostDiscoveryChanges(t *testing.T) {
 			refresh := func(at time.Time, mirror int) []Source {
 				t.Helper()
 				p.rows = []SearchRow{all[3], all[mirror]}
-				a = NewApp(a.Config, a.Store, p, c, a.Queue)
+				a = newTestApp(a.Config, a.Store, p, c, a.Queue)
 				a.Discovery = NewDiscovery(a, first.Add(-time.Hour))
 				if err := a.Discovery.Refresh(t.Context(), at); err != nil {
 					t.Fatal(err)
@@ -375,11 +377,11 @@ func TestRecoveryConflictingFileCheck(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				api := NewTwojLimit("fixture-user", "fixture-password")
-				api.token, api.expires = "session", time.Now().Add(time.Hour)
+				api := newTestAPI("fixture-user", "fixture-password")
+				api.firstLogin = true
 				f.Queue.provider = api
 				checks := 0
-				api.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+				api.transport = roundTrip(func(r *http.Request) (*http.Response, error) {
 					if r.URL.Path != "/api/rest/files/check" || checks >= len(scenario.replies) {
 						t.Fatalf("unexpected request %s after %d checks", r.URL.Path, checks)
 					}
@@ -493,14 +495,14 @@ func TestHostFallback(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			api := NewTwojLimit("fixture-user", "fixture-password")
-			api.token, api.expires = "session", time.Now().Add(time.Hour)
+			api := newTestAPI("fixture-user", "fixture-password")
+			api.firstLogin = true
 			q.provider = api
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			var checked []string
 			posts := 0
-			api.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+			api.transport = roundTrip(func(r *http.Request) (*http.Response, error) {
 				var body string
 				switch r.URL.Path {
 				case "/api/rest/files/check":

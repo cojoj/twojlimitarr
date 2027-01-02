@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fetchbay</title>
+<link rel="stylesheet" href="/fetchbay.css">
+<script src="/fetchbay.js" defer></script>
+</head>
+<body>
+<header><div class="wrap bar">
+<div class="brand"><svg width="35" height="35" viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="11" fill="currentColor"/><path d="M10 10h17l-3 5H10zm0 8h12l-3 5h-4v4l-5 2z" fill="#fff"/></svg>Fetchbay</div>
+<nav hidden aria-label="Workspace"><button data-page="search">Search</button><button data-page="accounts">Accounts</button><button data-page="queue">Queue</button></nav>
+<button id="lock" hidden>Lock</button>
+</div></header>
+<main class="wrap">
+<section id="login" class="box">
+<div class="eyebrow">Private workspace</div>
+<h1>Open Fetchbay</h1>
+<p>Search your accounts and manage downloads.</p>
+<form id="unlock">
+<label for="key">Admin API key</label>
+<input id="key" type="password" autocomplete="off" required placeholder="ADAPTER_API_KEY">
+<button class="primary">Unlock</button>
+</form>
+<small>The key stays in this tab’s memory until you lock or reload.</small>
+</section>
+<div id="message" role="status"></div>
+<section id="search" hidden>
+<div class="eyebrow">Connected services</div>
+<h1>Find a file</h1>
+<form id="lookup">
+<div class="inputbar"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg><input id="query" type="search" required maxlength="500" aria-label="Search files" placeholder="Title, episode or filename"><button class="primary">Search</button></div>
+<div class="filters" id="filters"></div>
+</form>
+<div id="results"></div>
+</section>
+<section id="accounts" hidden>
+<div class="eyebrow">Connected services</div><h1>Accounts</h1>
+<p>Test sign-in without starting a download. Choose which accounts to search in this tab.</p>
+<div id="clients"></div>
+<aside>To connect a service, set its credentials on the server and restart Fetchbay.</aside>
+</section>
+<section id="queue" hidden>
+<div class="row"><h1>Queue</h1><button id="refresh">Refresh</button></div>
+<div id="reviews"></div><div id="jobs"></div>
+</section>
+</main>
+</body></html>

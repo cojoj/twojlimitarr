@@ -16,7 +16,7 @@ func recoveryFixture(t *testing.T, tv bool) *upgradeFixture {
 	c := f.Config
 	c.SonarrUpgrades, c.RadarrUpgrades = false, false
 	c.FailureRecoveryEnabled = true
-	f.App = NewApp(c, f.Store, f.p, f.Catalog, f.Queue)
+	f.App = newTestApp(c, f.Store, f.p, f.Catalog, f.Queue)
 	f.Queue.provider = &offlineProvider{fakeProvider: f.p}
 	return f
 }
@@ -141,7 +141,7 @@ func TestRecoveryOptOutSurvivesRestart(t *testing.T) {
 					t.Fatal(err)
 				}
 				t.Cleanup(func() { q.Close() })
-				f.App = NewApp(c, f.Store, f.p, library, q)
+				f.App = newTestApp(c, f.Store, f.p, library, q)
 				if err := q.RetireDisabledRecovery(); err != nil {
 					t.Fatal(err)
 				}
@@ -221,7 +221,7 @@ func TestRecoveryEquivalentLinks(t *testing.T) {
 		if rows, err := f.Search(ctx, f.query); err != nil || len(rows) != 0 {
 			t.Fatal("equivalent link appeared in search", rows, err)
 		}
-		clear(f.cache)
+		expireResults(f.Config.Accounts)
 	}
 	if feed, err := d.Releases(); err != nil || len(feed) != 0 {
 		t.Fatal("equivalent link appeared in RSS", err)
@@ -247,7 +247,7 @@ func TestRecoveryEquivalentLinks(t *testing.T) {
 		strings.Replace(variant, "sig=Case&x=1", "x=1&sig=Case", 1),
 	} {
 		f.p.rows[0].URL = distinct
-		clear(f.cache)
+		expireResults(f.Config.Accounts)
 		if got := f.result(t); got.URL != distinct {
 			t.Fatal("distinct URL changed", got.URL)
 		}

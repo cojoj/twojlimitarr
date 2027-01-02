@@ -11,6 +11,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"fetchbay/internal/connector"
 )
 
 type titleProvider struct {
@@ -20,16 +22,16 @@ type titleProvider struct {
 	fail    string
 }
 
-func (p *titleProvider) Search(_ context.Context, query string) ([]SearchRow, error) {
+func (p *titleProvider) Search(_ context.Context, query string) ([]connector.Hit, error) {
 	p.queries = append(p.queries, query)
 	if query == p.fail {
-		return nil, &upstreamHTTPError{429}
+		return nil, &upstreamHTTPError{Status: 429}
 	}
 	var rows []SearchRow
 	for _, name := range p.results[query] {
 		rows = append(rows, SearchRow{Filename: name, Size: int64(len(testData)), URL: "https://files.example.test/" + url.PathEscape(name)})
 	}
-	return rows, nil
+	return testHits(rows), nil
 }
 
 func TestPolishRadarrSearchAndRecheck(t *testing.T) {
@@ -41,7 +43,7 @@ func TestPolishRadarrSearchAndRecheck(t *testing.T) {
 		"Original 2026":      {"Original.2026.mkv"},
 		"Zolty Dom 2026":     {release, "Original.2026.mkv"},
 	}}
-	a.Provider = provider
+	a.Config.Accounts = testRegistry(provider)
 	a, _ = withRadarr(t, a)
 	localized := "[" + strings.Replace(missingMovie, "Fixture Movie", "Żółty Dom", 1) + "]"
 	a.radarr.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
@@ -127,7 +129,7 @@ func TestSonarrTitleVariants(t *testing.T) {
 		"Cielo S01E02":  {"Cielo.S01E02.mkv", "Północ.S01E02.mkv"},
 		"Polnoc S01E02": {"Polnoc.S01E02.720p.mkv", "Polnoc.S01E02E03.mkv"},
 	}}
-	a.Provider = provider
+	a.Config.Accounts = testRegistry(provider)
 	for _, query := range []url.Values{
 		{"tvdbid": {"100"}, "season": {"1"}, "ep": {"2"}, "q": {"Unknown"}},
 		{"t": {"tvsearch"}, "q": {"Północ S01E02"}},
@@ -173,7 +175,7 @@ func TestOptionalTVTranslations(t *testing.T) {
 			}}
 			config := a.Config
 			config.TMDBToken = "fixture-token"
-			a = NewApp(config, a.Store, provider, c, a.Queue)
+			a = newTestApp(config, a.Store, provider, c, a.Queue)
 			calls := 0
 			a.tvTitles.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
 				calls++
@@ -236,7 +238,7 @@ func TestTitleSearchLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	provider := &titleProvider{fakeProvider: p, results: map[string][]string{}}
-	a.Provider = provider
+	a.Config.Accounts = testRegistry(provider)
 	search := func(ep int) ([]Source, error) {
 		return a.Search(t.Context(), url.Values{"tvdbid": {"100"}, "season": {"1"}, "ep": {fmt.Sprint(ep)}})
 	}
@@ -257,7 +259,7 @@ func TestTitleSearchPartialResults(t *testing.T) {
 	a, p, c := fixture(t)
 	c.shows[0].OriginalTitle = "Original"
 	provider := &titleProvider{fakeProvider: p, fail: "Original S01E02", results: map[string][]string{"Przykładowy Serial PL S01E02": {testName}}}
-	a.Provider = provider
+	a.Config.Accounts = testRegistry(provider)
 	if row := source(t, a); row.Filename != testName || len(provider.queries) != 2 {
 		t.Fatal(row, provider.queries)
 	}

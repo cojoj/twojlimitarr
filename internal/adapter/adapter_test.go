@@ -21,6 +21,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"fetchbay/internal/connector"
 )
 
 const testName = "Przykladowy.Serial.PL.S01E02.1080p.WEB-DL.mkv"
@@ -34,9 +36,9 @@ type fakeProvider struct {
 	err      error
 }
 
-func (p *fakeProvider) Search(context.Context, string) ([]SearchRow, error) {
+func (p *fakeProvider) Search(context.Context, string) ([]connector.Hit, error) {
 	p.searches.Add(1)
-	return p.rows, p.err
+	return testHits(p.rows), p.err
 }
 func (p *fakeProvider) Check(_ context.Context, s Source) (FileQuote, error) {
 	return FileQuote{Hash: "fixture", Charge: &s.Size}, nil
@@ -130,7 +132,7 @@ func fixture(t testing.TB) (*App, *fakeProvider, *fakeCatalog) {
 		return nil
 	}
 	q.client = &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) { return responseFor(testData, 200, nil), nil })}
-	a := NewApp(Config{APIKey: strings.Repeat("test-key-", 8), PublicURL: "http://adapter.test:8486", DownloadsEnabled: true}, s, p, c, q)
+	a := newTestApp(Config{APIKey: strings.Repeat("test-key-", 8), PublicURL: "http://adapter.test:8486", DownloadsEnabled: true}, s, p, c, q)
 	return a, p, c
 }
 func reopenStore(t *testing.T, a *App) {
@@ -576,12 +578,12 @@ func TestPathAndURLConfinement(t *testing.T) {
 		}
 	}
 	for _, raw := range []string{"http://direct.twojlimit.pl/x", "https://twojlimit.pl.evil.test/x", "https://user:pass@twojlimit.pl/x", "https://localhost/x", "https://twojlimit.pl:444/x", "https://twojlimit.pl/x#fragment"} {
-		if ValidateDownloadURL(raw) == nil {
+		if a.Queue.hosts.validate(raw) == nil {
 			t.Fatal(raw)
 		}
 	}
 	for _, raw := range []string{"https://direct.twojlimit.pl/x", "https://sd30.twojlimit.eu/x"} {
-		if e := ValidateDownloadURL(raw); e != nil {
+		if e := a.Queue.hosts.validate(raw); e != nil {
 			t.Fatal(e)
 		}
 	}

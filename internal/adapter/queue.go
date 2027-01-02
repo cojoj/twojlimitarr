@@ -34,6 +34,7 @@ type Queue struct {
 	imports         map[string]*importVerifier
 	store           *Store
 	provider        Provider
+	hosts           downloadHosts
 	catalog         Catalog
 	tvTitles        *tvTranslations
 	tvmaze          *tvMaze
@@ -93,7 +94,11 @@ func NewQueue(s *Store, p Provider, c Catalog, dir, ffprobe string, enabled bool
 	if e != nil {
 		return nil, e
 	}
-	q := &Queue{store: s, provider: p, catalog: c, directory: dir, enabled: enabled, root: root, client: downloadClient(), now: time.Now}
+	q := &Queue{store: s, provider: p, catalog: c, directory: dir, enabled: enabled && p != nil, root: root, now: time.Now}
+	if p != nil {
+		q.hosts = append(downloadHosts(nil), p.AllowedHosts()...)
+	}
+	q.client = q.hosts.client()
 	q.workers = 1
 	q.active = make(map[string]*activeDownload)
 	q.blocked = make(map[string]*serverBusy)
@@ -195,6 +200,9 @@ func (j Job) relativeFolder() string {
 }
 
 func (q *Queue) Add(ctx context.Context, id string, paused bool, category string) (string, error) {
+	return q.add(ctx, id, paused, category, nil)
+}
+func (q *Queue) add(ctx context.Context, id string, paused bool, category string, ceiling *int64) (string, error) {
 	if !q.enabled {
 		return "", ErrDisabled
 	}
@@ -222,6 +230,12 @@ func (q *Queue) Add(ctx context.Context, id string, paused bool, category string
 	}
 	if q.maxFileBytes > 0 && s.Size > q.maxFileBytes {
 		return "", errFileLimit
+	}
+	if ceiling != nil {
+		if *ceiling < 0 || !q.manualFile(s) {
+			return "", errNoQuote
+		}
+		s.transferCosts = []int64{*ceiling}
 	}
 	// Resolve duplicate grabs before consulting TwojLimit. After quoting
 	// outside the store lock, check the claims again before inserting.

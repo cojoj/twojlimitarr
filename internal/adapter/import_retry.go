@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"fetchbay/internal/upstream"
 )
 
 func (a *App) retryImport(w http.ResponseWriter, r *http.Request, item importRecord, rows []arrItem, target int) {
@@ -132,7 +134,7 @@ func (v *importVerifier) scanFile(ctx context.Context, r importRecord, path stri
 		Name string
 		Body struct{ Path, DownloadClientID, ImportMode string }
 	}
-	if doJSON(v.client, req, &cmd, 64<<10, http.StatusCreated) != nil || cmd.ID <= 0 || cmd.Name != name ||
+	if upstream.DoJSON(v.client, req, &cmd, 64<<10, http.StatusCreated) != nil || cmd.ID <= 0 || cmd.Name != name ||
 		cmd.Body.Path != path || cmd.Body.DownloadClientID != r.JobID || !strings.EqualFold(cmd.Body.ImportMode, "copy") {
 		return 0, errors.New("unconfirmed Arr command")
 	}

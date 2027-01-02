@@ -24,7 +24,7 @@ func newServerFixture(t *testing.T) *serverFixture {
 	t.Helper()
 	a, _, _ := fixture(t)
 	f := &serverFixture{a: a, id: addJob(t, a), flag: `"1"`, mode: "server", reply: `{"file":{"message":"success"}}`}
-	p := NewTwojLimit("fixture-user", "fixture-password")
+	p := newTestAPI("fixture-user", "fixture-password")
 	a.Queue.provider = p
 	a.Queue.serverDownloads = true
 	a.Queue.limits = TransferLimits{Daily: int64(len(testData)), Reserve: gib}
@@ -36,7 +36,7 @@ func newServerFixture(t *testing.T) *serverFixture {
 		}
 		return transport.RoundTrip(r)
 	})
-	p.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+	p.transport = roundTrip(func(r *http.Request) (*http.Response, error) {
 		if r.Method != "POST" || (r.URL.Path != "/api/rest/login" && r.FormValue("authtoken") != "session") {
 			t.Fatal("unexpected provider request")
 		}

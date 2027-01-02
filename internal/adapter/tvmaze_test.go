@@ -50,7 +50,7 @@ func setupMaze(t *testing.T, inferred bool) *mazeFixture {
 	cfg.SonarrURL, cfg.SonarrKey = "https://sonarr.test", "sonarr-fixture"
 	cfg.TVMazeSeasonTitles = true
 	cfg.Limits.Reserve = 50 * gib
-	f.App = NewApp(cfg, a.Store, p, c, a.Queue)
+	f.App = newTestApp(cfg, a.Store, p, c, a.Queue)
 	m := f.Queue.tvmaze
 	m.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
 		f.calls++
@@ -116,7 +116,7 @@ func TestTVMazeSearchScope(t *testing.T) {
 	p := &titleProvider{fakeProvider: f.p, results: map[string][]string{
 		"Zorza Ciche Dni S02E02": {"Zorza.Ciche.Dni.S02E02.mkv", "Ciche.Dni.S02E02.mkv", "Zorza.Ciche.Dni.S01E02.mkv", "Zorza.Ciche.Dni.More.S02E02.mkv", "Zorza.Ciche.Dni.S02E01E02.mkv"},
 	}}
-	f.Provider = p
+	f.Config.Accounts = testRegistry(p)
 	show := &f.c.shows[0]
 	show.AlternateTitles = []seriesTitle{{Title: "North"}, {Title: "Glow"}, {Title: "Aurora"}, {Title: "Polar"}}
 	for _, s := range []string{"", "0", "3"} {
@@ -405,7 +405,7 @@ func TestTVMazeOriginalTitle(t *testing.T) {
 	p := &titleProvider{fakeProvider: f.p, results: map[string][]string{
 		"Noc nad rzeką S02E02": {"Noc.nad.rzeka.S02E02.mkv", "Other.translation.S02E02.mkv", "Noc.nad.rzeka.S03E02.mkv"},
 	}}
-	f.Provider = p
+	f.Config.Accounts = testRegistry(p)
 	rows := f.results(t, "2")
 	if len(rows) != 1 || rows[0].MazeTitle == nil || rows[0].MazeTitle.Review || rows[0].MazeTitle.Name != "Noc nad rzeką" ||
 		!slices.Equal(p.queries, []string{"Zorza S02E02", "Noc nad rzeką S02E02", "Noc nad rzeka S02E02"}) {
@@ -449,7 +449,7 @@ func TestTVMazeOriginalNeedsIndependentMatch(t *testing.T) {
 				f.public = strings.Replace(f.public, "Northern Lights", "Season 2", 1)
 			}
 			p := &titleProvider{fakeProvider: f.p}
-			f.Provider = p
+			f.Config.Accounts = testRegistry(p)
 			f.results(t, "2")
 			for _, q := range p.queries {
 				if q != "Zorza S02E02" && q != "Aurora S02E02" {
@@ -468,7 +468,7 @@ func TestTVMazeOriginalAndRenamedSeason(t *testing.T) {
 		"Podróże XD S02": {"Podroze.XD.S02E01.mkv"},
 		"Wakacje XD S02": {"Wakacje.XD.S02E01.mkv", "Wakacje.XD.S02E02.mkv", "Wakacje.XD.S02E03.mkv", "Wakacje.XD.S02E04.mkv", "Wakacje.S02E02.mkv"},
 	}}
-	f.Provider = p
+	f.Config.Accounts = testRegistry(p)
 	rows := f.results(t, "")
 	if len(rows) != 5 || !rows[0].SeasonPack || !slices.Equal(p.queries, []string{"Zorza S02", "Podróże XD S02", "Wakacje XD S02", "Aurora S02"}) {
 		t.Fatal(rows, p.queries)
@@ -506,7 +506,7 @@ func TestTVMazeOriginalAndRenamedSeason(t *testing.T) {
 func TestTVMazeRenameWithoutDeclaredCount(t *testing.T) {
 	f := setupMazeNames(t, "Podróże XD", "Wakacje XD", "null")
 	f.c.shows[0].AlternateTitles = []seriesTitle{{Title: "Podroze XD"}}
-	f.Provider = &titleProvider{fakeProvider: f.p, results: map[string][]string{"Wakacje XD S02E02": {"Wakacje.XD.S02E02.mkv"}}}
+	f.Config.Accounts = testRegistry(&titleProvider{fakeProvider: f.p, results: map[string][]string{"Wakacje XD S02E02": {"Wakacje.XD.S02E02.mkv"}}})
 	rows := f.results(t, "2")
 	if len(rows) != 1 {
 		t.Fatal(rows)
@@ -559,7 +559,7 @@ func TestTVMazeRejectUnrelatedSeason(t *testing.T) {
 				f.c.shows[0].Title = "Northern Nights"
 			}
 			p := &titleProvider{fakeProvider: f.p}
-			f.Provider = p
+			f.Config.Accounts = testRegistry(p)
 			f.results(t, "2")
 			for _, q := range p.queries {
 				if !strings.HasPrefix(q, "Podróże ") && !strings.HasPrefix(q, "Podroze ") && !strings.HasPrefix(q, "Northern Nights ") {
@@ -591,7 +591,7 @@ func TestTVMazePreservesUpgradeQueries(t *testing.T) {
 				"Aurora S02":          {"Aurora.S02E02.1080p.mkv"},
 				"Zorza Ciche Dni S02": {"Zorza.Ciche.Dni.S02E01.mkv", "Zorza.Ciche.Dni.S02E02.mkv"},
 			}}
-			f.Provider = p
+			f.Config.Accounts = testRegistry(p)
 			shows := []Series{show}
 			rows, err := f.searchEpisodes(t.Context(), indexTV(shows, nil), shows, show, episodeQuery{season: 2, episode: tc.ep, targets: targets})
 			if err != nil || len(p.queries) != 4 || len(rows) != 1 {
@@ -619,7 +619,7 @@ func TestTVMazeWholeLabels(t *testing.T) {
 		t.Run(tc.title, func(t *testing.T) {
 			f := setupMazeNames(t, tc.title, "", "3")
 			p := &titleProvider{fakeProvider: f.p}
-			f.Provider = p
+			f.Config.Accounts = testRegistry(p)
 			f.results(t, "2")
 			if slices.Contains(p.queries, tc.title+" S02E02") != tc.allow {
 				t.Fatal(p.queries)

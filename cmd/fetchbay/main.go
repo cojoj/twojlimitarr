@@ -48,8 +48,12 @@ func run() error {
 	if e != nil {
 		return e
 	}
-	provider := adapter.NewTwojLimit(c.Username, c.Password)
+	hooks := adapter.NewWebhooks(c)
+	provider := c.Delivery(hooks)
 	if len(os.Args) == 3 {
+		if provider == nil {
+			return errors.New("balance reconciliation requires the transfer account")
+		}
 		if c.Limits.Reserve == 0 {
 			return errors.New("--reconcile-balance requires MIN_TRANSFER_REMAINING_GIB")
 		}
@@ -80,7 +84,7 @@ func run() error {
 		return fmt.Errorf("could not open state database: %w", e)
 	}
 	defer s.Close()
-	provider.DetailedLogs = c.DetailedLogs
+
 	var catalog adapter.Catalog
 	if c.SonarrURL != "" {
 		catalog = adapter.NewSonarr(c.SonarrURL, c.SonarrKey)
@@ -90,19 +94,20 @@ func run() error {
 		return fmt.Errorf("could not open download directory: %w", e)
 	}
 	defer q.Close()
-	hooks := adapter.NewWebhooks(c)
-	provider.Webhooks, q.Webhooks = hooks, hooks
-	a := adapter.NewApp(c, s, provider, catalog, q)
+	q.Webhooks = hooks
+	a := adapter.NewApp(c, s, catalog, q)
 	listener, e := net.Listen("tcp", c.Listen)
 	if e != nil {
 		return fmt.Errorf("could not bind LISTEN_ADDR: %w", e)
 	}
 	defer listener.Close()
-	if err := q.RetireDisabledRecovery(); err != nil {
-		return fmt.Errorf("could not retire disabled failure recovery: %w", err)
-	}
-	if err := s.NotifyRecovered(hooks); err != nil {
-		return fmt.Errorf("could not clear interrupted download notifications: %w", err)
+	if provider != nil {
+		if err := q.RetireDisabledRecovery(); err != nil {
+			return fmt.Errorf("could not retire disabled failure recovery: %w", err)
+		}
+		if err := s.NotifyRecovered(hooks); err != nil {
+			return fmt.Errorf("could not clear interrupted download notifications: %w", err)
+		}
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -110,9 +115,11 @@ func run() error {
 	if hooks != nil {
 		workers.Go(func() { hooks.Run(ctx, provider) })
 	}
-	workers.Go(func() { q.Run(ctx) })
-	workers.Go(func() { a.RunImportChecks(ctx) })
-	workers.Go(func() { s.RunRetention(ctx, c.Retention) })
+	if provider != nil {
+		workers.Go(func() { q.Run(ctx) })
+		workers.Go(func() { a.RunImportChecks(ctx) })
+		workers.Go(func() { s.RunRetention(ctx, c.Retention) })
+	}
 	if c.RSSEnabled {
 		a.Discovery = adapter.NewDiscovery(a, c.RSSSince)
 		workers.Go(func() { a.Discovery.Run(ctx) })

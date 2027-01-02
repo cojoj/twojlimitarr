@@ -31,7 +31,7 @@ func setupCorrections(t *testing.T) *correctionFixture {
 	cfg.FailureRecoveryEnabled = true
 	f.p.rows[0].Filename = shiftedName
 	guide := f.Queue.episodeTitles.client.Transport
-	f.App = NewApp(cfg, f.Store, f.p, f.c, f.Queue)
+	f.App = newTestApp(cfg, f.Store, f.p, f.c, f.Queue)
 	f.Queue.episodeTitles.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Path != "/api/v3/parse" {
 			return guide.RoundTrip(r)
@@ -127,7 +127,7 @@ func TestCorrectionSearch(t *testing.T) {
 		"Superstore S01":    {shiftedName},
 		"Superstore S01E03": {shiftedName},
 	}}
-	f.Provider = p
+	f.Config.Accounts = testRegistry(p)
 	s := source(t, f.App)
 	if s.Filename != shiftedName || s.releaseName() != resolvedName || s.Episode != 2 || s.VerifiedEpisode.ID != 12 || s.SeasonPack || f.parses != 3 {
 		t.Fatal(s, f.parses)
@@ -184,7 +184,7 @@ func TestCorrectionScope(t *testing.T) {
 	}
 	for _, name := range []string{"S01E00", "S01E04", "S01E03E04", "S01E03-04", "S01E03v2", "S01.E03", "1x03", "S02E03"} {
 		f.p.rows[0].Filename = strings.Replace(shiftedName, "S01E03", name, 1)
-		f.cache = map[string]cachedSearch{}
+		expireResults(f.Config.Accounts)
 		if rows := seasonResults(t, f.App); len(rows) != 0 {
 			t.Fatal(name, rows)
 		}
@@ -335,7 +335,7 @@ func TestCorrectionSeasonQueryBudget(t *testing.T) {
 	p := &titleProvider{fakeProvider: f.p, results: map[string][]string{
 		"Superstore S01": {shiftedName, resolvedName, "Superstore.S01E02.720p.mkv"},
 	}}
-	f.Provider = p
+	f.Config.Accounts = testRegistry(p)
 	if s := source(t, f.App); s.Filename != shiftedName || len(p.queries) != 4 || p.queries[3] != "Superstore S01" {
 		t.Fatal(s, p.queries)
 	}
@@ -372,7 +372,7 @@ func TestCorrectionCannotInheritApproval(t *testing.T) {
 		t.Fatal(dup, err)
 	}
 	f.p.rows[0].URL = "https://another.test/other"
-	f.cache = map[string]cachedSearch{}
+	expireResults(f.Config.Accounts)
 	if _, err = f.Queue.Add(ctx, source(t, f.App).ID, false, "tv"); !errors.Is(err, errGrabConflict) {
 		t.Fatal("different release inherited approval", err)
 	}

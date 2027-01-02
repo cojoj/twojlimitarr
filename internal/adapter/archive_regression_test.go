@@ -123,7 +123,7 @@ func TestArchiveTicketUpgrade(t *testing.T) {
 			reopenStore(t, a)
 			cfg := a.Config
 			cfg.ArchiveExtractionEnabled = true
-			a = NewApp(cfg, a.Store, p, nil, a.Queue)
+			a = newTestApp(cfg, a.Store, p, nil, a.Queue)
 			if _, err = a.Sab(t.Context(), url.Values{"mode": {"addurl"}, "name": {link}}, nil); err == nil || publicError(err) != "archive settings changed; search again" {
 				t.Error("stale volume ticket", err)
 			}

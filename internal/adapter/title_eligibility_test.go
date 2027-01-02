@@ -51,10 +51,10 @@ func TestAmbiguousTVTranslation(t *testing.T) {
 	if err := json.Unmarshal([]byte(`[{"id":1,"tvdbId":100,"monitored":true,"title":"Sky","translations":[{"title":"Zima","language":{"id":12}}]},{"id":2,"tvdbId":200,"title":"Zima"}]`), &c.shows); err != nil {
 		t.Fatal(err)
 	}
-	a.Provider = &titleProvider{fakeProvider: p, results: map[string][]string{
+	a.Config.Accounts = testRegistry(&titleProvider{fakeProvider: p, results: map[string][]string{
 		"Sky S01E02":  {"Sky.S01E02.mkv", "Zima.S01E02.mkv"},
 		"Zima S01E02": {"Zima.S01E02.mkv"},
-	}}
+	}})
 	for _, tvdb := range []string{"100", "200"} {
 		rows, err := a.Search(t.Context(), url.Values{"tvdbid": {tvdb}, "season": {"1"}, "ep": {"2"}})
 		if err != nil {
@@ -109,7 +109,7 @@ func TestTVTitleRevalidation(t *testing.T) {
 			}
 			a.Queue.catalog = son
 			restart := func() {
-				a = NewApp(config, a.Store, provider, son, a.Queue)
+				a = newTestApp(config, a.Store, provider, son, a.Queue)
 				if a.tvTitles != nil {
 					a.tvTitles.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
 						data := `{"id":55,"external_ids":{"tvdb_id":100},"name":"Zima"}`

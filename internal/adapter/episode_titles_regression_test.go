@@ -180,7 +180,7 @@ func TestEpisodeTitleBracketedTags(t *testing.T) {
 			f.episodes[1].Title = "Back to Work " + tc.word
 			for _, ep := range []string{"01", "02"} {
 				f.p.rows[0].Filename = "Superstore.1080p.S01E" + ep + ".Back.to.Work." + tc.tags + ".mkv"
-				clear(f.cache)
+				expireResults(f.Config.Accounts)
 				if rows := seasonResults(t, f.App); len(rows) != 0 {
 					t.Error("ambiguous match", rows[0].Filename)
 				}
@@ -611,7 +611,7 @@ func TestEpisodeTitleJobIdentity(t *testing.T) {
 			}
 			for _, changed := range []episodeMatch{{99, "Back to Work"}, {12, "Back to Work Multi"}} {
 				f.episodes[1].ID, f.episodes[1].Title = changed.ID, changed.Title
-				clear(f.cache)
+				expireResults(f.Config.Accounts)
 				s := source(t, f.App)
 				if _, err := f.Queue.Add(ctx, s.ID, false, "tv"); err != errGrabConflict {
 					t.Error("inherited a job with different episode evidence", changed, err)

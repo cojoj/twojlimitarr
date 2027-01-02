@@ -36,7 +36,7 @@ func (c Config) authenticate(key string) access {
 	return anonymous
 }
 
-// Search calls are serialized by App.searchMu. Failure counters use failureLimiter.mu.
+// Failure counters use failureLimiter.mu.
 type minuteLimit struct {
 	until time.Time
 	used  int

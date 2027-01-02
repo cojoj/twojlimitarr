@@ -11,11 +11,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"fetchbay/internal/connector"
 )
 
 type Config struct {
 	Listen, PublicURL, StatePath, DownloadDir, FFprobe string
-	Username, Password, APIKey                         string
+	APIKey                                             string
+	Accounts                                           *connector.Registry `json:"-"`
 	SonarrURL, SonarrKey, RadarrURL, RadarrKey         string
 	SonarrImportClient, RadarrImportClient             string
 	TMDBToken                                          string
@@ -62,6 +65,11 @@ func LoadConfig() (Config, error) {
 	if err := c.loadFeatures(); err != nil {
 		return c, err
 	}
+	if deliveryAccount(c.Accounts) == nil {
+		c.DownloadsEnabled = false
+		c.RSSEnabled = false
+		c.ServerDownloadsEnabled = false
+	}
 	err := c.normalizePaths()
 	return c, err
 }
@@ -73,14 +81,9 @@ func secretSet(name string) bool {
 func (c *Config) loadCredentials() error {
 	const exampleKey = "a-key-you-make-up-with-32-or-more-characters"
 	var err error
-	for _, v := range []struct {
-		name string
-		dst  *string
-	}{{"TWOJLIMIT_USERNAME", &c.Username}, {"TWOJLIMIT_PASSWORD", &c.Password}, {"ADAPTER_API_KEY", &c.APIKey}} {
-		*v.dst, err = secret(v.name)
-		if err != nil {
-			return err
-		}
+	c.APIKey, err = secret("ADAPTER_API_KEY")
+	if err != nil {
+		return err
 	}
 	if c.APIKey == exampleKey {
 		return errors.New("replace the example ADAPTER_API_KEY with a unique random key")
@@ -129,6 +132,9 @@ func (c *Config) loadCredentials() error {
 		keys[key] = true
 		*opt.dst = key
 	}
+	if err := c.loadAccounts(keys); err != nil {
+		return err
+	}
 	if secretSet("TMDB_ACCESS_TOKEN") {
 		if c.SonarrURL == "" {
 			return errors.New("TMDB_ACCESS_TOKEN requires SONARR_URL")
@@ -137,7 +143,7 @@ func (c *Config) loadCredentials() error {
 		if err != nil {
 			return err
 		}
-		if keys[c.TMDBToken] || c.TMDBToken == c.Password || strings.ContainsAny(c.TMDBToken, " \r\n\t") {
+		if keys[c.TMDBToken] || strings.ContainsAny(c.TMDBToken, " \r\n\t") {
 			return errors.New("use a separate TMDB access token")
 		}
 	}
@@ -346,7 +352,7 @@ func (c *Config) loadWebhooks(keys map[string]bool) error {
 		if err != nil {
 			return err
 		}
-		if keys[c.WebhookToken] || c.WebhookToken == c.Password || c.WebhookToken == c.TMDBToken || strings.IndexFunc(c.WebhookToken, func(r rune) bool { return r < '!' || r > '~' }) >= 0 {
+		if keys[c.WebhookToken] || c.WebhookToken == c.TMDBToken || strings.IndexFunc(c.WebhookToken, func(r rune) bool { return r < '!' || r > '~' }) >= 0 {
 			return errors.New("use a separate WEBHOOK_TOKEN with printable ASCII and no spaces")
 		}
 	}

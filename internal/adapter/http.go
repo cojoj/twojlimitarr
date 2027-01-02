@@ -36,12 +36,16 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		send(w, 405, map[string]any{"error": "method not allowed"}, "application/json")
 		return
 	}
+	if servePage(w, r) {
+		return
+	}
+	workspace := workspacePath(r.URL.Path)
 	p := r.URL.Query()
 	transferAPI := r.URL.Path == balancePath || r.URL.Path == "/api/v1/transfers" || r.URL.Path == attemptsPath
 	approvalAPI := r.URL.Path == approvalsPath || strings.HasPrefix(r.URL.Path, approvalsPath+"/")
 	importAPI := r.URL.Path == importsPath || strings.HasPrefix(r.URL.Path, importsPath+"/")
 	key := r.Header.Get("X-Api-Key")
-	if key == "" && !transferAPI && !approvalAPI && !importAPI {
+	if key == "" && !workspace && !transferAPI && !approvalAPI && !importAPI {
 		key = p.Get("apikey")
 	}
 	if r.URL.Path == "/health" && key == "" {
@@ -75,6 +79,14 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		log.Print("request rejected, wrong or missing API key or expired reference")
 		send(w, 401, map[string]any{"status": false, "error": "API Key Incorrect or invalid reference"}, "application/json")
+		return
+	}
+	if workspace {
+		if role != adminAccess {
+			forbidden(w)
+			return
+		}
+		a.serveWorkspace(w, r)
 		return
 	}
 	if r.URL.Path == "/health" || transferAPI || approvalAPI || importAPI {

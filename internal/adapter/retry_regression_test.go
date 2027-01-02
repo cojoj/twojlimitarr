@@ -189,7 +189,7 @@ func TestRetryEquivalentURL(t *testing.T) {
 			reopenStore(t, a)
 			same := raw == "https://FILES.example.test/fixture" || raw == "https://files.example.test:443/fixture"
 			p.rows[0].URL = raw
-			clear(a.cache)
+			expireResults(a.Config.Accounts)
 			next := addJob(t, a)
 			q.Process(t.Context(), next)
 			j := job(t, a, next)
@@ -243,7 +243,7 @@ func TestRetryDeletedFreeCopy(t *testing.T) {
 				t.Fatal(err)
 			}
 			reopenStore(t, a)
-			clear(a.cache)
+			expireResults(a.Config.Accounts)
 			if mode != "available" {
 				account.files = nil
 			}

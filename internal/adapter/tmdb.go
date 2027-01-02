@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"fetchbay/internal/upstream"
 )
 
 type tvNames struct {
@@ -28,7 +30,7 @@ type tvEntry struct {
 }
 
 func newTVTranslations(token string) *tvTranslations {
-	return &tvTranslations{client: apiClient(), token: token, cache: make(map[int]*tvEntry)}
+	return &tvTranslations{client: upstream.NewClient(), token: token, cache: make(map[int]*tvEntry)}
 }
 
 // Check for collisions with already verified names without requesting
@@ -100,7 +102,7 @@ func (t *tvTranslations) fetch(ctx context.Context, show Series) tvNames {
 			TVDB int `json:"tvdb_id"`
 		} `json:"external_ids"`
 	}
-	if doJSON(t.client, req, &data, 2<<20) == nil && data.ID == show.TMDB && data.External.TVDB == show.TVDB {
+	if upstream.DoJSON(t.client, req, &data, 2<<20) == nil && data.ID == show.TMDB && data.External.TVDB == show.TVDB {
 		return data.tvNames
 	}
 	return tvNames{}
