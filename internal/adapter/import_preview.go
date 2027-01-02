@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -14,6 +15,7 @@ type importPreview struct {
 	importReport
 	Recovery   string `json:"recovery"`
 	Candidates []int  `json:"candidate_target_ids,omitempty"`
+	files      map[int]importFile
 }
 
 // Arr may describe files outside this download. Only the local job and
@@ -73,8 +75,9 @@ func (q *Queue) previewImport(ctx context.Context, r importReport, rows []arrIte
 		return out
 	}
 	out.Recovery = "no_match"
+	out.files = make(map[int]importFile)
 	for i, id := range r.targets() {
-		if !blocked[id] || slices.Contains(r.Failed, id) || slices.Contains(r.Ignored, id) {
+		if blocked[id] == nil || slices.Contains(r.Failed, id) || slices.Contains(r.Ignored, id) {
 			continue
 		}
 		if r.Library == "sonarr" && !slices.Contains(r.Missing, id) {
@@ -83,6 +86,7 @@ func (q *Queue) previewImport(ctx context.Context, r importReport, rows []arrIte
 		file, ok := q.importFile(j, &src, i, id)
 		if ok && file.matches(files, j.ID) {
 			out.Candidates = append(out.Candidates, id)
+			out.files[id] = file
 		}
 	}
 	if len(out.Candidates) > 0 {
@@ -92,17 +96,18 @@ func (q *Queue) previewImport(ctx context.Context, r importReport, rows []arrIte
 	return out
 }
 
-func (r importReport) blockedTargets(rows []arrItem, client string) map[int]bool {
-	blocked := make(map[int]bool)
-	for _, row := range rows {
+func (r importRecord) blockedTargets(rows []arrItem, client string) map[int]*arrItem {
+	blocked := make(map[int]*arrItem)
+	for i := range rows {
+		row := &rows[i]
 		if !strings.EqualFold(row.DownloadID, r.JobID) {
 			continue
 		}
-		id, known := r.target(row)
-		if !known || blocked[id] || row.DownloadID != r.JobID || row.DownloadClient != client || row.queueIssue() != "import_blocked" {
+		id, known := r.target(*row)
+		if !known || blocked[id] != nil || row.DownloadID != r.JobID || row.DownloadClient != client || row.queueIssue() != "import_blocked" {
 			return nil
 		}
-		blocked[id] = true
+		blocked[id] = row
 	}
 	return blocked
 }
@@ -111,14 +116,14 @@ type importFile struct {
 	source         *Source
 	target, number int
 	path           string
-	size           int64
+	info           os.FileInfo
 }
 
 func (q *Queue) importFile(j Job, src *Source, index, id int) (importFile, bool) {
 	name, size, number := src.releaseName(), src.Size, src.Episode
 	switch {
 	case src.SeasonPack:
-		if index >= len(src.Parts) {
+		if index < 0 || index >= len(src.Parts) {
 			return importFile{}, false
 		}
 		name, size, number = src.Parts[index].Filename, src.Parts[index].Size, index+1
@@ -139,7 +144,7 @@ func (q *Queue) importFile(j Job, src *Source, index, id int) (importFile, bool)
 	if err != nil || !info.Mode().IsRegular() || info.Size() != size {
 		return importFile{}, false
 	}
-	return importFile{source: src, target: id, number: number, path: filepath.Join(folder, name), size: size}, true
+	return importFile{source: src, target: id, number: number, path: filepath.Join(folder, name), info: info}, true
 }
 
 func (want importFile) matches(files []manualFile, downloadID string) bool {
@@ -148,7 +153,7 @@ func (want importFile) matches(files []manualFile, downloadID string) bool {
 		if f.Path != want.path && !f.references(want.target, want.source.MovieID > 0) {
 			continue
 		}
-		if matched || f.Path != want.path || f.DownloadID != downloadID || f.Size != want.size ||
+		if matched || f.Path != want.path || f.DownloadID != downloadID || f.Size != want.info.Size() ||
 			f.Rejections == nil || len(f.Rejections) != 0 || f.MovieFileID != 0 || f.EpisodeFileID != 0 ||
 			!f.missingTarget(want.source, want.number, want.target) {
 			return false

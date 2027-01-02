@@ -56,7 +56,7 @@ func requestJSONLimit(ctx context.Context, client *http.Client, method, target s
 	return doJSON(client, req, out, limit)
 }
 
-func doJSON(client *http.Client, req *http.Request, out any, limit int64) error {
+func doJSON(client *http.Client, req *http.Request, out any, limit int64, extraStatus ...int) error {
 	resp, e := client.Do(req)
 	if e != nil {
 		var dns *net.DNSError
@@ -74,7 +74,7 @@ func doJSON(client *http.Client, req *http.Request, out any, limit int64) error 
 		return errors.New("upstream request failed")
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
+	if resp.StatusCode != http.StatusOK && !slices.Contains(extraStatus, resp.StatusCode) {
 		return &upstreamHTTPError{status: resp.StatusCode}
 	}
 	b, e := io.ReadAll(io.LimitReader(resp.Body, limit+1))

@@ -19,6 +19,7 @@ type arrItem struct {
 	EventType                    string
 	SeriesID, EpisodeID, MovieID int
 	DownloadClient               string
+	Status, OutputPath           string
 	TrackedDownloadState         string
 	TrackedDownloadStatus        string
 	StatusMessages               []struct{ Messages []string }

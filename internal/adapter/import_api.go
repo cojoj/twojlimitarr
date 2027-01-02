@@ -180,7 +180,16 @@ func (a *App) refreshImport(w http.ResponseWriter, r *http.Request) {
 	const kind = "application/json"
 	fail := func(code int, msg string) { send(w, code, map[string]string{"error": msg}, kind) }
 	id, action, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, importsPath+"/"), "/")
-	if !jobIDPattern.MatchString(id) || action != "refresh" && action != "preview" {
+	var target int
+	if raw, retry := strings.CutPrefix(action, "retry/"); retry && a.Config.ImportRetryEnabled {
+		n, err := strconv.ParseUint(raw, 10, 31)
+		if err != nil || n == 0 || raw != strconv.FormatUint(n, 10) {
+			fail(400, "expected one positive target ID")
+			return
+		}
+		target = int(n)
+	}
+	if !jobIDPattern.MatchString(id) || target == 0 && action != "refresh" && action != "preview" {
 		fail(404, "unknown import")
 		return
 	}
@@ -219,6 +228,10 @@ func (a *App) refreshImport(w http.ResponseWriter, r *http.Request) {
 			fail(503, "import record unavailable")
 			return
 		}
+	}
+	if target != 0 {
+		a.retryImport(w, r, item, rows, target)
+		return
 	}
 	report := v.report(item, time.Now())
 	if action == "preview" {
