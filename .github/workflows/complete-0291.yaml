@@ -1,0 +1,113 @@
+name: Complete Fetchbay 0.29.1
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/complete-0291.yaml]
+permissions:
+  contents: read
+concurrency:
+  group: release
+  cancel-in-progress: false
+jobs:
+  finish:
+    if: github.repository == 'cojoj/fetchbay' && !github.event.repository.private && github.event.before == '1d85b46ced1d79fc5863ea5000c09c05b399a7b9'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+      actions: read
+    env:
+      AUDIENCE: public
+      VERSION: 0.29.1
+      IMAGE: ghcr.io/cojoj/fetchbay:0.29.1
+      GH_REPO: cojoj/fetchbay
+      TARGET: 1d85b46ced1d79fc5863ea5000c09c05b399a7b9
+      DIGEST: sha256:25745e9799989af146b10678692994c38f37e871cebc339814b0e93d99928079
+      PREVIOUS_TAG: v0.29.0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TARGET }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v4
+      - uses: actions/download-artifact@v8
+        with:
+          name: installation
+          run-id: 53320744065
+          github-token: ${{ github.token }}
+          path: dist/
+      - name: Verify the original release artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TARGET"
+          gh api "repos/$GH_REPO/actions/runs/53320744065" | jq -e --arg sha "$TARGET" '.head_sha == $sha and .head_branch == "main" and .path == ".github/workflows/release.yaml"'
+          gh api "repos/$GH_REPO/git/matching-refs/tags/v$VERSION" | jq -e 'length == 0'
+          test "$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)" = "$PREVIOUS_TAG"
+          (cd dist && sha256sum -c SHA256SUMS)
+          for file in compose.yaml LICENSE THIRD_PARTY_NOTICES.md; do cmp "$file" "dist/$file"; done
+          test "$(find dist -type f | wc -l)" -eq 4
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Check release visibility
+        uses: ./.github/actions/check-release-visibility
+        with:
+          audience: ${{ env.AUDIENCE }}
+          token: ${{ github.token }}
+      - name: Confirm both registry tags before promotion
+        run: |
+          set -euo pipefail
+          test "$(docker buildx imagetools inspect "$IMAGE" --format '{{json .Manifest}}' | jq -er .digest)" = "$DIGEST"
+          test "$(docker buildx imagetools inspect "${IMAGE%:*}:latest" --format '{{json .Manifest}}' | jq -er .digest)" = "sha256:89b7d4919f60c5ea2a92618e4ea70bd979cdb61eabb02dedf8c8253ca8ea4336"
+      - name: Verify the pushed image
+        env:
+          API_KEY: fixture-release-key-0123456789abcdef
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "Invalid image digest." >&2; exit 1; }
+          image="${IMAGE%:*}@$DIGEST"
+          GITHUB_SHA="$TARGET" bash .github/verify-image.sh "$image"
+          docker run --rm "$image" --version 2>&1 | awk -v version="$VERSION" '$NF == version { found=1 } END { exit !found }'
+          trap 'docker rm -f release-smoke >/dev/null 2>&1 || true' EXIT
+          docker run -d --name release-smoke --read-only \
+            --tmpfs /tmp:size=64m,mode=1777 \
+            --tmpfs /state:uid=1000,gid=1000 --tmpfs /downloads:uid=1000,gid=1000 \
+            -e TWOJLIMIT_USERNAME=fixture-user -e TWOJLIMIT_PASSWORD=fixture-password \
+            -e ADAPTER_API_KEY="$API_KEY" \
+            -e PUBLIC_URL=http://127.0.0.1:18486 -p 127.0.0.1:18486:8486 "$image"
+          for _ in {1..30}; do
+            if docker exec release-smoke /usr/local/bin/fetchbay --healthcheck; then break; fi
+            sleep 2
+          done
+          docker exec release-smoke /usr/local/bin/fetchbay --healthcheck
+          curl --fail --silent http://127.0.0.1:18486/health | jq -e '. == {"status":"ok"}'
+          curl --fail --silent -H "X-Api-Key: $API_KEY" http://127.0.0.1:18486/health | jq -e --arg version "$VERSION" '.status == "ok" and .version == $version and .downloads_enabled == false and .discovery.enabled == false'
+          test "$(curl --silent -o /dev/null -w '%{http_code}' 'http://127.0.0.1:18486/api?mode=queue')" = 401
+          curl --fail --silent -H "X-Api-Key: $API_KEY" 'http://127.0.0.1:18486/api?mode=queue&output=json' | jq -e '.queue.slots | length == 0'
+      - name: Confirm visibility before release
+        uses: ./.github/actions/check-release-visibility
+        with:
+          audience: ${{ env.AUDIENCE }}
+          token: ${{ github.token }}
+      - name: Create release and promote latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bash .github/release-notes.sh > "$RUNNER_TEMP/notes.md"
+          gh release create "v$VERSION" dist/* --target "$TARGET" --latest --title "Fetchbay $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+          image="${IMAGE%:*}"
+          docker buildx imagetools create --tag "$image:latest" "$image@$DIGEST"
+          tagged=$(docker buildx imagetools inspect "$image:latest" --format '{{json .Manifest}}' | jq -er .digest)
+          test "$tagged" = "$DIGEST"
+          echo "Release: v$VERSION; image: \`$IMAGE\`; latest: \`$image@$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: Confirm final visibility
+        uses: ./.github/actions/check-release-visibility
+        with:
+          audience: ${{ env.AUDIENCE }}
+          token: ${{ github.token }}
